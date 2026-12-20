@@ -3,6 +3,10 @@
 Real macOS apps (Chrome, Gemini, anything native) on an Apple Silicon Mac running
 [Aurora Silicon](https://github.com/aurora-silicon) Linux, next to Linux apps, on the same desktop.
 
+**The goal is one window per macOS window.** Each macOS window is its own window on the Linux desktop: tiled,
+resized, moved, focused and closed by the Linux compositor (Hyprland) like any Linux window, with the app redrawing
+at the new size. The full macOS desktop is optional: there when wanted, never required.
+
 **Linux keeps the hardware.** Its drivers, its firmware and its scheduling stay in charge. macOS runs as a guest and
 reaches the real components through Linux, with paravirtual devices that pass the hardware's own formats (GPU command
 buffers, video bitstreams, Neural Engine programs) instead of emulating hardware.
@@ -32,7 +36,7 @@ target after that is XNU as a 16 KiB KVM guest, so stage-2 page tables and the I
 | GPU | Aurora's GPU driver and firmware scheduling | Metal through Vulkan first; Apple's own GPU driver on the shared GPU as the goal |
 | Neural Engine | Aurora's ANE driver | CoreML on the real ANE |
 | Video | Aurora's decode and encode drivers | VideoToolbox hardware codecs |
-| Display | The display controller and the compositor | Each macOS window as a Wayland window |
+| Display | The display controller and the compositor | Each macOS window as its own Wayland window, tiled and resized by the compositor |
 | Audio | PipeWire, with speaker protection in charge | A CoreAudio driver into PipeWire |
 | Touch ID | The Secure Enclave, never handed over | "User confirmed", yes or no |
 
