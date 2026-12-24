@@ -11,8 +11,10 @@ corona-win: corona-win.c xdg-shell-protocol.c xdg-shell-client-protocol.h viewpo
 	$(CC) $(CFLAGS) -o $@ corona-win.c xdg-shell-protocol.c viewporter-protocol.c $(shell pkg-config --cflags --libs wayland-client)
 virtual-pointer-protocol.c: ../test/virtual-pointer.xml ; wayland-scanner private-code $< $@
 virtual-pointer-client-protocol.h: ../test/virtual-pointer.xml ; wayland-scanner client-header $< $@
-inject: inject.c virtual-pointer-protocol.c virtual-pointer-client-protocol.h
-	$(CC) $(CFLAGS) -o $@ inject.c virtual-pointer-protocol.c $(shell pkg-config --cflags --libs wayland-client)
+virtual-keyboard-protocol.c: ../test/virtual-keyboard.xml ; wayland-scanner private-code $< $@
+virtual-keyboard-client-protocol.h: ../test/virtual-keyboard.xml ; wayland-scanner client-header $< $@
+inject: inject.c virtual-pointer-protocol.c virtual-pointer-client-protocol.h virtual-keyboard-protocol.c virtual-keyboard-client-protocol.h
+	$(CC) $(CFLAGS) -o $@ inject.c virtual-pointer-protocol.c virtual-keyboard-protocol.c $(shell pkg-config --cflags --libs wayland-client xkbcommon)
 fake-guest: fake-guest.c ../proto.h
 	$(CC) $(CFLAGS) -o $@ fake-guest.c -lm
 clean: ; rm -f corona-win fake-guest inject *-protocol.c *-client-protocol.h

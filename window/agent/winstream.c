@@ -21,6 +21,10 @@ static AXRef (*AXUIElementCreateApplication)(int); static int (*AXUIElementCopyA
 static int (*AXUIElementSetAttributeValue)(AXRef, CFTypeRef, CFTypeRef); static CFTypeRef (*AXValueCreate)(int, const void *);
 static Boolean (*AXValueGetValue)(CFTypeRef, int, void *); static unsigned char (*AXIsProcessTrusted)(void);
 struct pt { double x, y; };
+static CFTypeRef (*CGEventCreateMouseEvent)(CFTypeRef, unsigned, struct pt, unsigned); static CFTypeRef (*CGEventCreateKeyboardEvent)(CFTypeRef, unsigned short, unsigned char);
+static CFTypeRef (*CGEventCreateScrollWheelEvent2)(CFTypeRef, unsigned, unsigned, int, int, int);
+static void (*CGEventPost)(unsigned, CFTypeRef), (*CGEventSetFlags)(CFTypeRef, unsigned long long), (*CGEventSetIntegerValueField)(CFTypeRef, unsigned, long long);
+static int (*AXUIElementPerformAction)(AXRef, CFTypeRef); static CFTypeRef kTrue;
 static CFIndex (*CFArrayGetCount)(CFTypeRef); static CFTypeRef (*CFArrayGetValueAtIndex)(CFTypeRef, CFIndex);
 static CFTypeRef (*CFDictionaryGetValue)(CFTypeRef, CFTypeRef); static Boolean (*CFStringGetCString)(CFTypeRef, char *, CFIndex, unsigned);
 static Boolean (*CFNumberGetValue)(CFTypeRef, int, void *); static CFTypeRef (*CFStringCreateWithCString)(CFTypeRef, const char *, unsigned);
@@ -82,7 +86,7 @@ static int ax_resize(AXRef win, int slot, int w, int h, int *rw, int *rh) {
 /* One process streams all windows: two processes capturing at the same time stall each other in the system's capture proxy
  * (measured: the second one blocks inside CGWindowListCreateImage), so there is one capture loop for every window. */
 #define MAXW 8
-struct gw { struct target t; AXRef ax; int slot, added, dead; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
+struct gw { struct target t; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
 static struct gw gws[MAXW]; static int ngw;
 static struct CGRect nullrect = { __builtin_inf(), __builtin_inf(), 0, 0 };
 
@@ -111,7 +115,7 @@ static int stream_one(struct gw *g) {
 				while (c[xa] == p[xa]) xa++; while (c[xb] == p[xb]) xb--; if (xa < x0) x0 = xa; if (xb > x1) x1 = xb; if (y < y0) y0 = y; y1 = y; }
 			if (x1 < 0) { g->skipped++; send = 0; } else { r.x = x0; r.y = y0; r.w = x1 - x0 + 1; r.h = y1 - y0 + 1; } }
 		if (send) {
-			struct cw_win_frame f = { (unsigned)t->id, w, h, CW_FMT_ARGB8888, 1, 0, now_ns(), 0 };
+			struct cw_win_frame f = { (unsigned)t->id, w, h, CW_FMT_ARGB8888, 1, 0, now_ns(), g->input_ns }; g->input_ns = 0;
 			size_t pxb = (size_t)r.w * r.h * 4; uint8_t *pk = malloc(pxb);
 			for (int y = 0; y < r.h; y++) memcpy(pk + (size_t)y * r.w * 4, cur + ((size_t)(r.y + y) * w + r.x) * 4, (size_t)r.w * 4);
 			struct cw_hdr hd = { (uint32_t)(sizeof f + sizeof r + pxb), CW_WIN_FRAME };
@@ -123,6 +127,51 @@ static int stream_one(struct gw *g) {
 	if (data) CFRelease(data); CFRelease(img); return ok;
 }
 
+
+/* ---- input: host events become public CoreGraphics events (needs the Accessibility grant) ---- */
+static const short evdev_to_vk[128] = {
+	[1] = 53, [2] = 18, [3] = 19, [4] = 20, [5] = 21, [6] = 23, [7] = 22, [8] = 26, [9] = 28, [10] = 25, [11] = 29, [12] = 27, [13] = 24, [14] = 51, [15] = 48,
+	[16] = 12, [17] = 13, [18] = 14, [19] = 15, [20] = 17, [21] = 16, [22] = 32, [23] = 34, [24] = 31, [25] = 35, [26] = 33, [27] = 30, [28] = 36, [29] = 59,
+	[30] = 0, [31] = 1, [32] = 2, [33] = 3, [34] = 5, [35] = 4, [36] = 38, [37] = 40, [38] = 37, [39] = 41, [40] = 39, [41] = 50, [42] = 56, [43] = 42,
+	[44] = 6, [45] = 7, [46] = 8, [47] = 9, [48] = 11, [49] = 45, [50] = 46, [51] = 43, [52] = 47, [53] = 44, [54] = 60, [56] = 58, [57] = 49, [58] = 57,
+	[59] = 122, [60] = 120, [61] = 99, [62] = 118, [63] = 96, [64] = 97, [65] = 98, [66] = 100, [67] = 101, [68] = 109, [87] = 103, [88] = 111,
+	[97] = 62, [100] = 61, [102] = 115, [103] = 126, [104] = 116, [105] = 123, [106] = 124, [107] = 119, [108] = 125, [109] = 121, [111] = 117, [125] = 55, [126] = 54 };
+static unsigned long long kflags;       /* modifier flags currently held */
+static int buttons_down;                /* bit 0 left, 1 right, 2 other */
+static int last_x, last_y, clicks; static unsigned long long last_click_ns; static int last_click_x, last_click_y, last_click_btn;
+static void post(CFTypeRef ev) { if (ev) { CGEventPost(0 /* HID event tap */, ev); CFRelease(ev); } }
+static void refresh_origin(struct gw *g) {      /* where the window really is: its own content (0,0) */
+	if (!g->ax) return; CFTypeRef kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100), pv = 0; struct pt p = { g->slot * 960.0, 30 };
+	if (AXUIElementCopyAttributeValue(g->ax, kp, &pv) == 0 && pv) AXValueGetValue(pv, 1, &p); g->ox = (int)p.x; g->oy = (int)p.y; g->pos_ns = now_ns();
+}
+static void raise_window(struct gw *g) {
+	if (!g->ax) return; CFTypeRef kf = CFStringCreateWithCString(0, "AXFrontmost", 0x08000100), kr = CFStringCreateWithCString(0, "AXRaise", 0x08000100);
+	AXRef app = AXUIElementCreateApplication(g->t.pid); if (app && kTrue) AXUIElementSetAttributeValue(app, kf, kTrue); AXUIElementPerformAction(g->ax, kr); refresh_origin(g);
+}
+static void do_pointer(struct gw *g, const struct cw_pointer *m) {
+	if (!g->ax || !CGEventCreateMouseEvent) return; if (now_ns() - g->pos_ns > 1000000000ull) refresh_origin(g);
+	struct pt at = { g->ox + last_x, g->oy + last_y }; g->input_ns = m->ts_ns;
+	if (m->type == CW_PTR_ENTER || m->type == CW_PTR_MOTION) {
+		last_x = m->x; last_y = m->y; at.x = g->ox + last_x; at.y = g->oy + last_y;
+		post(CGEventCreateMouseEvent(0, buttons_down & 1 ? 6 : buttons_down & 2 ? 7 : buttons_down & 4 ? 27 : 5, at, buttons_down & 2 ? 1 : buttons_down & 4 ? 2 : 0));
+	} else if (m->type == CW_PTR_BUTTON) {      /* evdev: BTN_LEFT 0x110, BTN_RIGHT 0x111, BTN_MIDDLE 0x112 */
+		int b = m->button == 0x110 ? 0 : m->button == 0x111 ? 1 : 2, down = m->state != 0; unsigned long long n = now_ns();
+		if (down) { int dx = last_x - last_click_x, dy = last_y - last_click_y; clicks = (b == last_click_btn && n - last_click_ns < 400000000ull && dx < 5 && dx > -5 && dy < 5 && dy > -5) ? clicks + 1 : 1;
+			last_click_ns = n; last_click_x = last_x; last_click_y = last_y; last_click_btn = b; buttons_down |= 1 << b; } else buttons_down &= ~(1 << b);
+		CFTypeRef ev = CGEventCreateMouseEvent(0, b == 0 ? (down ? 1 : 2) : b == 1 ? (down ? 3 : 4) : (down ? 25 : 26), at, b == 0 ? 0 : b == 1 ? 1 : 2);
+		if (ev) { CGEventSetIntegerValueField(ev, 1 /* click state */, clicks); post(ev); }
+	} else if (m->type == CW_PTR_AXIS && CGEventCreateScrollWheelEvent2) {
+		post(CGEventCreateMouseEvent(0, 5, at, 0));      /* the wheel acts where the pointer is */
+		post(CGEventCreateScrollWheelEvent2(0, 0 /* pixels */, 2, -m->dy256 / 256, -m->dx256 / 256, 0));
+	}
+}
+static void do_key(struct gw *g, const struct cw_key *m) {
+	if (!CGEventCreateKeyboardEvent || m->code >= 128 || (evdev_to_vk[m->code] == 0 && m->code != 30)) return; g->input_ns = m->ts_ns; int vk = evdev_to_vk[m->code], down = m->state != 0;
+	unsigned long long f = vk == 56 || vk == 60 ? 0x20000ull : vk == 59 || vk == 62 ? 0x40000ull : vk == 58 || vk == 61 ? 0x80000ull : vk == 55 || vk == 54 ? 0x100000ull : vk == 57 ? 0x10000ull : 0;
+	if (f) { if (vk == 57) { if (down) kflags ^= f; } else if (down) kflags |= f; else kflags &= ~f; }
+	CFTypeRef ev = CGEventCreateKeyboardEvent(0, (unsigned short)vk, (unsigned char)down); if (ev) { CGEventSetFlags(ev, kflags); post(ev); }
+}
+
 /* messages from the host: 0 = the host closed or asked to stop */
 static int handle_host(void) {
 	struct pollfd p = { fd, 1, 0 };
@@ -131,10 +180,13 @@ static int handle_host(void) {
 		if (hd.len > sizeof buf) return 0; if (hd.len) { size_t got = 0; while (got < hd.len) { ssize_t k = read(fd, buf + got, hd.len - got); if (k <= 0) return 0; got += (size_t)k; } }
 		unsigned id = hd.len >= 4 ? *(unsigned *)buf : 0; struct gw *g = 0; for (int i = 0; i < ngw; i++) if ((unsigned)gws[i].t.id == id) g = &gws[i];
 		if (hd.type == CW_CLOSE) { printf("host asked to close window %u\n", id); if (g) g->dead = 1; }
+		else if (hd.type == CW_POINTER && hd.len >= sizeof(struct cw_pointer) && g) do_pointer(g, (const void *)buf);
+		else if (hd.type == CW_KEY && hd.len >= sizeof(struct cw_key) && g) do_key(g, (const void *)buf);
+		else if (hd.type == CW_FOCUS && hd.len >= sizeof(struct cw_focus) && g) { if (((struct cw_focus *)buf)->focused) { printf("window %u: keyboard focus, raising\n", id); raise_window(g); } }
 		else if (hd.type == CW_CONFIGURE && hd.len >= sizeof(struct cw_configure) && g) {
 			struct cw_configure c; memcpy(&c, buf, sizeof c); int rw = 0, rh = 0, err = -1; unsigned long long a = now_ns();
 			if (g->ax) err = ax_resize(g->ax, g->slot, c.w, c.h, &rw, &rh); else { rw = (int)g->t.w; rh = (int)g->t.h; }
-			printf("window %u: configure %dx%d -> app has %dx%d (AX error %d, %llu ms)\n", id, c.w, c.h, rw, rh, err, (now_ns() - a) / 1000000);
+			printf("window %u: configure %dx%d -> app has %dx%d (AX error %d, %llu ms)\n", id, c.w, c.h, rw, rh, err, (now_ns() - a) / 1000000); refresh_origin(g);
 			struct cw_win_geom ge = { id, rw, rh, 1000 }; send_msg(CW_WIN_GEOM, &ge, sizeof ge, 0, 0);
 		} else printf("host message type %u (%u bytes), ignored\n", hd.type, hd.len);
 	}
@@ -158,6 +210,8 @@ int main(int argc, char **argv) {
 	LOAD(cf, CFStringCreateWithCString); LOAD(cf, CFRelease); LOAD(cf, CFDataGetBytePtr); LOAD(cf, CFDataGetLength);
 	LOAD(cg, CGWindowListCopyWindowInfo); LOAD(cg, CGWindowListCreateImage); LOAD(cg, CGImageGetWidth); LOAD(cg, CGImageGetHeight); LOAD(cg, CGImageGetBytesPerRow);
 	LOAD(cg, CGImageGetBitsPerPixel); LOAD(cg, CGImageGetBitmapInfo); LOAD(cg, CGImageGetDataProvider); LOAD(cg, CGDataProviderCopyData);
+	LOAD(cg, CGEventCreateMouseEvent); LOAD(cg, CGEventCreateKeyboardEvent); LOAD(cg, CGEventCreateScrollWheelEvent2); LOAD(cg, CGEventPost); LOAD(cg, CGEventSetFlags); LOAD(cg, CGEventSetIntegerValueField);
+	LOAD(ax, AXUIElementPerformAction); { CFTypeRef *pt = dlsym(cf, "kCFBooleanTrue"); kTrue = pt ? *pt : 0; }
 	LOAD(cg, CGPreflightScreenCaptureAccess); LOAD(cg, CGRequestScreenCaptureAccess);
 	if (CGPreflightScreenCaptureAccess && !CGPreflightScreenCaptureAccess()) { printf("screen recording not granted yet: asking (grant it in System Settings, then run again)\n"); if (CGRequestScreenCaptureAccess) CGRequestScreenCaptureAccess(); }
 	int trusted = AXIsProcessTrusted ? AXIsProcessTrusted() : 0;
@@ -179,7 +233,11 @@ int main(int argc, char **argv) {
 		unsigned long long ts = now_ns(); int alive = 0;
 		for (int i = 0; i < ngw; i++) { if (gws[i].dead) continue; alive++; if (!stream_one(&gws[i])) goto done; }
 		if (!alive || !handle_host()) break;
-		long long left = 1000000000ll / fps - (long long)(now_ns() - ts); if (left > 0) usleep((unsigned)(left / 1000));
+		for (;;) {      /* wait for the next frame time, but answer the host at once, and capture soon after input */
+			long long left = 1000000000ll / fps - (long long)(now_ns() - ts); if (left <= 0) break;
+			struct pollfd pf = { fd, 1, 0 }; int r = poll(&pf, 1, (int)(left / 1000000) + 1);
+			if (r > 0) { if (!handle_host()) goto done; usleep(30000); break; }
+		}
 	}
 done:
 	for (int i = 0; i < ngw; i++) printf("window %d: sent %llu frames (%llu unchanged skipped), %llu kB\n", gws[i].t.id, gws[i].frames, gws[i].skipped, gws[i].bytes / 1000);

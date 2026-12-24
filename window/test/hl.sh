@@ -12,7 +12,8 @@ start) mkdir -p $S; rt=$(mktemp -d /tmp/corona-hl.XXXXXX); chmod 700 $rt
     for i in $(seq 100); do [ -S $rt/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock ] && break; sleep 0.2; done
     hyprctl output create headless >/dev/null 2>&1; sleep 1
     echo "export XDG_RUNTIME_DIR=$rt WAYLAND_DISPLAY=$WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE=$HYPRLAND_INSTANCE_SIGNATURE" > $S/env
+    setsid nohup "$host/inject" key hold >/dev/null 2>&1 & echo $! > $S/kbd.pid; sleep 0.5   # a keyboard on the seat, or Hyprland gives no keyboard focus
     setsid nohup "$host/corona-win" ${PORT:-7077} >$S/corona-win.log 2>&1 & echo $! > $S/win.pid ); echo started;;
-stop) for f in win hypr; do [ -f $S/$f.pid ] && kill $(cat $S/$f.pid) 2>/dev/null; done; sleep 1; rm -rf $S /tmp/corona-hl.*; echo stopped;;
+stop) for f in win kbd hypr; do [ -f $S/$f.pid ] && kill $(cat $S/$f.pid) 2>/dev/null; done; sleep 1; rm -rf $S /tmp/corona-hl.*; echo stopped;;
 env) cat $S/env;;
 esac

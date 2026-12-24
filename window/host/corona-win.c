@@ -61,7 +61,7 @@ static volatile sig_atomic_t quitting;
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static void use(struct win *w) { cur_ci = w->ci; }
-static struct win *find(uint32_t id) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].id == id) return &wins[i]; return NULL; }
+static struct win *find(uint32_t id) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].id == id && wins[i].ci == cur_ci) return &wins[i]; return NULL; }   /* ids are per guest connection */
 static struct win *by_surface(struct wl_surface *s) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].surf == s) return &wins[i]; return NULL; }
 static int send_all(int fd, const void *p, size_t n) {
 	const char *c = p; while (n) { ssize_t k = write(fd, c, n); if (k <= 0) { if (errno == EINTR) continue; return -1; } c += k; n -= (size_t)k; }

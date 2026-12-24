@@ -1,0 +1,10 @@
+corona-win: stats id=1 15.4 fps 97 kB/s | delivery avg 0.73 ms max 1.64 ms (n=31) | input->frame avg 60.87 ms max 107.74 ms (n=2) | drops 0
+corona-win: stats id=1 15.5 fps 95 kB/s | delivery avg 0.84 ms max 2.85 ms (n=31) | input->frame avg 38.91 ms max 41.22 ms (n=2) | drops 0
+corona-win: stats id=1 16.0 fps 97 kB/s | delivery avg 0.99 ms max 3.76 ms (n=33) | input->frame avg 25.13 ms max 41.23 ms (n=3) | drops 0
+corona-win: stats id=1 15.7 fps 94 kB/s | delivery avg 0.87 ms max 3.93 ms (n=32) | input->frame avg 31.57 ms max 43.16 ms (n=3) | drops 0
+corona-win: stats id=75 2.0 fps 0 kB/s | delivery avg 3530901.69 ms max 3530902.45 ms (n=4) | input->frame avg 1078.61 ms max 1078.61 ms (n=1) | drops 0
+corona-win: stats id=75 3.4 fps 34 kB/s | delivery avg 3530902.12 ms max 3530905.39 ms (n=7) | input->frame avg 283.67 ms max 413.35 ms (n=5) | drops 0
+corona-win: stats id=33 2.3 fps 2937 kB/s | delivery avg 3530923.54 ms max 3530935.35 ms (n=5) | input->frame avg 193.21 ms max 193.21 ms (n=1) | drops 0
+corona-win: stats id=75 1.4 fps 228 kB/s | delivery avg 3530903.66 ms max 3530908.49 ms (n=3) | input->frame avg 521.46 ms max 521.46 ms (n=1) | drops 0
+corona-win: stats id=33 1.5 fps 859 kB/s | delivery avg 3530914.49 ms max 3530937.90 ms (n=3) | input->frame avg 293.80 ms max 342.07 ms (n=2) | drops 0
+corona-win: stats id=33 0.4 fps 753 kB/s | delivery avg 3530955.87 ms max 3530955.87 ms (n=1) | input->frame avg 272.83 ms max 272.83 ms (n=1) | drops 0

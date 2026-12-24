@@ -1,4 +1,7 @@
 /* inject: test driver that moves/clicks/scrolls a virtual pointer in the headless compositor (zwlr_virtual_pointer_v1).
+ * inject key TOKENS: evdev codes from a standard US keymap: N = press and release, +N down, -N up, mN = set held modifier mask
+ *   (1 shift, 4 ctrl, 8 alt, 64 super), e.g. inject key m4 46 m0 types ctrl+c. Keys go to the focused window.
+ * inject key hold: keep a virtual keyboard on the seat until killed (no keyboard, no keyboard focus)
  * usage: inject move X Y | click X Y [button=272] | scroll X Y N      (X Y are layout pixels of a 1920x1080 output) */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -7,24 +10,45 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <sys/mman.h>
+#include <xkbcommon/xkbcommon.h>
 #include "virtual-pointer-client-protocol.h"
+#include "virtual-keyboard-client-protocol.h"
+static struct zwp_virtual_keyboard_manager_v1 *kmgr;
 static struct zwlr_virtual_pointer_manager_v1 *mgr; static struct wl_seat *seat;
 static void g(void *d, struct wl_registry *r, uint32_t n, const char *i, uint32_t v) {
 	(void)d; (void)v;
 	if (!strcmp(i, "zwlr_virtual_pointer_manager_v1")) mgr = wl_registry_bind(r, n, &zwlr_virtual_pointer_manager_v1_interface, 1);
+	else if (!strcmp(i, "zwp_virtual_keyboard_manager_v1")) kmgr = wl_registry_bind(r, n, &zwp_virtual_keyboard_manager_v1_interface, 1);
 	else if (!strcmp(i, "wl_seat") && !seat) seat = wl_registry_bind(r, n, &wl_seat_interface, 1);
 }
 static void gr(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
 static const struct wl_registry_listener rl = { g, gr };
 static uint32_t ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint32_t)(t.tv_sec * 1000 + t.tv_nsec / 1000000); }
 int main(int argc, char **argv) {
+	if (argc >= 3 && !strcmp(argv[1], "key")) {
+		struct wl_display *d = wl_display_connect(NULL); if (!d) { fprintf(stderr, "inject: no display\n"); return 1; }
+		struct wl_registry *r = wl_display_get_registry(d); wl_registry_add_listener(r, &rl, NULL); wl_display_roundtrip(d);
+		if (!kmgr) { fprintf(stderr, "inject: no virtual keyboard manager\n"); return 1; }
+		struct zwp_virtual_keyboard_v1 *k = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(kmgr, seat);
+		struct xkb_context *xc = xkb_context_new(XKB_CONTEXT_NO_FLAGS); struct xkb_rule_names rn = { 0, 0, "us", 0, 0 };
+		struct xkb_keymap *km = xkb_keymap_new_from_names(xc, &rn, XKB_KEYMAP_COMPILE_NO_FLAGS); char *str = xkb_keymap_get_as_string(km, XKB_KEYMAP_FORMAT_TEXT_V1);
+		size_t n = strlen(str) + 1; int fd = memfd_create("km", 0); if (ftruncate(fd, (off_t)n) || write(fd, str, n) != (ssize_t)n) return 1;
+		zwp_virtual_keyboard_v1_keymap(k, 1, fd, (uint32_t)n); wl_display_roundtrip(d); usleep(400000);   /* the compositor then gives the new keyboard focus to the client under the pointer */
+		if (!strcmp(argv[2], "hold")) { for (;;) pause(); }   /* keep the keyboard on the seat so that clicks give keyboard focus */
+		for (int i = 2; i < argc; i++) { const char *t = argv[i];
+			if (t[0] == 'm') { zwp_virtual_keyboard_v1_modifiers(k, (uint32_t)atoi(t + 1), 0, 0, 0); }
+			else if (t[0] == '+' || t[0] == '-') zwp_virtual_keyboard_v1_key(k, ms(), (uint32_t)atoi(t + 1), t[0] == '+');
+			else { zwp_virtual_keyboard_v1_key(k, ms(), (uint32_t)atoi(t), 1); wl_display_roundtrip(d); usleep(20000); zwp_virtual_keyboard_v1_key(k, ms(), (uint32_t)atoi(t), 0); }
+			wl_display_roundtrip(d); usleep(40000); }
+		return 0; }
 	if (argc < 4) { fprintf(stderr, "usage: inject move|click|scroll X Y [arg]\n"); return 2; }
 	struct wl_display *d = wl_display_connect(NULL); if (!d) { fprintf(stderr, "inject: no display\n"); return 1; }
 	struct wl_registry *r = wl_display_get_registry(d); wl_registry_add_listener(r, &rl, NULL); wl_display_roundtrip(d);
 	if (!mgr) { fprintf(stderr, "inject: no virtual pointer manager\n"); return 1; }
 	struct zwlr_virtual_pointer_v1 *p = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(mgr, seat);
 	unsigned x = (unsigned)atoi(argv[2]), y = (unsigned)atoi(argv[3]);
-	zwlr_virtual_pointer_v1_motion_absolute(p, ms(), x, y, 1920, 1080); zwlr_virtual_pointer_v1_frame(p); wl_display_roundtrip(d); usleep(30000);
+	zwlr_virtual_pointer_v1_motion_absolute(p, ms(), x, y, 1920, 1080); zwlr_virtual_pointer_v1_frame(p); wl_display_roundtrip(d); usleep(120000);
 	if (!strcmp(argv[1], "click")) {
 		unsigned b = argc > 4 ? (unsigned)atoi(argv[4]) : 272;
 		zwlr_virtual_pointer_v1_button(p, ms(), b, 1); zwlr_virtual_pointer_v1_frame(p); wl_display_roundtrip(d); usleep(30000);

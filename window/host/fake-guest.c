@@ -31,7 +31,8 @@ static void sendm(uint32_t type, const void *b, size_t n, const void *x, size_t 
 	struct cw_hdr h = { (uint32_t)(n + xn), type }; writeall(&h, sizeof h); writeall(b, n); if (xn) writeall(x, xn);
 }
 static void px_set(struct fw *w, int x, int y, uint8_t r, uint8_t g, uint8_t b) {
-	if (x < 0 || y < 0 || x >= w->w || y >= w->h) return; uint8_t *p = w->px + ((size_t)y * w->w + x) * 4; p[0] = b; p[1] = g; p[2] = r; p[3] = 255;
+	if (x < 0 || y < 0 || x >= w->w || y >= w->h) return;
+	uint8_t *p = w->px + ((size_t)y * w->w + x) * 4; p[0] = b; p[1] = g; p[2] = r; p[3] = 255;
 }
 static void background(struct fw *w) {
 	free(w->px); w->px = malloc((size_t)w->w * w->h * 4);
@@ -80,7 +81,8 @@ int main(int argc, char **argv) {
 		else if (!strncmp(argv[i], "n=", 2)) n = atoi(argv[i] + 2); else if (!strncmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4);
 		else if (!strcmp(argv[i], "mode=die")) die = 1; else if (!strncmp(argv[i], "size=", 5)) sscanf(argv[i] + 5, "%dx%d", &W, &H);
 	}
-	if (n < 1 || n > 6) n = 2; if (fps < 1) fps = 60;
+	if (n < 1 || n > 6) n = 2;
+	if (fps < 1) fps = 60;
 	fd = socket(AF_INET, SOCK_STREAM, 0); int one = 1; setsockopt(fd, IPPROTO_TCP, 1 /* TCP_NODELAY */, &one, sizeof one);
 	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
 	if (connect(fd, (void *)&sa, sizeof sa) < 0) { perror("fake-guest: connect"); return 1; }
@@ -148,7 +150,7 @@ int main(int argc, char **argv) {
 				struct cw_rect rs[2] = { old, clip(w, w->barx, by, 40, 20) }; send_frame(w, rs, 2);
 			}
 		}
-		if (pop->live && t - pop->born > 3.0) { pop->live = 0; struct cw_win_remove r = { pop->id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); fprintf(stderr, "fake-guest: popup closed by the guest\n"); }
+		if (pop->live && t - pop->born > 6.0) { pop->live = 0; struct cw_win_remove r = { pop->id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); fprintf(stderr, "fake-guest: popup closed by the guest\n"); }
 		if (t - last_title >= 1.0) { last_title = t; ticks++; char s[64]; for (int i = 0; i < n; i++) if (ws[i].live) { snprintf(s, sizeof s, "Fake window %u - tick %d", ws[i].id, ticks); send_title(&ws[i], s); } }
 		if (!focus_sent && t > 1.5 && n > 1 && ws[1].live) { focus_sent = 1; struct cw_win_focus f = { 2, 1 }; sendm(CW_WIN_FOCUS, &f, sizeof f, NULL, 0); }
 		if (die && t > secs / 2) {       /* the guest dies in the middle of a frame: header says a lot, only a little arrives */
