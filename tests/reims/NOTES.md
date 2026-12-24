@@ -9,14 +9,6 @@ Running log. Host kernels: 7.3.0-1-83-ARCH (start), 7.3.0-1-92-ARCH (after the p
 - Restore image: macOS 27.2.1 (26B131), 25595954706 bytes, SHA-256 from ipsw.me checked after download.
 - Host: Vulkan, /dev/kvm usable, no benchmark running, 14+ GB available at start.
 
-## grove boot (first real test): findings
-1. `grove boot arm` armed a resume; after the planned reboot it fired at 23:31:21 and gave up at 23:31:29 with
-   `grove.HerdrError: pane wFH:p1 not found`, before herdr had restored the pane. `deliver()` in boot.py retries only
-   errors matching NOT_SENT, and this error does not match. The resume was typed by hand instead.
-2. The resume is a user systemd unit; with `Linger=no` it cannot run after an unattended unlock (linger was enabled
-   later by the user).
-3. `grove boot preflight` warned that the systemd runtime watchdog is off and `RebootWatchdogUSec` is not reported.
-
 ## Other findings
 - Two curls resuming one file (-C -) were started by mistake once; the file is verified by SHA-256 before use.
 
@@ -34,7 +26,7 @@ Running log. Host kernels: 7.3.0-1-83-ARCH (start), 7.3.0-1-92-ARCH (after the p
 **macOS reaches a GPU-drawn desktop** (evidence/boot1-desktop.png: Finder, Dock, widgets, Liquid Glass pages in
 Setup Assistant). Setup Assistant was driven over QMP input (scripts/vmin.py) with a local test account only
 (account name came out as `testtesttest`; no Apple Account; Location, Analytics off; FileVault off). Apple's macOS
-licence was accepted for this VM at the user's explicit say-so. Remote Login on; "full disk access for remote users"
+licence was accepted for this VM by the Mac's owner. Remote Login on; "full disk access for remote users"
 off. The test password lives outside the repository in a mode-600 file.
 
 | | |

@@ -1,47 +1,88 @@
 # aurora-corona
 
-Real macOS apps (Chrome, Gemini, anything native) on an Apple Silicon Mac running
-[Aurora Silicon](https://github.com/aurora-silicon) Linux, next to Linux apps, on the same desktop.
+macOS apps as normal windows on [Aurora](https://github.com/aurora-silicon) Linux, on an Apple Silicon Mac: tiled by
+Hyprland, next to your Linux apps.
 
-**Linux keeps the hardware.** Its drivers, its firmware and its scheduling stay in charge. macOS runs as a guest and
-reaches the real components through Linux, with paravirtual devices that pass the hardware's own formats (GPU command
-buffers, video bitstreams, Neural Engine programs) instead of emulating hardware.
+> [!WARNING]
+> **Very much a work in progress.** It works, and it is buggy and laggy. It has run on one Mac (M2 Pro), setup is manual,
+> and things will break. Don't rely on it for anything yet.
 
-The design is [#1](https://github.com/JJRPF/aurora-corona/issues/1). The plan and its steps are in the comments there.
+![A Linux terminal, Safari and TextEdit tiled side by side in Hyprland](docs/three-tiles.png)
 
-## Why a Mac running Aurora
+*A Linux terminal, Safari and TextEdit, each its own tile. Taken in a nested test session.*
 
-- **Same chip:** what macOS's frameworks produce is already in the format this hardware reads, so Linux checks and
-  schedules it rather than translating it.
-- **Same page size:** macOS on Apple Silicon and Aurora both use 16 KiB pages.
-- **Shared memory and IOMMU:** buffers pass by reference, so a macOS window reaches the Linux compositor with no copy.
-- **Your own macOS:** it is already installed on the same Mac. The system disk and Apple's kexts come from your
-  installation, never from this repository.
+## How it works
 
-## Where it starts
+- macOS runs in a KVM virtual machine, using [reims-vgpu](https://github.com/steelbrain/reims-vgpu) by steelbrain. Reims is
+  what makes this possible: it boots macOS and lets it draw on the Mac's real GPU, through Aurora's GPU driver.
+- A small helper inside macOS captures each window and passes on its size, title and menus.
+- A Linux program shows each macOS window as its own Wayland window. Mouse, keyboard, resizing and closing go back the other way.
 
-[xnulinux](https://github.com/AFK-surf/xnulinux) runs XNU as a Linux kernel module and boots macOS 27 to its desktop.
-Its host needs 4 KiB pages, and Aurora's kernel uses 16 KiB, so step 1
-([#2](https://github.com/JJRPF/aurora-corona/issues/2)) runs it unchanged in a 4 KiB Linux VM under Aurora's KVM. The
-target after that is XNU as a 16 KiB KVM guest, so stage-2 page tables and the IOMMU enforce what macOS can reach.
+Linux keeps the hardware. macOS is only a guest.
 
-## What macOS gets
+## What works
 
-| Component | Linux keeps | macOS gets |
-|---|---|---|
-| GPU | Aurora's GPU driver and firmware scheduling | Metal through Vulkan first; Apple's own GPU driver on the shared GPU as the goal |
-| Neural Engine | Aurora's ANE driver | CoreML on the real ANE |
-| Video | Aurora's decode and encode drivers | VideoToolbox hardware codecs |
-| Display | The display controller and the compositor | Each macOS window as a Wayland window |
-| Audio | PipeWire, with speaker protection in charge | A CoreAudio driver into PipeWire |
-| Touch ID | The Secure Enclave, never handed over | "User confirmed", yes or no |
+Tested on a MacBook Pro with M2 Pro (J414s), Aurora kernel 7.3, macOS 27.2.1 as the guest.
+
+| App | State |
+|---|---|
+| Safari | Opens, tiles, resizes, several windows. Also used on a real desktop: usable, laggy |
+| TextEdit | Typing, menus, save dialog |
+| Notes, System Settings | Open and tile. Little else tested |
+| Preview | Opens a PDF. Shows nothing without a file |
+| Calculator | Floats at its own fixed size |
+
+Also working: mouse, scrolling, keyboard, right-click menus, the app's menu bar on F10, sharp text on a 2x screen, and
+copying text between Linux and macOS (off unless you ask for it).
+
+macOS takes about 40 seconds to start. After that, an app opens in about 10.
+
+## Known problems
+
+- **Lag.** There is a noticeable delay between an action and the picture. Every frame is copied out of the GPU, sent to Linux
+  and loaded back onto the GPU.
+- **Slow full-window motion.** 9 to 10 frames per second on a 3024x1964 screen when every pixel changes. Small changes run at
+  about 50.
+- **Dragging a macOS window by its title or tab bar** shows the wrong picture.
+- **The green full-screen button** traps the window in full screen. Ctrl+Cmd+F inside macOS gets it out.
+- **WebGL** goes black while something else uses the GPU heavily.
+- **Not there yet:** drag and drop, tooltips, images or files on the clipboard, microphone and camera, the Neural Engine.
+- **Not tested:** audible sound, sleep while macOS runs, any other Mac.
+
+## Trying it
+
+There is no installer, and the scripts still assume the test VM's user name and paths, so expect to read and edit them.
+
+The window code is in the draft pull request [#8](https://github.com/JJRPF/aurora-corona/pull/8), not on `main` yet. Its
+`window/README.md` has the commands. How the VM was made is in [tests/reims/NOTES.md](tests/reims/NOTES.md).
+
+You need an Apple Silicon Mac running Aurora, about 10 GB of free memory, a
+[Reims release](https://github.com/steelbrain/reims-vgpu/releases), and a macOS restore image from Apple.
+
+## Plan
+
+1. Fix the lag that isn't the GPU's fault, dragging, and full screen.
+2. **Stop copying frames:** show the picture macOS already drew on the GPU directly in Hyprland.
+3. Make setup simple: no fixed names or paths, launcher entries for macOS apps.
+4. Sound, video codecs and the Neural Engine through Aurora's drivers.
+5. Research: run Apple-compiled GPU code directly, on top of the work in Aurora's Mesa.
+
+Details and history: [#1](https://github.com/JJRPF/aurora-corona/issues/1). The project first planned to use
+[xnulinux](https://github.com/AFK-surf/xnulinux); Reims already did what those steps were working toward, so that path is parked.
+
+## Related work
+
+[WSML](https://github.com/akitaonrails/WSM-Linux) shows Mac apps as Linux windows on Intel and AMD PCs, also on top of Reims.
+aurora-corona is separate code for Apple Silicon Macs.
 
 ## Rules
 
-- **Clean room.** The macOS-side drivers are our own code, written from interface facts. This repository holds no
-  Apple code, decompiled listings, firmware, kernelcaches or disk images.
-- **Hardware safety** follows Aurora Silicon's rules wherever Apple's drivers reach real registers.
-- **Opt-in.** Nothing changes on a Mac that doesn't install this.
-- **Your own Mac and your own macOS only.** This is not a way to run macOS on other hardware.
+- **Nothing of Apple's is in this repository:** no code, firmware, decompiled listings or disk images. You bring your own macOS.
+- **Your own Mac only.** This is not a way to run macOS on other hardware. Apple's licence terms are yours to read and accept.
+- **macOS's protections stay on** in the guest, including System Integrity Protection.
 
-Not affiliated with or endorsed by Apple. macOS, Metal and XNU are trademarks of Apple Inc.
+## Licence
+
+`GPL-2.0-or-later OR LGPL-3.0-or-later`, the same as reims-vgpu. See [LICENSE](LICENSE).
+
+Not affiliated with or endorsed by Apple or Aurora Silicon. macOS and Metal are trademarks of Apple Inc.
