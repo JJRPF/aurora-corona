@@ -19,3 +19,13 @@ Running log. Host kernels: 7.3.0-1-83-ARCH (start), 7.3.0-1-92-ARCH (after the p
 
 ## Other findings
 - Two curls resuming one file (-C -) were started by mistake once; the file is verified by SHA-256 before use.
+
+## Boot 1 (23:45)
+- First `reims-ctl start` failed: the prebuilt QEMU needs libspice-server.so.1, not packaged in the archive. Fixed
+  with `sudo pacman -S spice` (extra repo, 287 KiB). Sudo use #1.
+- `reims-ctl create macos --ipsw <27.2.1> --cpus 4 --memory 8G --disk-size 80G` restored the VM (it asks Apple to
+  sign the VM's tickets: a network call to Apple during create). First boot made the Data volume and reset; second
+  start reached Setup Assistant (GPU-composited, screenshot in evidence/) within about 60 s of the start command.
+- Host memory at baseline: Shmem 1.85 GB, dma-buf total 278 MB; 60 s into boot 1: Shmem 11.6 GB (8 GB guest RAM memfd),
+  dma-buf 338 MB. dma-buf total read with `sudo -n cat /sys/kernel/debug/dma_buf/bufinfo` (sudo use #2, read-only).
+- Screenshots: QMP `screendump` on the VM's qmp.sock (scripts/qmp.py).
