@@ -1,13 +1,13 @@
 fake-guest: configure id=1 1920x1080
-fake-guest: id=1 now 1920x1080
 fake-guest: host focus id=1 1
-fake-guest: configure id=2 1920x1080
+fake-guest: configure id=2 950x1060
+fake-guest: id=1 now 1920x1080
+fake-guest: id=2 now 950x1060
 fake-guest: host focus id=1 0
 fake-guest: host focus id=2 1
 fake-guest: configure id=1 941x1056
-fake-guest: id=1 now 941x1056
-fake-guest: id=2 now 1920x1080
 fake-guest: configure id=2 941x1056
+fake-guest: id=1 now 941x1056
 fake-guest: id=2 now 941x1056
 fake-guest: configure id=1 1141x1056
 fake-guest: configure id=2 741x1056

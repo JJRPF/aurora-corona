@@ -95,3 +95,18 @@ self-signed corona-dev identity so the Screen Recording and Accessibility grants
 on every call (output is read from a file). Tests: window/test/run-headless.sh DIR (fake guest, 0 failures); with the real guest:
 window/agent/run-agent.sh winstream "#WINDOWID" ... sck=display fps=60 secs=N host=127.0.0.1 with `scripts/guest.sh tunnel 7077`
 and `window/test/hl.sh start` on the host.
+
+## Steps 2 to 4 finished (2026-12-24, launcher's second list), all with the real guest
+
+- `scripts/corona open APP [--clipboard]` (evidence/corona-open-*.txt, *.png): checks memory (10 GB) and starts the VM if needed, logs in the
+  console user from the password file, installs the signed helper at /private/tmp/winstream (the permission grants are for that path) and ONE
+  LaunchAgent (`corona.agent`, arguments from `~/.corona/args`), opens the reverse tunnel, starts corona-win in the current Wayland session and
+  `open -a APP`. Windows of the app become tiles; Cmd+N makes a new tile, Cmd+W removes one and the other grows back; closing the last one
+  ends the helper and the command, which stops only what it started (by pid). The VM stays up; `corona stop` shuts it down.
+  Save sheet: TextEdit's "keep this document" sheet appears inside its tile and its buttons work (evidence/corona-open-save-sheet-inside-tile.png).
+  Known gaps: macOS banners ("winstream can run in the background") still show up in tiles under them; the helper is not run at login;
+  the CLI assumes the test VM's user and paths (REIMS_CTL, CORONA_QMP, REIMS_PW_FILE override some).
+- Clipboard (evidence/clipboard-test.txt): plain text both ways, only with `--clipboard`; nothing is logged, not even the length.
+  Not done: images, files, rich text, and no check that the text came from a user action (macOS may start asking for paste permission).
+- Fixed-size apps: Calculator floats at 230x408 (evidence/fixed-size-calculator-floats.png). Rounded corners are transparent
+  (the helper masks them with the radius it knows, 16 pt by default; windows with another radius show a thin rim).

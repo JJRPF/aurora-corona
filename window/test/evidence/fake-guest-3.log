@@ -1,6 +1,6 @@
 fake-guest: configure id=1 1920x1080
-fake-guest: host focus id=1 1
 fake-guest: id=1 now 1920x1080
+fake-guest: host focus id=1 1
 fake-guest: configure id=1 1896x1056
 fake-guest: id=1 now 1896x1056
 fake-guest: dying mid-frame now

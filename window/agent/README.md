@@ -22,12 +22,22 @@ Built on Linux with `build.sh` (clang + ld64.lld + our own libSystem stub): no A
 4. Hyprland headless: the runtime dir path must be short (unix socket limit), see `../test/hl.sh`.
 
 ## Not done yet
-Input back to the guest and resize from Hyprland (CONFIGURE arrives, the agent only logs it; needs the Accessibility grant and AX calls), popups,
-ScreenCaptureKit (the proper streaming API, needs hand-written Objective-C runtime calls), clock offset, a measured latency.
+Menu bar menus (outside every window), tooltips, drag and drop, rich clipboard types (images, files), several guest displays or Spaces,
+windows on another Space, per-window capture without the other windows (see the filter finding below), a signed and notarised helper.
 
 ## Capture modes and arguments (winstream)
-`winstream OWNER|#ID... [sck=display|sck=1|sck=count|sck=displaycount] [fps=N] [host=IP] [port=N] [secs=N]`.
-Default capture is CGWindowListCreateImage (about 5 fps at 1896x1050). `sck=display` is the fast one (58 fps when little changes, about 20 fps when every pixel changes, measured on the host): one ScreenCaptureKit
-stream of the whole display, cut into windows and popups in the callback. `sck=1` is one stream per window (slow, about 10 fps).
-`sck=count` and `sck=displaycount` only count delivered frames (for measuring). Popups (same process, layer above 0) are streamed
-automatically; closing from the host presses the AXCloseButton.
+Normally run through `scripts/corona open APP`; by hand: `winstream (OWNER|#ID...|app=NAME|@ARGFILE) [options]`.
+- `app=NAME` follows an app: all its windows become tiles, new windows become new tiles, a closed window removes its tile, and the helper
+  ends when the last one is gone (it waits up to 60 s for the first window). `OWNER` or `#ID` streams just those windows.
+- `@FILE` reads the arguments from a file (used by the one LaunchAgent the CLI installs; a new LaunchAgent plist each run makes macOS
+  show a "can run in the background" banner each time).
+- `fps=N` (default 30), `host=IP`, `port=N`, `secs=N`, `clip=1` (clipboard text both ways, the host must allow it too), `radius=N` (corner
+  radius in points that is made transparent, default 16), `noshadow=1`.
+- `sck=1` (default) ScreenCaptureKit; `sck=0` CGWindowListCreateImage (about 5 fps). `filt=none` (default), `filt=exclude`, `filt=include`.
+  FINDING: any window filter on the display stream halves ScreenCaptureKit to about 10 fps, so the default is ONE unfiltered display stream,
+  cut into windows in the callback: 58 fps when little changes, about 20 fps when every pixel changes (measured on the Linux side).
+  Consequences: whatever macOS draws above a tile (notification banners, another window over it) is captured too. The helper packs the
+  tiles into the guest screen so they do not overlap each other, and every new LaunchAgent plist adds a banner, hence the single plist.
+- Sheets and save dialogs (AXSheet) get no tile of their own: they are drawn inside their window's tile and clicks reach them.
+- Fixed-size windows (Calculator): the helper tries to enlarge each new window once; if it stays, min = max is sent in the add message and
+  Hyprland floats the tile at that size.

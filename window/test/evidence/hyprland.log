@@ -47,7 +47,7 @@ DEBUG ]: [Config::initConfigManager] [cfg] Config is either explicit or special
 DEBUG ]: [CCompositor::initManagers] Creating the Error Overlay!
 DEBUG ]: [CCompositor::initManagers] Creating the LayoutManager!
 DEBUG ]: [CCompositor::initManagers] Creating the TokenManager!
-DEBUG ]: [Config::Lua::CConfigManager::postConfigReload] Disabling stdout logs (debug.enable_stdout_logs = 0). Further logs will be written to /tmp/corona-hl.foJmgX/hypr/11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947_1798102433_596830855/hyprland.log
+DEBUG ]: [Config::Lua::CConfigManager::postConfigReload] Disabling stdout logs (debug.enable_stdout_logs = 0). Further logs will be written to /tmp/corona-hl.dWjV81/hypr/11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947_1798104539_2140863033/hyprland.log
 DEBUG ]: [CCompositor::initManagers] Creating the PointerManager!
 DEBUG ]: [CCompositor::initManagers] Creating the AsyncResourceGatherer!
 The XKEYBOARD keymap compiler (xkbcomp) reports:
@@ -58,4 +58,4 @@ The XKEYBOARD keymap compiler (xkbcomp) reports:
 > Warning:          Virtual modifier ScrollLock multiply defined
 >                   Using 0, ignoring 0
 Errors from xkbcomp are not fatal to the X server
-(EE) could not connect to wayland server
+(EE) failed to write to Xwayland fd: Broken pipe
