@@ -1,0 +1,14 @@
+corona-win: stats id=33 3.8 fps 4654 kB/s | delivery avg 3530932.91 ms max 3530948.91 ms (n=8) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=75 2.4 fps 1 kB/s | delivery avg 3530901.50 ms max 3530902.60 ms (n=5) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=33 3.8 fps 4716 kB/s | delivery avg 3530932.33 ms max 3530940.41 ms (n=8) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=75 2.9 fps 1 kB/s | delivery avg 3530901.22 ms max 3530901.70 ms (n=6) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=33 3.7 fps 4581 kB/s | delivery avg 3530937.47 ms max 3530945.40 ms (n=8) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=75 2.3 fps 1 kB/s | delivery avg 3530901.02 ms max 3530901.68 ms (n=5) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=33 3.9 fps 4729 kB/s | delivery avg 3530932.07 ms max 3530940.81 ms (n=8) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=75 2.4 fps 1 kB/s | delivery avg 3530901.24 ms max 3530901.92 ms (n=5) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=33 3.9 fps 4824 kB/s | delivery avg 3530930.29 ms max 3530943.08 ms (n=8) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=75 3.0 fps 1 kB/s | delivery avg 3530901.14 ms max 3530901.50 ms (n=6) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=33 4.0 fps 4898 kB/s | delivery avg 3530927.98 ms max 3530931.84 ms (n=8) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=75 3.0 fps 1 kB/s | delivery avg 3530901.93 ms max 3530904.22 ms (n=6) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=33 3.9 fps 4786 kB/s | delivery avg 3530932.59 ms max 3530939.29 ms (n=8) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=75 2.9 fps 1 kB/s | delivery avg 3530901.11 ms max 3530902.05 ms (n=6) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0

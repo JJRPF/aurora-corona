@@ -1,0 +1,11 @@
+accessibility: trusted
+window 33 (slot 0): pid=437 941x1050 owner="Safari" title="corona animation test", accessibility element found
+window 75 (slot 1): pid=1038 941x1050 owner="TextEdit" title="Untitled", accessibility element found
+window 33: first image 941x1050, 32 bits per pixel, bytes per row 3776, bitmap info 0x2002
+window 75: first image 941x1050, 32 bits per pixel, bytes per row 3776, bitmap info 0x2002
+window 33: configure 950x1060 -> app has 950x1050 (AX error 0, 129 ms)
+window 75: configure 950x530 -> app has 950x530 (AX error 0, 122 ms)
+window 33: configure 941x521 -> app has 941x521 (AX error 0, 187 ms)
+window 75: configure 941x521 -> app has 941x521 (AX error 0, 108 ms)
+window 33: sent 194 frames (0 unchanged skipped), 241398 kB
+window 75: sent 137 frames (57 unchanged skipped), 5946 kB

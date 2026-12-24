@@ -37,7 +37,7 @@ struct buf { struct win *w; struct wl_buffer *b; uint8_t *mem; size_t size; int 
 struct win {
 	int used; uint32_t id, kind, parent; int32_t px, py;
 	struct wl_surface *surf; struct xdg_surface *xs; struct xdg_toplevel *tl; struct xdg_popup *pop; struct wp_viewport *vp;
-	int configured;
+	int configured; int ci;          /* ci: which guest connection owns this window */
 	int32_t pend_w, pend_h;         /* last size the compositor asked for (0 = no preference) */
 	int32_t sent_w, sent_h;         /* last size sent to the guest */
 	int inflight;
@@ -54,10 +54,13 @@ static struct wl_display *dpy; static struct wl_compositor *comp; static struct 
 static struct xdg_wm_base *wm; static struct wp_viewporter *vpr; static struct wl_seat *seat;
 static struct wl_pointer *ptr; static struct wl_keyboard *kbd;
 static uint32_t last_serial; static struct win *ptr_win, *kbd_win;
-static int conn = -1, fit_scale;
+#define NCONN 4
+static struct { int fd; size_t rl; uint8_t *rb; } conns[NCONN]; static int cur_ci, fit_scale;
+#define conn (conns[cur_ci].fd)       /* the connection of the window being handled; use(w) selects it */
 static volatile sig_atomic_t quitting;
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static void use(struct win *w) { cur_ci = w->ci; }
 static struct win *find(uint32_t id) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].id == id) return &wins[i]; return NULL; }
 static struct win *by_surface(struct wl_surface *s) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].surf == s) return &wins[i]; return NULL; }
 static int send_all(int fd, const void *p, size_t n) {
@@ -70,7 +73,7 @@ static void send_msg(uint32_t type, const void *body, size_t n) {
 	if (send_all(conn, &h, sizeof h) < 0 || send_all(conn, body, n) < 0) fprintf(stderr, "corona-win: write to guest failed\n");
 }
 static void send_configure(struct win *w, int32_t cw, int32_t ch) {
-	if (conn < 0 || cw <= 0 || ch <= 0) return;
+	use(w); if (conn < 0 || cw <= 0 || ch <= 0) return;
 	struct cw_configure c = { w->id, cw, ch }; send_msg(CW_CONFIGURE, &c, sizeof c);
 	w->sent_w = cw; w->sent_h = ch; w->inflight = 1; fprintf(stderr, "corona-win: configure id=%u %dx%d -> guest\n", w->id, cw, ch);
 }
@@ -132,7 +135,7 @@ static void xs_configure(void *d, struct xdg_surface *xs, uint32_t serial) {
 }
 static const struct xdg_surface_listener xs_l = { xs_configure };
 static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *st) { (void)t; (void)st; struct win *x = d; x->pend_w = w; x->pend_h = h; }
-static void tl_close(void *d, struct xdg_toplevel *t) { (void)t; struct win *w = d; fprintf(stderr, "corona-win: close requested by compositor id=%u\n", w->id); struct cw_close c = { w->id }; send_msg(CW_CLOSE, &c, sizeof c); }
+static void tl_close(void *d, struct xdg_toplevel *t) { (void)t; struct win *w = d; fprintf(stderr, "corona-win: close requested by compositor id=%u\n", w->id); use(w); struct cw_close c = { w->id }; send_msg(CW_CLOSE, &c, sizeof c); }
 static void tl_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) { (void)d; (void)t; (void)w; (void)h; }
 static void tl_caps(void *d, struct xdg_toplevel *t, struct wl_array *c) { (void)d; (void)t; (void)c; }
 static const struct xdg_toplevel_listener tl_l = { tl_configure, tl_close, tl_bounds, tl_caps };
@@ -140,32 +143,32 @@ static void pop_configure(void *d, struct xdg_popup *p, int32_t x, int32_t y, in
 static void destroy_win(struct win *w);
 static void pop_done(void *d, struct xdg_popup *p) {
 	(void)p; struct win *w = d; fprintf(stderr, "corona-win: popup dismissed by compositor id=%u\n", w->id);
-	struct cw_popup_done m = { w->id }; send_msg(CW_POPUP_DONE, &m, sizeof m); destroy_win(w);
+	use(w); struct cw_popup_done m = { w->id }; send_msg(CW_POPUP_DONE, &m, sizeof m); destroy_win(w);
 }
 static void pop_repos(void *d, struct xdg_popup *p, uint32_t t) { (void)d; (void)p; (void)t; }
 static const struct xdg_popup_listener pop_l = { pop_configure, pop_done, pop_repos };
 
 /* ---- seat ---- */
 static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-	(void)d; (void)p; last_serial = s; ptr_win = by_surface(sf); if (!ptr_win) return;
+	(void)d; (void)p; last_serial = s; ptr_win = by_surface(sf); if (!ptr_win) return; use(ptr_win);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_ENTER, wl_fixed_to_int(x), wl_fixed_to_int(y), 0, 0, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m);
 }
 static void p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf) {
-	(void)d; (void)p; (void)s; struct win *w = by_surface(sf); if (!w) return;
+	(void)d; (void)p; (void)s; struct win *w = by_surface(sf); if (!w) return; use(w);
 	struct cw_pointer m = { w->id, CW_PTR_LEAVE, 0, 0, 0, 0, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m); if (ptr_win == w) ptr_win = NULL;
 }
 static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
-	(void)d; (void)p; (void)t; if (!ptr_win) return;
+	(void)d; (void)p; (void)t; if (!ptr_win) return; use(ptr_win);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_MOTION, wl_fixed_to_int(x), wl_fixed_to_int(y), 0, 0, 0, 0, 0, now_ns() };
 	if (fit_scale && ptr_win->pend_w > 0 && ptr_win->fw > 0) { m.x = m.x * ptr_win->fw / ptr_win->pend_w; m.y = m.y * ptr_win->fh / ptr_win->pend_h; }
 	send_msg(CW_POINTER, &m, sizeof m);
 }
 static void p_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st) {
-	(void)d; (void)p; (void)t; last_serial = s; if (!ptr_win) return;
+	(void)d; (void)p; (void)t; last_serial = s; if (!ptr_win) return; use(ptr_win);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_BUTTON, 0, 0, b, st, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m);
 }
 static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
-	(void)d; (void)p; (void)t; if (!ptr_win) return;
+	(void)d; (void)p; (void)t; if (!ptr_win) return; use(ptr_win);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_AXIS, 0, 0, 0, 0, 0, 0, 0, now_ns() };
 	int32_t q = (int32_t)(wl_fixed_to_double(v) * 256);          /* axis 0 = vertical, 1 = horizontal */
 	if (axis == 0) m.dy256 = q; else m.dx256 = q;
@@ -178,16 +181,16 @@ static void p_disc(void *d, struct wl_pointer *p, uint32_t a, int32_t v) { (void
 static const struct wl_pointer_listener p_l = { p_enter, p_leave, p_motion, p_button, p_axis, p_frame, p_src, p_stop, p_disc, NULL, NULL, NULL };
 static void k_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t sz) { (void)d; (void)k; (void)f; (void)sz; close(fd); }   /* raw evdev codes go to the guest */
 static void k_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys) {
-	(void)d; (void)k; (void)keys; last_serial = s; struct win *w = by_surface(sf); if (!w) return; kbd_win = w; w->focused = 1;
+	(void)d; (void)k; (void)keys; last_serial = s; struct win *w = by_surface(sf); if (!w) return; kbd_win = w; w->focused = 1; use(w);
 	struct cw_focus m = { w->id, 1 }; send_msg(CW_FOCUS, &m, sizeof m); fprintf(stderr, "corona-win: keyboard focus id=%u\n", w->id);
 }
 static void k_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf) {
-	(void)d; (void)k; (void)s; struct win *w = by_surface(sf); if (!w) return; w->focused = 0; if (kbd_win == w) kbd_win = NULL;
+	(void)d; (void)k; (void)s; struct win *w = by_surface(sf); if (!w) return; w->focused = 0; if (kbd_win == w) kbd_win = NULL; use(w);
 	struct cw_focus m = { w->id, 0 }; send_msg(CW_FOCUS, &m, sizeof m);
 }
 static uint32_t cur_mods;
 static void k_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t st) {
-	(void)d; (void)k; (void)t; last_serial = s; if (!kbd_win) return;
+	(void)d; (void)k; (void)t; last_serial = s; if (!kbd_win) return; use(kbd_win);
 	struct cw_key m = { kbd_win->id, key, st, cur_mods, now_ns() }; send_msg(CW_KEY, &m, sizeof m);
 }
 static void k_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) { (void)d; (void)k; (void)s; (void)lat; (void)lock; (void)grp; cur_mods = dep; }
@@ -233,7 +236,7 @@ static void on_add(const uint8_t *b, size_t n) {
 	if (a.kind == CW_KIND_POPUP) { par = find(a.parent); if (!par || !par->configured) { fprintf(stderr, "corona-win: popup id=%u has no usable parent %u\n", a.id, a.parent); return; } }
 	struct win *w = NULL; for (int i = 0; i < MAXWIN; i++) if (!wins[i].used) { w = &wins[i]; break; }
 	if (!w) return;
-	memset(w, 0, sizeof *w); w->used = 1; w->id = a.id; w->kind = a.kind; w->parent = a.parent; w->px = a.px; w->py = a.py; w->sent_w = a.w; w->sent_h = a.h;
+	memset(w, 0, sizeof *w); w->used = 1; w->ci = cur_ci; w->id = a.id; w->kind = a.kind; w->parent = a.parent; w->px = a.px; w->py = a.py; w->sent_w = a.w; w->sent_h = a.h;
 	w->minw = a.minw; w->minh = a.minh;
 	w->surf = wl_compositor_create_surface(comp);
 	w->vp = (vpr && a.kind == CW_KIND_TOPLEVEL) ? wp_viewporter_get_viewport(vpr, w->surf) : NULL;
@@ -326,16 +329,17 @@ static void print_stats(double secs) {
 }
 
 /* ---- connection ---- */
-static uint8_t rbuf[32 << 20]; static size_t rlen;
 static int pump_guest(void) {
-	ssize_t k = read(conn, rbuf + rlen, sizeof rbuf - rlen); if (k <= 0) return -1; rlen += (size_t)k;
+	if (!conns[cur_ci].rb) conns[cur_ci].rb = malloc(32 << 20);
+	uint8_t *rbuf = conns[cur_ci].rb; size_t *rlen = &conns[cur_ci].rl; const size_t cap = 32 << 20;
+	ssize_t k = read(conn, rbuf + *rlen, cap - *rlen); if (k <= 0) return -1; *rlen += (size_t)k;
 	for (;;) {
-		struct cw_hdr h; if (rlen < sizeof h) break; memcpy(&h, rbuf, sizeof h);
-		if (h.len > sizeof rbuf - sizeof h) return -1;
-		if (rlen < sizeof h + h.len) break;
+		struct cw_hdr h; if (*rlen < sizeof h) break; memcpy(&h, rbuf, sizeof h);
+		if (h.len > cap - sizeof h) return -1;
+		if (*rlen < sizeof h + h.len) break;
 		const uint8_t *body = rbuf + sizeof h;
 		switch (h.type) {
-		case CW_HELLO: fprintf(stderr, "corona-win: guest hello\n"); break;
+		case CW_HELLO: fprintf(stderr, "corona-win: guest hello (connection %d)\n", cur_ci); break;
 		case CW_WIN_ADD: on_add(body, h.len); break;
 		case CW_WIN_TITLE: on_title(body, h.len); break;
 		case CW_WIN_GEOM: on_geom(body, h.len); break;
@@ -344,9 +348,14 @@ static int pump_guest(void) {
 		case CW_WIN_FOCUS: on_focus(body, h.len); break;
 		default: break;
 		}
-		memmove(rbuf, rbuf + sizeof h + h.len, rlen - sizeof h - h.len); rlen -= sizeof h + h.len;
+		memmove(rbuf, rbuf + sizeof h + h.len, *rlen - sizeof h - h.len); *rlen -= sizeof h + h.len;
 	}
 	return 0;
+}
+static void drop_conn(int ci) {
+	for (int i = MAXWIN - 1; i >= 0; i--) if (wins[i].used && wins[i].ci == ci) destroy_win(&wins[i]);
+	fprintf(stderr, "corona-win: guest connection %d gone (%zu bytes of a partial message dropped)\n", ci, conns[ci].rl);
+	close(conns[ci].fd); conns[ci].fd = -1; conns[ci].rl = 0;
 }
 static void on_sig(int s) { (void)s; quitting = 1; }
 
@@ -361,22 +370,25 @@ int main(int argc, char **argv) {
 	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
 	if (bind(ls, (void *)&sa, sizeof sa) < 0 || listen(ls, 1) < 0) { perror("corona-win: listen"); return 1; }
 	fprintf(stderr, "corona-win: listening on 127.0.0.1:%d\n", port);
+	for (int i = 0; i < NCONN; i++) conns[i].fd = -1;
 	uint64_t last_stats = now_ns();
 	while (!quitting) {
 		wl_display_flush(dpy);
-		struct pollfd p[3] = { { wl_display_get_fd(dpy), POLLIN, 0 }, { ls, POLLIN, 0 }, { conn, POLLIN, 0 } };
+		struct pollfd p[2 + NCONN]; p[0] = (struct pollfd){ wl_display_get_fd(dpy), POLLIN, 0 }; p[1] = (struct pollfd){ ls, POLLIN, 0 };
+		for (int i = 0; i < NCONN; i++) p[2 + i] = (struct pollfd){ conns[i].fd, POLLIN, 0 };    /* fd -1 is ignored by poll */
 		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
 		wl_display_flush(dpy);
-		int r = poll(p, conn >= 0 ? 3 : 2, 500);
+		int r = poll(p, 2 + NCONN, 500);
 		if (r > 0 && (p[0].revents & POLLIN)) wl_display_read_events(dpy); else wl_display_cancel_read(dpy);
 		wl_display_dispatch_pending(dpy);
 		for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].dirty) present(&wins[i]);   /* retry frames that found no free buffer */
 		if (r > 0 && (p[1].revents & POLLIN)) {
-			int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
-			if (c >= 0) { if (conn >= 0) { drop_all(); close(conn); } conn = c; rlen = 0; fprintf(stderr, "corona-win: guest connected\n"); }
+			int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC), slot = -1; for (int i = 0; i < NCONN; i++) if (conns[i].fd < 0) { slot = i; break; }
+			if (c >= 0 && slot < 0) { fprintf(stderr, "corona-win: too many guests, refused\n"); close(c); }
+			else if (c >= 0) { conns[slot].fd = c; conns[slot].rl = 0; fprintf(stderr, "corona-win: guest connected (connection %d)\n", slot); }
 		}
-		if (conn >= 0 && r > 0 && (p[2].revents & (POLLIN | POLLHUP | POLLERR))) {
-			if (pump_guest() < 0) { fprintf(stderr, "corona-win: guest gone (%zu bytes of a partial message dropped)\n", rlen); drop_all(); close(conn); conn = -1; rlen = 0; }
+		for (int i = 0; i < NCONN; i++) if (conns[i].fd >= 0 && r > 0 && (p[2 + i].revents & (POLLIN | POLLHUP | POLLERR))) {
+			cur_ci = i; if (pump_guest() < 0) drop_conn(i);
 		}
 		uint64_t t = now_ns(); if (t - last_stats >= 2000000000ull) { print_stats((t - last_stats) / 1e9); last_stats = t; }
 	}
