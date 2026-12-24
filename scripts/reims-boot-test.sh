@@ -23,4 +23,7 @@ for i in $(seq 1 120); do
 echo "boot$N time to SSH from the start command: ${ssh_t:-never} s"; cat "$out/ssh-boot$N.txt"
 log "boot$N-running"; sleep 20; log "boot$N-running+20s"
 python3 -I "$here/qmp.py" "$QMP" screendump "{\"filename\":\"/tmp/reims-boot$N.ppm\"}" >/dev/null && magick /tmp/reims-boot$N.ppm -resize 50% "$out/evidence/boot$N.png"
+# a guest at its login window ignores the stop request (boot 2: powered off after 90 s): halt it from inside first
+SSH_ASKPASS=${TMPDIR:-/tmp}/askpass-$$ SSH_ASKPASS_REQUIRE=force ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 2222 "$USERNAME@127.0.0.1" "sudo -S shutdown -h now" < "$PW" > /dev/null 2>&1
+for i in $(seq 1 30); do [ -s ~/.local/share/reims-ctl/vms/$VM/qemu.pid ] && kill -0 "$(cat ~/.local/share/reims-ctl/vms/$VM/qemu.pid)" 2>/dev/null || break; sleep 2; done
 "$CTL" stop "$VM" 2>&1 | tail -1; sleep 10; log "boot$N-after-stop"; rm -f "${TMPDIR:-/tmp}/askpass-$$"
