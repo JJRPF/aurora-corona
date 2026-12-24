@@ -34,7 +34,7 @@ run)
     q=$(echo "$HOME"/.local/opt/reims/pkg/*/qemu/bin/qemu-system-aarch64); gfx=(-device reims-graphics-pci,id=gfx)
   else
     q=$HOME/.local/share/gh5-qemu/qemu/build/qemu-system-aarch64
-    blk=,ascending-capabilities=on; snd=,x-ascending-capabilities=on      # what a macOS 27 guest needs
+    machine+=,aux-ram-share=on; blk=,ascending-capabilities=on; snd=,x-ascending-capabilities=on      # what a macOS 27 guest needs
   fi
   case $v in control|new) ;; new-plain) loader=() ;; new-nogpu) machine+=,gfx-device=none ;; *) die "unknown variant $v" ;; esac
   "$q" --version | head -1 > "$out/qemu-version.txt"
@@ -62,7 +62,7 @@ run)
     ! kill -0 $pid 2>/dev/null || kill $pid
   fi
   wait $pid; code=$?
-  journalctl -k -p warning -o cat --no-pager --since "$dmesg_mark" > "$out/host-kernel-warn.txt"
+  journalctl -k -p warning -o cat --no-pager --since "$dmesg_mark" | grep -v '\[UFW ' > "$out/host-kernel-warn.txt"
   { echo "variant $v on $(uname -r): SSH after $ssh_t s, QEMU exit $code, $(wc -l < "$out/host-kernel-warn.txt") host kernel warnings"
     tail -3 "$out/qemu.log" | cut -c1-300; } | tee "$out/summary.txt"
   rm -f "$ask"; echo "logs: $out" ;;

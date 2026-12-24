@@ -78,6 +78,10 @@ end in `-ARCH`.
 - `boot-guest.sh copy` makes a reflink copy of the VM; `boot-guest.sh run VARIANT` boots a fresh reflink of that copy.
   Variants: the released QEMU as control, and the new QEMU with Ambrosia, with and without the boot bundle and the GPU.
   Nobody has shown yet that Ambrosia starts under the new QEMU. Apple's boot ROM is not on this machine and is not fetched.
+- QEMU is built. Its Python "tooling" group was skipped (tests and helper scripts only): this machine has no `setuptools`.
+- Control on 7.3.0-1-92-ARCH: a copy of the VM (macOS 27.2.1) with the released QEMU answered SSH after 18 s and shut down
+  cleanly. The new QEMU (`new`, `new-nogpu`) refuses to start there: the kernel lacks `KVM_CAP_ARM_NISV_LDST` (0x1000).
+  It stops before it creates the devices, so the device options and Ambrosia are still untested with it.
 
 ## Finding: a hand-installed kernel loses its modules at the next normal boot
 - `linux-modules-cleanup.service` runs at every boot and removes each folder in `/usr/lib/modules` that is neither the
