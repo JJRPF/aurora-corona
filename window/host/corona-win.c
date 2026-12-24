@@ -232,6 +232,9 @@ static void k_rep(void *d, struct wl_keyboard *k, int32_t r, int32_t dl) { (void
 static const struct wl_keyboard_listener k_l = { k_keymap, k_enter, k_leave, k_key, k_mods, k_rep };
 static void seat_caps(void *d, struct wl_seat *s, uint32_t caps) {
 	(void)d;
+	/* a device can go away and come back (a mouse unplugged, a KVM switch, the test driver's virtual pointer): drop the dead wl_pointer / wl_keyboard and ask again when the capability returns */
+	if (!(caps & WL_SEAT_CAPABILITY_POINTER) && ptr) { wl_pointer_release(ptr); ptr = NULL; ptr_win = NULL; }
+	if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && kbd) { wl_keyboard_release(kbd); kbd = NULL; kbd_win = NULL; }
 	if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) { ptr = wl_seat_get_pointer(s); wl_pointer_add_listener(ptr, &p_l, NULL); }
 	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !kbd) { kbd = wl_seat_get_keyboard(s); wl_keyboard_add_listener(kbd, &k_l, NULL); }
 }

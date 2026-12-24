@@ -1,0 +1,4 @@
+2026-12-24 10:32:24 warm Safari [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 11.290392792s, second tile 2.743530266s, all gone 1.211479921s after Ctrl-C: PASS
+2026-12-24 10:32:52 warm Notes [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 10.708932118s, second tile -s, all gone 1.181966043s after Ctrl-C: PASS
+2026-12-24 10:33:15 warm TextEdit [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 10.719687433s, second tile -s, all gone 1.198386379s after Ctrl-C: PASS
+2026-12-24 10:33:38 warm System Settings [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 10.745951526s, second tile -s, all gone 1.179894249s after Ctrl-C: PASS

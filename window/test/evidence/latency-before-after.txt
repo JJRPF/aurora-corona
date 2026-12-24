@@ -1,0 +1,14 @@
+Latency, before (c971ea1) and after (this change). Nested Hyprland 3024x1964@120 scale 2, Safari, guest at 1512x982 points / scale 2.
+Host input timestamp -> the frame that shows it arriving on the host (corona-win "input->frame"). Not p50/p95 for "before": the old host printed only avg and max.
+
+                                   before                    after
+best clock round trip (ping)       42.3 ms                   1.3 to 2.1 ms     (the 40 ms Nagle + delayed ACK wait is gone)
+typing in the address bar          avg 138 ms, max 432 ms    avg 144 ms, max 472 ms   (62 to 64 samples each; no change)
+scrolling a text page, 15 pt events every 16 ms for 3 s (every pixel changes: 22 MB frames)
+                                   avg 132 to 147 ms         avg 134 ms, p50 131 ms, p95 192 to 210 ms
+                                   7.5 to 9 frames/s, 155 to 200 MB/s on both
+
+Reading: the 40 ms wait was real and is fixed, but typing latency did not move. About 140 ms is spent in the guest and its capture:
+the app draws, ScreenCaptureKit delivers a frame (it delivers 9 to 50 per second here), and reading it costs 40 to 70 ms in
+CVPixelBufferLockBaseAddress for a 3024x1964 frame whatever little changed. A full-window change (scrolling) is limited by the 22 MB frame and the
+~200 MB/s stream, so each frame takes about 110 ms to arrive. Only removing the readback (issue item 4) changes these two.

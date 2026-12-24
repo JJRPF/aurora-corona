@@ -161,3 +161,16 @@ keeps `workers=N` (default 1) and `nosend=1` for measuring.
 - Tried and dropped: a QEMU host forward (guest helper listens, host client connects, no ssh) instead of the reverse ssh tunnel. Raw guest to host
   through the user-mode network is 190 MB/s, the same as ssh, so it gained nothing (evidence/speed-scale-2.txt). The helper cannot connect to 10.0.2.2
   at all (macOS "No route to host", local network privacy), which is why the tunnel exists.
+
+
+## Round 5: latency, full screen, dragging, helper windows (from the user's first try on the real screen)
+- Host (`corona-win.c`): TCP_NODELAY, one write per message, pointer motion coalesced, CW_ACK after each frame, fullscreen from the configure states and from
+  CW_FULLSCREEN (`xdg_toplevel_set_fullscreen`), CW_MOVE (`xdg_toplevel_move` with the last button serial), p50/p95 input-to-frame, and a seat fix: the
+  wl_pointer is released and requested again when the seat loses and regains the pointer capability (`inject pointer hold` keeps one in the test session).
+- Guest (`winstream.c`): TCP_NODELAY, at most one frame in flight (`inflight=N`), input served between 256 KB chunks of a frame write (other replies wait until the
+  frame is out: sending them in the middle corrupted the stream), AXFullScreen put back and reported, drag detection (the window left its slot while the
+  button is down in the title area: mouse up, window back, CW_MOVE), out-of-slot windows put back, Cmd+W if no close button, and only windows with
+  AXStandardWindow / AXDialog / AXSystemDialog / AXFloatingWindow become tiles (others are ignored if inside the tile, popups if outside; logged with role, subrole, layer, size).
+- Measured: window/test/evidence/latency-before-after.txt (the 40 ms is gone; typing and scrolling are limited by the guest readback and frame size).
+- e2e: Safari checks suggestions and tab preview. Warm Safari, Notes, TextEdit, System Settings pass at scale 2.
+- Not done: tearing a tab off, zoom (double click on the title), the auto-hiding bar (#10), the no-copy work.

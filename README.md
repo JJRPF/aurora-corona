@@ -40,14 +40,19 @@ macOS takes about 40 seconds to start. After that, an app opens in about 10.
 ## Known problems
 
 - **Lag.** There is a noticeable delay between an action and the picture. Every frame is copied out of the GPU, sent to Linux
-  and loaded back onto the GPU. Part of it was a 40 ms wait between small messages (Nagle's algorithm and delayed ACK); a fix
-  is written in #8 (TCP_NODELAY, one write per message, one frame in flight), but it has not been measured in the VM yet.
+  and loaded back onto the GPU. A 40 ms wait between small messages (Nagle's algorithm and delayed ACK) is fixed in #8
+  (best round trip 42 ms to 1.5 ms), but typing still takes about 140 ms to show and scrolling a page about 130 ms: that is the readback
+  of each frame in the guest and, for a full-window change, the 22 MB frame itself. Numbers in window/test/evidence/latency-before-after.txt.
 - **Slow full-window motion.** 9 to 10 frames per second on a 3024x1964 screen when every pixel changes. Small changes run at
   about 50.
-- **Dragging a macOS window by its title or tab bar** shows the wrong picture. A fix is written in #8 (the tile moves instead,
-  the macOS window goes back to its slot); not tested in the VM yet.
-- **The green full-screen button** traps the window in full screen. Ctrl+Cmd+F inside macOS gets it out. A fix is written in #8
-  (the tile goes full screen on Linux, macOS stays put); not tested in the VM yet.
+- **Dragging a macOS window by its title or tab bar** shows the wrong picture. Fixed in #8, tested in a nested Hyprland with Safari
+  (the tile is moved by the compositor, the macOS window goes back to its slot). Not tested: tearing a tab off.
+- **The green full-screen button** traps the window in full screen. Ctrl+Cmd+F inside macOS gets it out. Fixed in #8, tested in a nested
+  Hyprland with Safari: the tile goes full screen on Linux, macOS stays put, and Hyprland can leave full screen and close it.
+  The tile is then 30 points taller than the macOS window (the guest's menu bar), so a strip of the guest desktop shows.
+- **Helper windows.** Only real windows (standard window, dialog, panel) become tiles now; Safari's tab preview and the address bar's
+  suggestions are checked in the end-to-end test. Not checked yet: downloads and share popovers, a page's drop-down list, tooltips,
+  TextEdit's font and colour panels.
 - **WebGL** goes black while something else uses the GPU heavily.
 - **Not there yet:** drag and drop, tooltips, images or files on the clipboard, microphone and camera, the Neural Engine.
 - **Not tested:** audible sound, sleep while macOS runs, any other Mac.

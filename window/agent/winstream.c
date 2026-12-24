@@ -51,12 +51,15 @@ static int wr(const void *p, size_t n) {
 	return 0;
 }
 /* header and body leave in one write, and the socket has TCP_NODELAY (see the host: Nagle plus delayed ACK cost 40 ms per small message) */
+static int framing; static unsigned char *defer_buf; static size_t defer_len, defer_cap;     /* while a frame is being written other messages must not land in the middle of it: they wait here and go out right after */
 static int send_msg(unsigned type, const void *b, size_t n, const void *x, size_t xn) {
 	struct cw_hdr h = { (uint32_t)(n + xn), type }; unsigned char sb[1024], *buf = n + xn + sizeof h <= sizeof sb ? sb : malloc(n + xn + sizeof h); if (!buf) return -1;
 	memcpy(buf, &h, sizeof h); memcpy(buf + sizeof h, b, n); if (xn) memcpy(buf + sizeof h + n, x, xn);
+	if (framing) { size_t t = n + xn + sizeof h; if (defer_len + t > defer_cap) { defer_cap = (defer_len + t) * 2; { unsigned char *nb = malloc(defer_cap); if (defer_len) memcpy(nb, defer_buf, defer_len); free(defer_buf); defer_buf = nb; } } memcpy(defer_buf + defer_len, buf, t); defer_len += t; if (buf != sb) free(buf); return 0; }
 	int r = wr(buf, n + xn + sizeof h); if (buf != sb) free(buf); return r;
 }
 struct target { int id, pid; double x, y, w, h; char owner[96], name[160]; };
+static AXRef find_ax_window(int pid, const struct target *t, int strict); static int ax_window_kind(AXRef w, char *role, char *sub, int n); static int ax_check;   /* ax_check: accessibility is granted, so a window of an app must be a real one (standard window, dialog, panel) to be chosen */
 static int find_window(const char *want, struct target *t) {
 	CFTypeRef kNum = key("kCGWindowNumber"), kOwner = key("kCGWindowOwnerName"), kName = key("kCGWindowName"), kPid = key("kCGWindowOwnerPID"), kLayer = key("kCGWindowLayer"), kBounds = key("kCGWindowBounds");
 	CFTypeRef list = CGWindowListCopyWindowInfo(1 | 16, 0); if (!list) return 0; CFIndex n = CFArrayGetCount(list);
@@ -67,11 +70,21 @@ static int find_window(const char *want, struct target *t) {
 		num(d, kNum, &id); num(d, kPid, &pid); num(d, kLayer, &layer); str(d, kOwner, owner, sizeof owner); str(d, kName, name, sizeof name);
 		CFTypeRef b = CFDictionaryGetValue(d, kBounds); if (b) { num(b, kx, &x); num(b, ky, &y); num(b, kw, &w); num(b, kh, &h); }
 		int ok = want[0] == '#' ? (int)id == atoi(want + 1) : (layer == 0 && !strcmp(owner, want) && w > 100 && h > 100);
+		if (ok && ax_check && want[0] != '#') { struct target tt = { (int)id, (int)pid, x, y, w, h }; char r1[64], r2[64]; if (!ax_window_kind(find_ax_window((int)pid, &tt, 1), r1, r2, sizeof r1)) ok = 0; }      /* not a tab preview, a suggestion list or a tooltip left over from before */
 		if (ok) { t->id = (int)id; t->pid = (int)pid; t->x = x; t->y = y; t->w = w; t->h = h; memcpy(t->owner, owner, sizeof owner); memcpy(t->name, name, sizeof name); found = 1; }
 	}
 	CFRelease(list); return found;
 }
 
+/* Only real windows become tiles. A window of an app we show is a tile only if its accessibility element exists and is a standard window, a dialog or a
+ * floating panel (AXSubrole). Everything else (Safari's tab preview, the address bar's suggestions, a tooltip, a page's drop-down list) is a helper
+ * window: it is already part of the tile's picture, or, if it reaches outside the tile, a popup. */
+static int ax_window_kind(AXRef w, char *role, char *sub, int n) {
+	role[0] = sub[0] = 0; if (!w) return 0; CFTypeRef kr = CFStringCreateWithCString(0, "AXRole", 0x08000100), ks = CFStringCreateWithCString(0, "AXSubrole", 0x08000100), v = 0;
+	if (AXUIElementCopyAttributeValue(w, kr, &v) == 0 && v) CFStringGetCString(v, role, n, 0x08000100); v = 0;
+	if (AXUIElementCopyAttributeValue(w, ks, &v) == 0 && v) CFStringGetCString(v, sub, n, 0x08000100);
+	return !strcmp(sub, "AXStandardWindow") || !strcmp(sub, "AXDialog") || !strcmp(sub, "AXSystemDialog") || !strcmp(sub, "AXFloatingWindow");
+}
 static AXRef find_ax_window(int pid, const struct target *t, int strict) {
 	AXRef app = AXUIElementCreateApplication(pid); if (!app) return 0;
 	CFTypeRef kw = CFStringCreateWithCString(0, "AXWindows", 0x08000100), kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100), ks = CFStringCreateWithCString(0, "AXSize", 0x08000100);
@@ -138,7 +151,8 @@ static int emit(struct gw *g, const unsigned char *src, int w, int h, int bpr, u
 			for (int y = 0; y < r.h; y++) memcpy(pk + (size_t)y * r.w * 4, cur + ((size_t)(r.y + y) * w + r.x) * 4, (size_t)r.w * 4);
 			struct cw_hdr hd = { (uint32_t)(sizeof f + sizeof r + pxb), CW_WIN_FRAME };
 			unsigned char head[sizeof hd + sizeof f + sizeof r]; memcpy(head, &hd, sizeof hd); memcpy(head + sizeof hd, &f, sizeof f); memcpy(head + sizeof hd + sizeof f, &r, sizeof r);
-			if (!nosend_px && (wr(head, sizeof head) || wr(pk, pxb))) { printf("host gone\n"); ok = 0; } else if (!nosend_px) { if (!inflight) inflight_ns = now_ns(); inflight++; }
+			framing = 1; int wrc = !nosend_px && (wr(head, sizeof head) || wr(pk, pxb)); framing = 0; if (defer_len) { size_t dl = defer_len; defer_len = 0; wr(defer_buf, dl); }
+			if (wrc) { printf("host gone\n"); ok = 0; } else if (!nosend_px) { if (!inflight) inflight_ns = now_ns(); inflight++; }
 			td = now_ns(); acc_send += td - tc; acc_sent++;
 			free(pk); g->frames++; total_sent++; g->bytes += sizeof f + sizeof r + pxb;
 			if (!g->prev) g->prev = malloc((size_t)w * h * 4); memcpy(g->prev, cur, (size_t)w * h * 4);
@@ -486,7 +500,7 @@ static struct gw *new_popup(void) {
 	for (int i = MAXTOP; i < MAXW; i++) if (gws[i].dead) { struct gw *g = &gws[i]; free(g->cur); free(g->prev); free(g->sbuf); free(g->mbuf); memset(g, 0, sizeof *g); g->is_popup = 1; return g; }
 	return 0;
 }
-static unsigned long long last_scan;
+static unsigned long long last_scan; static int ign_id[64], nign;
 /* macOS draws banners (for example "winstream can run in the background") over whatever is on the display, and the display stream
  * captures them. A filter that leaves them out costs half the speed, so press the banner stack's own Clear All / Close button instead. */
 static int has(const char *h, const char *n) { size_t m = strlen(n); for (; *h; h++) if (!memcmp(h, n, m)) return 1; return 0; }
@@ -533,12 +547,19 @@ static void scan_windows(void) {
 			CFTypeRef kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100); struct pt pos = { (double)known->lx, (double)known->ly }; AXUIElementSetAttributeValue(known->ax, kp, AXValueCreate(1, &pos)); known->fix_ns = now_ns(); known->ox = known->lx; known->oy = known->ly; printf("window %d: found out of its slot at (%d,%d), put back\n", known->t.id, (int)x, (int)y); }
 		if (known) { seen[known - gws] = 1; if (!known->is_popup && strcmp(name, known->t.name)) { strncpy(known->t.name, name, sizeof known->t.name - 1); if (known->added) { struct cw_win_title tt = { (unsigned)known->t.id, (uint16_t)strlen(name), 0 }; send_msg(CW_WIN_TITLE, &tt, sizeof tt, name, tt.titlelen); } }
 			if (known->is_popup) { known->ox = (int)x + known->ix; known->oy = (int)y + known->iy; if (!known->trimmed) { known->cw = (int)w; known->ch = (int)h; } known->px = known->ox - gws[known->parent_slot].ox; known->py = known->oy - gws[known->parent_slot].oy; } continue; }
+		int helper_pop = 0;
 		if (layer == 0 && w > 100 && h > 100) {          /* another window of an app we show: a sheet (drawn inside its window) or a window of its own (a new tile) */
 			struct gw *pw = 0; for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead && gws[k].t.pid == (int)pid) pw = &gws[k];
 			if (pw && pw->added) { if (ax_is_sheet(x + w / 2, y + h / 2)) { if (nsheet < 8) { sheet_id[nsheet] = (int)id; sheet_seen[nsheet++] = 1; printf("sheet %d appeared (%dx%d): drawn inside its window\n", (int)id, (int)w, (int)h); } }
-				else { int ok = add_toplevel((int)id, (int)pid, owner, name, x, y, w, h); if (ok) for (int k = 0; k < MAXTOP; k++) if (gws[k].t.id == (int)id) seen[k] = 1; } }
-			continue; }
-		if (layer <= 0 || w < 24 || h < 16) continue;          /* a popup belongs to a window we stream: same process, above the normal layer */
+				else {
+					struct target tt = { (int)id, (int)pid, x, y, w, h }; AXRef aw = find_ax_window((int)pid, &tt, 1); char role[64], sub[64]; int real = ax_window_kind(aw, role, sub, sizeof role);
+					if (real) { int ok = add_toplevel((int)id, (int)pid, owner, name, x, y, w, h); if (ok) for (int k = 0; k < MAXTOP; k++) if (gws[k].t.id == (int)id) seen[k] = 1; }
+					else {
+						int inside = x >= pw->ox - 2 && y >= pw->oy - 2 && x + w <= pw->ox + pw->cw + 2 && y + h <= pw->oy + pw->ch + 2, ig = 0; for (int q = 0; q < nign; q++) if (ign_id[q] == (int)id) ig = 1;
+						if (!ig && nign < 64) { ign_id[nign++] = (int)id; printf("window %d (%s \"%s\"): not a real window (role \"%s\" subrole \"%s\", layer %d, %dx%d at %d,%d%s): %s\n", (int)id, owner, name, role, sub, (int)layer, (int)w, (int)h, (int)x, (int)y, aw ? "" : ", no accessibility element", inside ? "inside its tile, only the tile's picture shows it" : "reaches outside the tile, shown as a popup"); }
+						if (!inside && !((int)w >= disp_w - 4 && (int)h >= disp_h - 4)) helper_pop = 1; } } }     /* a window as big as the whole display is a full-screen space: never a popup */
+			if (!helper_pop) continue; }
+		if ((layer <= 0 && !helper_pop) || w < 24 || h < 16) continue;          /* a popup belongs to a window we stream: same process, above the normal layer */
 		struct gw *par = 0; for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead && gws[k].t.pid == (int)pid) par = &gws[k];
 		if (!par || !par->added) continue;
 		struct gw *g = new_popup(); if (!g) continue;
@@ -551,6 +572,7 @@ static void scan_windows(void) {
 	}
 	CFRelease(list); if (nc_pid) clear_banners(nc_pid);
 	for (int q = 0; q < nsheet; ) if (!sheet_seen[q]) { printf("sheet %d went away\n", sheet_id[q]); for (int r = q; r < nsheet - 1; r++) sheet_id[r] = sheet_id[r + 1]; nsheet--; for (int r = q; r < nsheet; r++) sheet_seen[r] = sheet_seen[r + 1]; } else q++;
+	for (int k = 0; k < ngw; k++) if (!gws[k].dead && !seen[k] && gws[k].added_ok && !gws[k].is_popup) check_fullscreen(&gws[k]);      /* a window that left the screen list may have gone full screen (its own Space): put it back instead of removing its tile */
 	for (int k = 0; k < ngw; k++) if (!gws[k].dead && !seen[k] && gws[k].added_ok && !(gws[k].fs_ns && !gws[k].is_popup && now_ns() - gws[k].fs_ns < 4000000000ull)) remove_win(&gws[k], gws[k].is_popup ? "it went away" : "the window closed or the app quit");
 }
 
@@ -678,7 +700,7 @@ int main(int argc, char **argv) {
 	LOAD(cg, CGPreflightScreenCaptureAccess); LOAD(cg, CGRequestScreenCaptureAccess);
 	if (CGPreflightScreenCaptureAccess && !CGPreflightScreenCaptureAccess()) { printf("screen recording not granted yet: asking (grant it in System Settings, then run again)\n"); if (CGRequestScreenCaptureAccess) CGRequestScreenCaptureAccess(); }
 	int trusted = AXIsProcessTrusted ? AXIsProcessTrusted() : 0;
-	printf("accessibility: %s\n", trusted ? "trusted" : "NOT granted (resize and input will not work)");
+	ax_check = trusted; printf("accessibility: %s\n", trusted ? "trusted" : "NOT granted (resize and input will not work)");
 	if (app_name && !nwant) want[nwant++] = app_name;
 	for (int i = 0; i < nwant; i++) {
 		struct gw *g = &gws[ngw]; int tries = 0; while (!find_window(want[i], &g->t) && app_name && tries++ < 120) usleep(500000);

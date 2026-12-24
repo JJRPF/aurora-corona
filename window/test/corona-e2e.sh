@@ -30,6 +30,19 @@ for i in $(seq $((LIMIT_TILE * 2))); do
   kill -0 $cpid 2>/dev/null || break; sleep 0.5
 done
 [ -n "$t_tile" ] || fail="no tiled window of $app within ${LIMIT_TILE}s (tiles: $(tiles)); corona said: $(tail -n 3 $cl | tr '\n' '|')"
+if [ -z "$fail" ] && [ "$app" = Safari ]; then
+  # helper windows must never become tiles: the address bar's suggestions and a tab's hover preview (found by the user on the real desktop)
+  lw=1920; lh=1080; [ -n "$HL_SCALE" ] && { lw=$(( ${HL_MODE%%x*} / HL_SCALE )); }; export INJECT_W=$lw INJECT_H=$(( lh ))
+  [ -n "$HL_SCALE" ] && { m=${HL_MODE%%@*}; export INJECT_H=$(( ${m##*x} / HL_SCALE )); }
+  n0=$("$G" ssh 'grep -a -c "not a real window" ~/.corona/agent.log' 2>/dev/null | head -1); n0=${n0:-0}
+  sleep 3; "$INJ" click $((INJECT_W / 2)) 38 >/dev/null 2>&1; sleep 1.5; "$INJ" key +125 30 -125 >/dev/null 2>&1; sleep 0.3; "$INJ" key 14 >/dev/null 2>&1; sleep 3.5
+  [ "$(tiles | wc -w)" = 1 ] || fail="the address bar's suggestions became a window (tiles: $(tiles))"
+  "$INJ" key 1 >/dev/null 2>&1; sleep 0.5; "$INJ" key +125 20 -125 >/dev/null 2>&1; sleep 2.5
+  for x in 0.30 0.31 0.32 0.33; do "$INJ" move $(awk "BEGIN{print int($INJECT_W*$x)}") 79 >/dev/null 2>&1; sleep 0.4; done; sleep 4
+  [ "$(tiles | wc -w)" = 1 ] || fail="$fail; a tab's hover preview became a window (tiles: $(tiles))"
+  n1=$("$G" ssh 'grep -a -c "not a real window" ~/.corona/agent.log' 2>/dev/null | head -1); [ "${n1:-0}" -gt "$n0" ] || fail="$fail; the guest never saw a helper window (the check did not test anything)"
+  "$INJ" key +125 17 -125 >/dev/null 2>&1; sleep 1
+fi
 if [ -z "$fail" ] && [ -n "$second" ]; then
   sleep 4; "$INJ" move 900 600 >/dev/null 2>&1; "$INJ" click 900 600 >/dev/null 2>&1; sleep 1; t1=$(date +%s.%N); "$INJ" key +125 49 -125 >/dev/null 2>&1
   for i in $(seq 40); do n=$(tiles | wc -w); [ "$n" -ge 2 ] && { t_second=$(echo "$(date +%s.%N) - $t1" | bc); break; }; sleep 0.5; done
