@@ -8,8 +8,8 @@
 #define CORONA_PROTO_H
 #include <stdint.h>
 #define CW_VERSION 1
-enum { CW_HELLO = 1, CW_WIN_ADD, CW_WIN_TITLE, CW_WIN_GEOM, CW_WIN_FRAME, CW_WIN_REMOVE, CW_WIN_FOCUS, CW_PONG,   /* guest -> host */
-       CW_CONFIGURE = 100, CW_CLOSE, CW_FOCUS, CW_POINTER, CW_KEY, CW_POPUP_DONE, CW_PING };                      /* host -> guest */
+enum { CW_HELLO = 1, CW_WIN_ADD, CW_WIN_TITLE, CW_WIN_GEOM, CW_WIN_FRAME, CW_WIN_REMOVE, CW_WIN_FOCUS, CW_PONG, CW_CLIP,   /* guest -> host */
+       CW_CONFIGURE = 100, CW_CLOSE, CW_FOCUS, CW_POINTER, CW_KEY, CW_POPUP_DONE, CW_PING, CW_CLIP_SET };                      /* host -> guest */
 enum { CW_KIND_TOPLEVEL = 0, CW_KIND_POPUP = 1 };
 enum { CW_FMT_ARGB8888 = 0 };          /* premultiplied alpha, as wl_shm ARGB8888 and macOS's BGRA8 premultiplied */
 enum { CW_PTR_ENTER = 0, CW_PTR_LEAVE, CW_PTR_MOTION, CW_PTR_BUTTON, CW_PTR_AXIS };
@@ -38,4 +38,8 @@ struct cw_key { uint32_t id, code /* evdev */, state /* 1 down 0 up */, mods /* 
  * The host takes offset = guest_ns - (host_ns + rtt/2) from the sample with the smallest round trip. */
 struct cw_ping { uint64_t host_ns, guest_ns; };
 struct cw_popup_done { uint32_t id; };                                            /* compositor dismissed the popup */
+/* clipboard text, both directions, only when both sides were started with the clipboard option (off by default). Body: struct
+ * cw_clip, then len bytes of UTF-8, no terminator. Never logged. CW_CLIP: the guest's pasteboard changed. CW_CLIP_SET: put this on it. */
+struct cw_clip { uint32_t len; };
+#define CW_CLIP_MAX (1u << 20)
 #endif

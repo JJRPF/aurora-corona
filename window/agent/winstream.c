@@ -436,13 +436,40 @@ static void scan_windows(void) {
 	for (int k = 0; k < ngw; k++) if (!gws[k].dead && !seen[k] && gws[k].added_ok) remove_win(&gws[k], gws[k].is_popup ? "it went away" : "the window closed or the app quit");
 }
 
+/* ---- clipboard (text only, opt in with clip=1; contents are never logged, not even their length) ---- */
+static int clip_on; static id clip_pb; static long clip_cc; static unsigned long long clip_last_ns;
+static void clip_init(void) {
+	void *appkit = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", 2);
+	if (!appkit || !objc_msgSend_p || !objc_getClass("NSPasteboard")) { printf("clipboard: AppKit pasteboard not available, clipboard off\n"); clip_on = 0; return; }
+	clip_pb = m0(objc_getClass("NSPasteboard"), "generalPasteboard"); clip_cc = ((long (*)(id, SEL))objc_msgSend_p)(clip_pb, sel_registerName("changeCount"));
+	printf("clipboard: sharing text with the host is ON\n");
+}
+static CFTypeRef clip_type(void) { return CFStringCreateWithCString(0, "public.utf8-plain-text", 0x08000100); }
+static void clip_poll(void) {            /* the guest's pasteboard changed: send the text to the host */
+	if (!clip_on || !clip_pb) return; unsigned long long n = now_ns(); if (n - clip_last_ns < 200000000ull) return; clip_last_ns = n;
+	long cc = ((long (*)(id, SEL))objc_msgSend_p)(clip_pb, sel_registerName("changeCount")); if (cc == clip_cc) return; clip_cc = cc;
+	id s = m1(clip_pb, "stringForType:", (id)clip_type()); if (!s) return;
+	const char *u = ((const char *(*)(id, SEL))objc_msgSend_p)(s, sel_registerName("UTF8String")); if (!u) return;
+	size_t len = strlen(u); if (!len || len > CW_CLIP_MAX) return;
+	struct cw_clip c = { (uint32_t)len }; send_msg(CW_CLIP, &c, sizeof c, u, len); printf("clipboard: guest -> host\n");
+}
+static void clip_set(const char *t, size_t len) {   /* the host copied: put its text on the guest's pasteboard */
+	if (!clip_on || !clip_pb || !len || len > CW_CLIP_MAX) return; char *z = malloc(len + 1); if (!z) return; memcpy(z, t, len); z[len] = 0;
+	CFTypeRef str = CFStringCreateWithCString(0, z, 0x08000100); free(z); if (!str) return;
+	((long (*)(id, SEL))objc_msgSend_p)(clip_pb, sel_registerName("clearContents"));
+	((char (*)(id, SEL, id, id))objc_msgSend_p)(clip_pb, sel_registerName("setString:forType:"), (id)str, (id)clip_type());
+	clip_cc = ((long (*)(id, SEL))objc_msgSend_p)(clip_pb, sel_registerName("changeCount")); printf("clipboard: host -> guest\n");
+}
+static char hostbuf[CW_CLIP_MAX + 64];
+
 /* messages from the host: 0 = the host closed or asked to stop */
 static int handle_host(void) {
 	struct pollfd p = { fd, 1, 0 };
 	while (poll(&p, 1, 0) > 0 && (p.revents & 1)) {
-		struct cw_hdr hd; char buf[256]; if (read(fd, &hd, sizeof hd) != sizeof hd) { printf("host closed\n"); return 0; }
-		if (hd.len > sizeof buf) return 0; if (hd.len) { size_t got = 0; while (got < hd.len) { ssize_t k = read(fd, buf + got, hd.len - got); if (k <= 0) return 0; got += (size_t)k; } }
+		struct cw_hdr hd; char *buf = hostbuf; if (read(fd, &hd, sizeof hd) != sizeof hd) { printf("host closed\n"); return 0; }
+		if (hd.len > sizeof hostbuf) return 0; if (hd.len) { size_t got = 0; while (got < hd.len) { ssize_t k = read(fd, buf + got, hd.len - got); if (k <= 0) return 0; got += (size_t)k; } }
 		unsigned id = hd.len >= 4 ? *(unsigned *)buf : 0; struct gw *g = 0; for (int i = 0; i < ngw; i++) if ((unsigned)gws[i].t.id == id) g = &gws[i];
+		if (hd.type == CW_CLIP_SET && hd.len > sizeof(struct cw_clip)) { struct cw_clip c; memcpy(&c, buf, sizeof c); if (c.len <= hd.len - sizeof c) clip_set(buf + sizeof c, c.len); continue; }
 		if (hd.type == CW_PING && hd.len >= sizeof(struct cw_ping)) { struct cw_ping pg; memcpy(&pg, buf, sizeof pg); pg.guest_ns = now_ns(); send_msg(CW_PONG, &pg, sizeof pg, 0, 0); continue; }
 		if (hd.type == CW_CLOSE) { if (g && !g->is_popup) close_window(g); }
 		else if (hd.type == CW_POPUP_DONE) { if (g && g->is_popup) { printf("popup %u: dismissed by the host, sending Escape\n", id); key_tap(53); } }
@@ -470,7 +497,7 @@ int main(int argc, char **argv) {
 	if (argc < 2) { printf("usage: winstream OWNER|#ID... [fps=5] [host=10.0.2.2] [port=7077] [secs=60]\n"); return 2; }
 	int fps = 5, port = 7077, secs = 60; unsigned char ip[4] = { 10, 0, 2, 2 }; const char *want[MAXW]; int nwant = 0;
 	for (int i = 1; i < argc; i++) {
-		if (!strcmp(argv[i], "filt=exclude")) { excl_mode = 1; noexcl = 0; } else if (!strcmp(argv[i], "filt=include")) { excl_mode = 0; noexcl = 0; } else if (!memcmp(argv[i], "radius=", 7)) corner_r = atoi(argv[i] + 7); else if (!strcmp(argv[i], "filt=none")) { excl_mode = 1; noexcl = 1; } else if (!strcmp(argv[i], "noshadow=1")) noshadow = 1; else if (!memcmp(argv[i], "sck=", 4)) use_sck = argv[i][4] != '0'; else if (!memcmp(argv[i], "app=", 4)) app_name = argv[i] + 4; else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
+		if (!strcmp(argv[i], "clip=1")) clip_on = 1; else if (!strcmp(argv[i], "filt=exclude")) { excl_mode = 1; noexcl = 0; } else if (!strcmp(argv[i], "filt=include")) { excl_mode = 0; noexcl = 0; } else if (!memcmp(argv[i], "radius=", 7)) corner_r = atoi(argv[i] + 7); else if (!strcmp(argv[i], "filt=none")) { excl_mode = 1; noexcl = 1; } else if (!strcmp(argv[i], "noshadow=1")) noshadow = 1; else if (!memcmp(argv[i], "sck=", 4)) use_sck = argv[i][4] != '0'; else if (!memcmp(argv[i], "app=", 4)) app_name = argv[i] + 4; else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "secs=", 5)) secs = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "host=", 5)) { const char *s = argv[i] + 5; for (int k = 0; k < 4; k++) { ip[k] = (unsigned char)atoi(s); while (*s && *s != '.') s++; if (*s) s++; } }
 		else if (nwant < MAXW) want[nwant++] = argv[i];
@@ -503,13 +530,14 @@ int main(int argc, char **argv) {
 	int ntop = ngw; ngw = MAXW; for (int i = ntop; i < MAXTOP; i++) gws[i].is_popup = 0; relayout();
 	usleep(300000); g_fps = fps;
 	if (use_sck) { if (!sck_init()) return 1; }
+	if (clip_on) clip_init();
 	fd = socket(2, 1, 0); struct { unsigned char len, fam; unsigned short port; unsigned char ip[4]; char zero[8]; } sa = { 16, 2, (unsigned short)(((port & 255) << 8) | (port >> 8)), { ip[0], ip[1], ip[2], ip[3] }, { 0 } };
 	if (connect(fd, &sa, sizeof sa) != 0) { printf("cannot connect to the host %d.%d.%d.%d:%d: %s\n", ip[0], ip[1], ip[2], ip[3], port, strerror(*__error())); return 1; }
 	struct cw_hello hello = { CW_VERSION, "winstream" }; send_msg(CW_HELLO, &hello, sizeof hello, 0, 0);
 	unsigned long long t0 = now_ns(), last_perf = t0;
 	while ((now_ns() - t0) / 1000000000ull < (unsigned long long)secs) {
 		unsigned long long ts = now_ns(); int alive = 0;
-		scan_windows(); if (use_sck) sck_sync();
+		scan_windows(); if (use_sck) sck_sync(); clip_poll();
 		for (int i = 0; i < ngw; i++) { if (gws[i].dead) continue; if (!gws[i].is_popup) alive++; if (!(use_sck ? stream_sck(&gws[i]) : stream_one(&gws[i]))) goto done; }
 		if (!alive) { printf("every streamed window is gone\n"); break; } if (!handle_host()) break;
 		if (now_ns() - last_perf >= 2000000000ull) { double s = (now_ns() - last_perf) / 1e9; last_perf = now_ns();

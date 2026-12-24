@@ -53,6 +53,9 @@ static struct win wins[MAXWIN];
 static struct wl_display *dpy; static struct wl_compositor *comp; static struct wl_shm *shm;
 static struct xdg_wm_base *wm; static struct wp_viewporter *vpr; static struct wl_seat *seat;
 static struct wl_pointer *ptr; static struct wl_keyboard *kbd;
+static int clip_on;                                    /* CORONA_CLIPBOARD=1: text clipboard both ways, off by default; contents are never logged */
+static struct wl_data_device_manager *ddm; static struct wl_data_device *ddev; static struct wl_data_source *clip_src;
+static char *clip_text; static size_t clip_len;       /* what we last exchanged: also stops echoes */
 static uint32_t last_serial; static struct win *ptr_win, *kbd_win;
 #define NCONN 4
 static struct { int fd; size_t rl; uint8_t *rb; int64_t off, offs[8]; uint64_t rtts[8], best_rtt; int ns, have_off; } conns[NCONN]; static int cur_ci, fit_scale;
@@ -204,11 +207,66 @@ static void seat_caps(void *d, struct wl_seat *s, uint32_t caps) {
 static void seat_name(void *d, struct wl_seat *s, const char *n) { (void)d; (void)s; (void)n; }
 static const struct wl_seat_listener seat_l = { seat_caps, seat_name };
 
+
+/* ---- clipboard (text only, opt in) ---- */
+struct offer_mimes { int text; const char *mime; };
+static void clip_set_last(const char *t, size_t n) { free(clip_text); clip_text = malloc(n + 1); if (clip_text) { memcpy(clip_text, t, n); clip_text[n] = 0; clip_len = n; } }
+static void src_target(void *d, struct wl_data_source *s, const char *m) { (void)d; (void)s; (void)m; }
+static void src_send(void *d, struct wl_data_source *s, const char *m, int32_t fd) {
+	(void)d; (void)s; (void)m; if (clip_text) send_all(fd, clip_text, clip_len); close(fd); }
+static void src_cancelled(void *d, struct wl_data_source *s) { (void)d; if (s == clip_src) clip_src = NULL; wl_data_source_destroy(s); }
+static void src_dnd_drop(void *d, struct wl_data_source *s) { (void)d; (void)s; }
+static void src_dnd_fin(void *d, struct wl_data_source *s) { (void)d; (void)s; }
+static void src_action(void *d, struct wl_data_source *s, uint32_t a) { (void)d; (void)s; (void)a; }
+static const struct wl_data_source_listener src_l = { src_target, src_send, src_cancelled, src_dnd_drop, src_dnd_fin, src_action };
+static void on_clip(const uint8_t *b, size_t n) {      /* the guest's pasteboard changed: become the Wayland selection owner */
+	if (!clip_on || !ddm || !ddev) return;
+	struct cw_clip c; if (n < sizeof c) return; memcpy(&c, b, sizeof c);
+	if (c.len == 0 || c.len > CW_CLIP_MAX || n < sizeof c + c.len) return;
+	const char *t = (const char *)b + sizeof c; if (clip_text && c.len == clip_len && !memcmp(t, clip_text, c.len)) return;
+	clip_set_last(t, c.len);
+	if (clip_src) { wl_data_source_destroy(clip_src); clip_src = NULL; }
+	clip_src = wl_data_device_manager_create_data_source(ddm); wl_data_source_add_listener(clip_src, &src_l, NULL);
+	wl_data_source_offer(clip_src, "text/plain;charset=utf-8"); wl_data_source_offer(clip_src, "text/plain"); wl_data_source_offer(clip_src, "UTF8_STRING");
+	wl_data_device_set_selection(ddev, clip_src, last_serial); wl_display_flush(dpy);
+	fprintf(stderr, "corona-win: clipboard guest -> host\n");
+}
+static void off_offer(void *d, struct wl_data_offer *o, const char *m) {
+	struct offer_mimes *om = d; (void)o;
+	if (!strcmp(m, "text/plain;charset=utf-8")) { om->text = 3; om->mime = "text/plain;charset=utf-8"; }
+	else if (!strcmp(m, "text/plain") && om->text < 2) { om->text = 2; om->mime = "text/plain"; }
+	else if (!strcmp(m, "UTF8_STRING") && om->text < 1) { om->text = 1; om->mime = "UTF8_STRING"; }
+}
+static void off_source_actions(void *d, struct wl_data_offer *o, uint32_t a) { (void)d; (void)o; (void)a; }
+static void off_action(void *d, struct wl_data_offer *o, uint32_t a) { (void)d; (void)o; (void)a; }
+static const struct wl_data_offer_listener off_l = { off_offer, off_source_actions, off_action };
+static void dd_data_offer(void *d, struct wl_data_device *dd, struct wl_data_offer *o) { (void)d; (void)dd; struct offer_mimes *om = calloc(1, sizeof *om); wl_data_offer_add_listener(o, &off_l, om); wl_data_offer_set_user_data(o, om); }
+static void dd_enter(void *d, struct wl_data_device *dd, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *o) { (void)d; (void)dd; (void)s; (void)sf; (void)x; (void)y; (void)o; }
+static void dd_leave(void *d, struct wl_data_device *dd) { (void)d; (void)dd; }
+static void dd_motion(void *d, struct wl_data_device *dd, uint32_t t, wl_fixed_t x, wl_fixed_t y) { (void)d; (void)dd; (void)t; (void)x; (void)y; }
+static void dd_drop(void *d, struct wl_data_device *dd) { (void)d; (void)dd; }
+static void dd_selection(void *d, struct wl_data_device *dd, struct wl_data_offer *o) {   /* the Linux side copied: send the text to the guest */
+	(void)d; (void)dd; if (!o) return; struct offer_mimes *om = wl_data_offer_get_user_data(o);
+	if (!clip_on || !om || !om->text || conn < 0) { if (om) free(om); wl_data_offer_destroy(o); return; }
+	int fds[2]; if (pipe(fds) < 0) { free(om); wl_data_offer_destroy(o); return; }
+	wl_data_offer_receive(o, om->mime, fds[1]); close(fds[1]); wl_display_flush(dpy);
+	size_t cap = CW_CLIP_MAX + 1, len = 0; char *buf = malloc(cap + sizeof(struct cw_clip));
+	if (buf) { char *t = buf + sizeof(struct cw_clip);
+		for (;;) { struct pollfd p = { fds[0], POLLIN, 0 }; if (poll(&p, 1, 400) <= 0) break; ssize_t k = read(fds[0], t + len, cap - len); if (k <= 0) break; len += (size_t)k; if (len >= cap) break; }
+		if (len > 0 && len <= CW_CLIP_MAX && !(clip_text && len == clip_len && !memcmp(t, clip_text, len))) {
+			clip_set_last(t, len); struct cw_clip c = { (uint32_t)len }; memcpy(buf, &c, sizeof c);
+			struct cw_hdr hd = { (uint32_t)(sizeof c + len), CW_CLIP_SET }; if (send_all(conn, &hd, sizeof hd) == 0) send_all(conn, buf, sizeof c + len);
+			fprintf(stderr, "corona-win: clipboard host -> guest\n"); }
+		free(buf); }
+	close(fds[0]); free(om); wl_data_offer_destroy(o);
+}
+static const struct wl_data_device_listener dd_l = { dd_data_offer, dd_enter, dd_leave, dd_motion, dd_drop, dd_selection };
 static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
 	(void)d;
 	if (!strcmp(iface, "wl_compositor")) comp = wl_registry_bind(r, name, &wl_compositor_interface, ver < 4 ? ver : 4);
 	else if (!strcmp(iface, "wl_shm")) shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
 	else if (!strcmp(iface, "xdg_wm_base")) { wm = wl_registry_bind(r, name, &xdg_wm_base_interface, 1); xdg_wm_base_add_listener(wm, &wm_l, NULL); }
+	else if (!strcmp(iface, "wl_data_device_manager")) ddm = wl_registry_bind(r, name, &wl_data_device_manager_interface, ver < 3 ? ver : 3);
 	else if (!strcmp(iface, "wp_viewporter")) vpr = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
 	else if (!strcmp(iface, "wl_seat")) { seat = wl_registry_bind(r, name, &wl_seat_interface, ver < 5 ? ver : 5); wl_seat_add_listener(seat, &seat_l, NULL); }
 }
@@ -364,6 +422,7 @@ static int pump_guest(void) {
 		case CW_WIN_REMOVE: on_remove(body, h.len); break;
 		case CW_WIN_FOCUS: on_focus(body, h.len); break;
 		case CW_PONG: on_pong(body, h.len); break;
+		case CW_CLIP: on_clip(body, h.len); break;
 		default: break;
 		}
 		memmove(rbuf, rbuf + sizeof h + h.len, *rlen - sizeof h - h.len); *rlen -= sizeof h + h.len;
@@ -382,6 +441,9 @@ int main(int argc, char **argv) {
 	signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGPIPE, SIG_IGN);
 	dpy = wl_display_connect(NULL); if (!dpy) { fprintf(stderr, "corona-win: no Wayland display\n"); return 1; }
 	struct wl_registry *reg = wl_display_get_registry(dpy); wl_registry_add_listener(reg, &reg_l, NULL); wl_display_roundtrip(dpy); wl_display_roundtrip(dpy);
+	clip_on = getenv("CORONA_CLIPBOARD") && !strcmp(getenv("CORONA_CLIPBOARD"), "1");
+	if (clip_on && ddm && seat) { ddev = wl_data_device_manager_get_data_device(ddm, seat); wl_data_device_add_listener(ddev, &dd_l, NULL); fprintf(stderr, "corona-win: clipboard sharing is ON (text only, contents are never logged)\n"); }
+	else if (clip_on) { fprintf(stderr, "corona-win: clipboard asked for, but the compositor has no data device\n"); clip_on = 0; }
 	if (!comp || !shm || !wm) { fprintf(stderr, "corona-win: compositor lacks wl_compositor/wl_shm/xdg_wm_base\n"); return 1; }
 	fprintf(stderr, "corona-win: viewporter %s, fit=%s, seat %s\n", vpr ? "yes" : "NO", fit_scale ? "scale" : "clip", seat ? "yes" : "NO (no input)");
 	int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
