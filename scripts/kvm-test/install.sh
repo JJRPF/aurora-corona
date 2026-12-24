@@ -62,8 +62,13 @@ esp() {
 # ubootefi.var is left out of the comparison: U-Boot and Limine rewrite it at every boot.
 check() {
   local old=$STATE/backup/limine.conf size; size=$(stat -c %s "$old")
-  (cd / && grep -vE ' boot/efi/(limine\.conf|ubootefi\.var)$' $STATE/before.sha256 | sha256sum --quiet -c) || die 'a boot file from before the install has changed'
-  echo "check: all $(($(wc -l < $STATE/before.sha256) - 2)) other earlier files in /boot and the ESP are byte-identical"
+  # Exempt: limine.conf and .old (checked below), and the two files every boot rewrites: U-Boot's store, systemd's random-seed.
+  local exempt=' boot/efi/(limine\.conf|limine\.conf\.old|ubootefi\.var|loader/random-seed)$'
+  (cd / && grep -vE "$exempt" $STATE/before.sha256 | sha256sum --quiet -c) || die 'a boot file from before the install has changed'
+  echo "check: all $(grep -cvE "$exempt" $STATE/before.sha256) other earlier files in /boot and the ESP are byte-identical"
+  # limine-snapper-sync rewrites limine.conf.old hourly as a copy of limine.conf: only such a copy, or the old file, is fine.
+  (cd / && grep ' boot/efi/limine\.conf\.old$' $STATE/before.sha256 | sha256sum --status -c) ||
+    cmp -s $conf.old $conf || cmp -s $conf.old "$old" || die 'limine.conf.old is neither the old file nor a copy of limine.conf'
   cmp <(head -c "$size" $conf) "$old" || die 'limine.conf no longer starts with the old file'
   echo "check: limine.conf starts with the old file, byte for byte ($(grep -m1 '^default_entry' $conf))"
   tail -c +"$((size + 1))" $conf

@@ -70,3 +70,11 @@ end in `-ARCH`.
 - The test's units do nothing on the current kernel (`systemd-analyze condition` on `ConditionKernelVersion=*-gh5`: failed).
   They have not run yet: the test boot is their first run.
 - `pacman -Qkk linux-aurora` lists 11 `modules.*` files with another modification time, from 2026-12-22, before this work.
+
+## Rehearsal and guest boot (2026-12-24)
+- Rehearsal reboot: all five lines of `arm-once.sh check-rehearsal` passed, so the one-time request is used once and deleted.
+- `install.sh check` and `undo.sh` exempt what changes by itself: U-Boot's store, `loader/random-seed` (systemd, every boot)
+  and `limine.conf.old`, which must equal the current or the backed-up `limine.conf` (limine-snapper-sync copies it hourly).
+- `boot-guest.sh copy` makes a reflink copy of the VM; `boot-guest.sh run VARIANT` boots a fresh reflink of that copy.
+  Variants: the released QEMU as control, and the new QEMU with Ambrosia, with and without the boot bundle and the GPU.
+  Nobody has shown yet that Ambrosia starts under the new QEMU. Apple's boot ROM is not on this machine and is not fetched.
