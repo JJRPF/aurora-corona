@@ -87,10 +87,10 @@ static int ax_resize(AXRef win, int lx, int ly, int w, int h, int *rw, int *rh) 
 /* One process streams all windows: two processes capturing at the same time stall each other in the system's capture proxy
  * (measured: the second one blocks inside CGWindowListCreateImage), so there is one capture loop for every window. */
 #define MAXW 16
-static int corner_r = 16;
+static int corner_r = 16; static int sc = 1;   /* backing scale of the guest display: frame pixels per point (2 on a HiDPI desktop) */
 #define MAXTOP 8
 static unsigned long long total_sent; static int nosend_px;   /* nosend=1: measuring only, pixels are not sent */
-struct gw { int lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
+struct gw { int rw, rh, lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
 static unsigned long long acc_cap, acc_copy, acc_send, acc_caps, acc_sent;   /* ns spent per stage, for the perf line */
 static struct gw gws[MAXW]; static int ngw;
 static struct CGRect nullrect = { __builtin_inf(), __builtin_inf(), 0, 0 };
@@ -103,13 +103,13 @@ static int emit(struct gw *g, const unsigned char *src, int w, int h, int bpr, u
 		uint8_t *cur = g->cur, *prev = g->prev;
 		for (int y = 0; y < h; y++) memcpy(cur + (size_t)y * w * 4, src + (size_t)y * bpr, (size_t)w * 4);
 		if ((bi & 31) != 2) for (int i = 3; i < w * h * 4; i += 4) cur[i] = 255;       /* no premultiplied alpha: treat as opaque */
-		{ int R = g->is_popup ? (corner_r * 3 / 4) : corner_r; if (R > 0 && w > 2 * R && h > 2 * R)         /* round the corners: the capture holds the desktop there, the window itself is transparent */
+		{ int R = (g->is_popup ? (corner_r * 3 / 4) : corner_r) * sc; if (R > 0 && w > 2 * R && h > 2 * R)         /* round the corners: the capture holds the desktop there, the window itself is transparent */
 			for (int cy = 0; cy < R; cy++) for (int cx = 0; cx < R; cx++) {
 				float dx = R - cx - 0.5f, dy = R - cy - 0.5f, d = __builtin_sqrtf(dx * dx + dy * dy), a = (float)R - d + 0.5f; if (a >= 1.0f) continue; if (a < 0) a = 0;
 				int xs[2] = { cx, w - 1 - cx }, ys[2] = { cy, h - 1 - cy };
 				for (int q = 0; q < 4; q++) { uint8_t *p = cur + ((size_t)ys[q >> 1] * w + xs[q & 1]) * 4; for (int c = 0; c < 4; c++) p[c] = (uint8_t)(p[c] * a); } } }
 		if (!g->added) {
-			struct cw_win_add a = { (unsigned)t->id, g->is_popup ? CW_KIND_POPUP : CW_KIND_TOPLEVEL, (unsigned)g->parent, w, h, 1000, g->fixw, g->fixh, g->fixw, g->fixh, g->px, g->py, (uint16_t)strlen(t->owner), (uint16_t)strlen(t->name) };
+			struct cw_win_add a = { (unsigned)t->id, g->is_popup ? CW_KIND_POPUP : CW_KIND_TOPLEVEL, (unsigned)g->parent, w / sc, h / sc, (unsigned)sc * 1000, g->fixw, g->fixh, g->fixw, g->fixh, g->px, g->py, (uint16_t)strlen(t->owner), (uint16_t)strlen(t->name) };
 			char x[256]; memcpy(x, t->owner, a.applen); memcpy(x + a.applen, t->name, a.titlelen); send_msg(CW_WIN_ADD, &a, sizeof a, x, a.applen + a.titlelen); g->added = 1;
 		}
 		struct cw_rect r = { 0, 0, w, h }; int send = 1;
@@ -120,7 +120,7 @@ static int emit(struct gw *g, const unsigned char *src, int w, int h, int bpr, u
 			if (x1 < 0) { g->skipped++; send = 0; } else { r.x = x0; r.y = y0; r.w = x1 - x0 + 1; r.h = y1 - y0 + 1; } }
 		tc = now_ns(); acc_copy += tc - tb;      /* copy out of the image and find the changed box */
 		if (send) {
-			struct cw_win_frame f = { (unsigned)t->id, w, h, CW_FMT_ARGB8888, 1, 0, now_ns(), g->input_ns }; g->input_ns = 0;
+			struct cw_win_frame f = { (unsigned)t->id, w, h, CW_FMT_ARGB8888, 1, (unsigned)sc, now_ns(), g->input_ns }; g->input_ns = 0;
 			size_t pxb = (size_t)r.w * r.h * 4; uint8_t *pk = malloc(pxb);
 			for (int y = 0; y < r.h; y++) memcpy(pk + (size_t)y * r.w * 4, cur + ((size_t)(r.y + y) * w + r.x) * 4, (size_t)r.w * 4);
 			struct cw_hdr hd = { (uint32_t)(sizeof f + sizeof r + pxb), CW_WIN_FRAME };
@@ -237,7 +237,7 @@ static void process_frame(int which, CFTypeRef sb, unsigned long long my) {
 	int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb), bpr = (int)CVPixelBufferGetBytesPerRow(pb); const unsigned char *base = CVPixelBufferGetBaseAddress(pb);
 	if (base && w > 0 && h > 0) {
 		for (int i = 0; i < MAXW; i++) { struct gw *k = &gws[i]; if (k->dead || !k->added_ok || (!excl_mode && k->is_popup != which)) continue;
-			int x0 = k->ox < 0 ? 0 : k->ox, y0 = k->oy < 0 ? 0 : k->oy, cw = k->cw, ch = k->ch; if (x0 + cw > w) cw = w - x0; if (y0 + ch > h) ch = h - y0; publish(k, base, bpr, x0, y0, cw, ch, my); }
+			int x0 = (k->ox < 0 ? 0 : k->ox) * sc, y0 = (k->oy < 0 ? 0 : k->oy) * sc, cw = k->cw * sc, ch = k->ch * sc; if (x0 + cw > w) cw = w - x0; if (y0 + ch > h) ch = h - y0; publish(k, base, bpr, x0, y0, cw, ch, my); }
 		__atomic_fetch_add(&acc_pub_ns, now_ns() - l1, __ATOMIC_RELAXED);
 		static int dbg; if (dbg++ % 200 == 5) printf("dbg: stream %d lock %.1f ms (%dx%d)\n", which, (l1 - l0) / 1e6, w, h);
 		if (!__atomic_exchange_n(&wake_pending, 1, __ATOMIC_ACQ_REL)) write(wake[1], "x", 1);
@@ -277,7 +277,7 @@ static void out_cb(id self, SEL cmd, id stream, CFTypeRef sb, long type) {
 static int disp_w = 1920, disp_h = 1080;
 static id make_config(int fps) {
 	id conf = m0(m0(objc_getClass("SCStreamConfiguration"), "alloc"), "init");
-	mu(conf, "setWidth:", (unsigned long)disp_w); mu(conf, "setHeight:", (unsigned long)disp_h); mu(conf, "setPixelFormat:", 0x42475241 /* 'BGRA' */); mu(conf, "setShowsCursor:", 0); mu(conf, "setQueueDepth:", 8);
+	mu(conf, "setWidth:", (unsigned long)disp_w * sc); mu(conf, "setHeight:", (unsigned long)disp_h * sc); mu(conf, "setPixelFormat:", 0x42475241 /* 'BGRA' */); mu(conf, "setShowsCursor:", 0); mu(conf, "setQueueDepth:", 8);
 	if (noshadow && ((char (*)(id, SEL, SEL))objc_msgSend_p)(conf, sel_registerName("respondsToSelector:"), sel_registerName("setIgnoreShadowsDisplay:"))) mu(conf, "setIgnoreShadowsDisplay:", 1);
 	struct cmtime iv = { 1, fps, 1, 0 }; ((void (*)(id, SEL, struct cmtime))objc_msgSend_p)(conf, sel_registerName("setMinimumFrameInterval:"), iv);
 	return conf;
@@ -424,6 +424,15 @@ static void remove_win(struct gw *g, const char *why) {
 	if (g->added) { unsigned id = (unsigned)g->t.id; send_msg(CW_WIN_REMOVE, &id, sizeof id, 0, 0); }
 	printf("%s %d (%s): removed\n", g->is_popup ? "popup" : "window", g->t.id, why); g->dead = 1; g->added_ok = 0; if (!g->is_popup) relayout();
 }
+/* the app's menu bar is not part of any window: press its menu bar item (public accessibility API) and the menu shows up as a popup of the app,
+ * which the host already knows how to show; macOS's own keyboard handling then moves between menus with Left/Right */
+static void open_menu(struct gw *g, unsigned index) {
+	raise_window(g); AXRef app = AXUIElementCreateApplication(g->t.pid); if (!app) return;
+	CFTypeRef kb = CFStringCreateWithCString(0, "AXMenuBar", 0x08000100), kc = CFStringCreateWithCString(0, "AXChildren", 0x08000100), ka = CFStringCreateWithCString(0, "AXPress", 0x08000100), mb = 0, kids = 0;
+	if (AXUIElementCopyAttributeValue(app, kb, &mb) != 0 || !mb) { printf("menu: %s has no menu bar\n", g->t.owner); return; }
+	if (AXUIElementCopyAttributeValue(mb, kc, &kids) != 0 || !kids) return; CFIndex n = CFArrayGetCount(kids); if (n <= 0) return; if ((CFIndex)index >= n) index = (unsigned)n - 1;
+	int e = AXUIElementPerformAction(CFArrayGetValueAtIndex(kids, (CFIndex)index), ka); printf("menu: item %u of %ld pressed (error %d)\n", index, (long)n, e);
+}
 static void close_window(struct gw *g) {        /* the compositor's close button: press the window's own close button, as a click would */
 	if (!g->ax) { printf("window %d: no accessibility element, cannot close it\n", g->t.id); return; }
 	CFTypeRef kc = CFStringCreateWithCString(0, "AXCloseButton", 0x08000100), ka = CFStringCreateWithCString(0, "AXPress", 0x08000100), b = 0;
@@ -476,6 +485,7 @@ static void scan_windows(void) {
 		if (layer > 0 && !strcmp(owner, "Notification Center")) nc_pid = (int)pid;
 		int is_sh = 0; for (int q = 0; q < nsheet; q++) if (sheet_id[q] == (int)id) { sheet_seen[q] = 1; is_sh = 1; } if (is_sh) continue;
 		struct gw *known = 0; for (int k = 0; k < ngw; k++) if (!gws[k].dead && gws[k].t.id == (int)id) known = &gws[k];
+		if (known && known->is_popup && known->rw && (known->rw != (int)w || known->rh != (int)h)) { remove_win(known, "its size changed (the next menu of the menu bar)"); known = 0; }   /* a popup cannot be resized: close it, the scan below opens the new one */
 		if (known) { seen[known - gws] = 1; if (!known->is_popup && strcmp(name, known->t.name)) { strncpy(known->t.name, name, sizeof known->t.name - 1); if (known->added) { struct cw_win_title tt = { (unsigned)known->t.id, (uint16_t)strlen(name), 0 }; send_msg(CW_WIN_TITLE, &tt, sizeof tt, name, tt.titlelen); } }
 			if (known->is_popup) { known->ox = (int)x + known->ix; known->oy = (int)y + known->iy; if (!known->trimmed) { known->cw = (int)w; known->ch = (int)h; } known->px = known->ox - gws[known->parent_slot].ox; known->py = known->oy - gws[known->parent_slot].oy; } continue; }
 		if (layer == 0 && w > 100 && h > 100) {          /* another window of an app we show: a sheet (drawn inside its window) or a window of its own (a new tile) */
@@ -488,7 +498,7 @@ static void scan_windows(void) {
 		if (!par || !par->added) continue;
 		struct gw *g = new_popup(); if (!g) continue;
 		g->t.id = (int)id; g->t.pid = (int)pid; g->t.x = x; g->t.y = y; g->t.w = w; g->t.h = h; memcpy(g->t.owner, owner, sizeof owner); memcpy(g->t.name, name, sizeof name);
-		g->parent = par->t.id; g->parent_slot = (int)(par - gws); g->slot = par->slot; g->ox = (int)x; g->oy = (int)y; g->cw = (int)w; g->ch = (int)h;
+		g->parent = par->t.id; g->parent_slot = (int)(par - gws); g->slot = par->slot; g->rw = (int)w; g->rh = (int)h; g->ox = (int)x; g->oy = (int)y; g->cw = (int)w; g->ch = (int)h;
 		{ double mx, my, mw, mh; if (ax_menu_frame((int)pid, x, y, w, h, &mx, &my, &mw, &mh)) { g->ix = (int)(mx - x); g->iy = (int)(my - y); g->ox = (int)mx; g->oy = (int)my; g->cw = (int)mw; g->ch = (int)mh; g->trimmed = 1; printf("popup %d: the menu itself is %dx%d at (%d,%d), the rest of the window is shadow\n", (int)id, g->cw, g->ch, g->ox, g->oy); } else printf("popup %d: no AXMenu found, using the whole window with its shadow\n", (int)id); }
 		g->px = g->ox - par->ox; g->py = g->oy - par->oy;
 		printf("popup %d appeared: layer %d, window %dx%d at (%d,%d), inside window %d at (%d,%d)\n", (int)id, (int)layer, (int)w, (int)h, (int)x, (int)y, g->parent, g->px, g->py);
@@ -534,6 +544,7 @@ static int handle_host(void) {
 		unsigned id = hd.len >= 4 ? *(unsigned *)buf : 0; struct gw *g = 0; for (int i = 0; i < ngw; i++) if ((unsigned)gws[i].t.id == id) g = &gws[i];
 		if (hd.type == CW_CLIP_SET && hd.len > sizeof(struct cw_clip)) { struct cw_clip c; memcpy(&c, buf, sizeof c); if (c.len <= hd.len - sizeof c) clip_set(buf + sizeof c, c.len); continue; }
 		if (hd.type == CW_PING && hd.len >= sizeof(struct cw_ping)) { struct cw_ping pg; memcpy(&pg, buf, sizeof pg); pg.guest_ns = now_ns(); send_msg(CW_PONG, &pg, sizeof pg, 0, 0); continue; }
+		if (hd.type == CW_MENU && hd.len >= sizeof(struct cw_menu) && g) { open_menu(g, ((const struct cw_menu *)buf)->index); continue; }
 		if (hd.type == CW_CLOSE) { if (g && !g->is_popup) close_window(g); }
 		else if (hd.type == CW_POPUP_DONE) { if (g && g->is_popup) { printf("popup %u: dismissed by the host, sending Escape\n", id); key_tap(53); } }
 		else if (hd.type == CW_POINTER && hd.len >= sizeof(struct cw_pointer) && g) do_pointer(g, (const void *)buf);
@@ -552,6 +563,31 @@ static int handle_host(void) {
 
 int open(const char *, int, ...);
 static char argbuf[2048], *argvv[64];
+
+/* the display's modes (public CoreGraphics): points and pixels. display=WxH@S picks the mode of S pixels per point whose point size is nearest
+ * to W x H (the host tile's logical size), and makes it the mode of this login session; the capture then runs at pixel size. */
+static int display_setup(const char *want, int list) {
+	unsigned (*MainID)(void) = dlsym(cg, "CGMainDisplayID"); CFTypeRef (*CopyAll)(unsigned, CFTypeRef) = dlsym(cg, "CGDisplayCopyAllDisplayModes"), (*CopyCur)(unsigned) = dlsym(cg, "CGDisplayCopyDisplayMode");
+	unsigned long (*mw)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetWidth"), (*mh)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetHeight"), (*pw)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetPixelWidth"), (*ph)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetPixelHeight");
+	if (!MainID || !CopyAll || !CopyCur || !mw || !pw) return 0; unsigned id = MainID();
+	CFTypeRef opt = 0; { CFTypeRef *k = dlsym(cg, "kCGDisplayShowDuplicateLowResolutionModes"), *t = dlsym(cf, "kCFBooleanTrue"); void *kc = dlsym(cf, "kCFTypeDictionaryKeyCallBacks"), *vc = dlsym(cf, "kCFTypeDictionaryValueCallBacks");
+		CFTypeRef (*mk)(void *, const void **, const void **, CFIndex, const void *, const void *) = dlsym(cf, "CFDictionaryCreate"); if (k && t && mk) { const void *ks[1] = { *k }, *vs[1] = { *t }; opt = mk(0, ks, vs, 1, kc, vc); } }
+	CFTypeRef all = CopyAll(id, opt); CFIndex n = all ? CFArrayGetCount(all) : 0;
+	if (list) for (CFIndex i = 0; i < n; i++) { CFTypeRef m = CFArrayGetValueAtIndex(all, i); printf("mode: %lux%lu points, %lux%lu pixels\n", mw(m), mh(m), pw(m), ph(m)); }
+	int W = 0, H = 0, S = 0; if (want) { const char *q = want; W = atoi(q); while (*q && *q != 'x') q++; if (*q) H = atoi(++q); while (*q && *q != '@') q++; if (*q) S = atoi(q + 1); }
+	if (W > 0 && H > 0 && S >= 1) {
+		CFTypeRef best = 0; long bd = 1L << 40; for (CFIndex i = 0; i < n; i++) { CFTypeRef m = CFArrayGetValueAtIndex(all, i); if ((int)(pw(m) / mw(m)) != S) continue;
+			long dx = (long)mw(m) - W, dy = (long)mh(m) - H, d = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy); if (d < bd) { bd = d; best = m; } }
+		CFTypeRef cur = CopyCur(id);
+		if (best && !(cur && mw(cur) == mw(best) && pw(cur) == pw(best))) {
+			int (*Begin)(void **) = dlsym(cg, "CGBeginDisplayConfiguration"), (*Conf)(void *, unsigned, CFTypeRef, CFTypeRef) = dlsym(cg, "CGConfigureDisplayWithDisplayMode"), (*Done)(void *, int) = dlsym(cg, "CGCompleteDisplayConfiguration"); void *cfg = 0;
+			int e = Begin ? Begin(&cfg) : -1; if (!e) e = Conf(cfg, id, best, 0); if (!e) e = Done(cfg, 1 /* for this session */);
+			printf("display: mode %lux%lu points at %dx -> %s (error %d)\n", mw(best), mh(best), S, e ? "FAILED" : "set", e); usleep(1500000); }
+		else if (!best) printf("display: no mode with %d pixels per point\n", S);
+	}
+	CFTypeRef cur = CopyCur(id); if (cur && mw(cur) > 0) { sc = (int)((pw(cur) + mw(cur) / 2) / mw(cur)); if (sc < 1) sc = 1; if (sc > 3) sc = 3; printf("display: %lux%lu points, %lux%lu pixels, scale %d\n", mw(cur), mh(cur), pw(cur), ph(cur), sc); }
+	return 1;
+}
 int main(int argc, char **argv) {
 	if (argc == 2 && argv[1][0] == '@') {      /* arguments from a file, one line: lets a fixed LaunchAgent plist run with changing arguments */
 		int f = open(argv[1] + 1, 0); long n = f >= 0 ? read(f, argbuf, sizeof argbuf - 1) : 0; if (n < 0) n = 0; argbuf[n] = 0; argc = 1; argvv[0] = argv[0];
@@ -563,15 +599,32 @@ int main(int argc, char **argv) {
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "nosend=1")) nosend_px = 1; else if (!memcmp(argv[i], "workers=", 8)) nwork = atoi(argv[i] + 8); else if (!strcmp(argv[i], "dumpnc=1")) dumpnc = 1; else if (!strcmp(argv[i], "clip=1")) clip_on = 1; else if (!strcmp(argv[i], "filt=exclude")) { excl_mode = 1; noexcl = 0; } else if (!strcmp(argv[i], "filt=include")) { excl_mode = 0; noexcl = 0; } else if (!memcmp(argv[i], "radius=", 7)) corner_r = atoi(argv[i] + 7); else if (!strcmp(argv[i], "filt=none")) { excl_mode = 1; noexcl = 1; } else if (!strcmp(argv[i], "noshadow=1")) noshadow = 1; else if (!memcmp(argv[i], "sck=", 4)) use_sck = argv[i][4] != '0'; else if (!memcmp(argv[i], "app=", 4)) app_name = argv[i] + 4; else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "secs=", 5)) secs = atoi(argv[i] + 5);
+		else if (!memcmp(argv[i], "display=", 8)) { }
 		else if (!memcmp(argv[i], "host=", 5)) { const char *s = argv[i] + 5; for (int k = 0; k < 4; k++) { ip[k] = (unsigned char)atoi(s); while (*s && *s != '.') s++; if (*s) s++; } }
 		else if (nwant < MAXW) want[nwant++] = argv[i];
 	}
 	cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 2); cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", 2);
 	ax = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", 2);
 	if (!cf || !cg || !ax) { printf("cannot load frameworks\n"); return 1; }
+
 	LOAD(ax, AXUIElementCreateApplication); LOAD(ax, AXUIElementCopyAttributeValue); LOAD(ax, AXUIElementSetAttributeValue); LOAD(ax, AXValueCreate); LOAD(ax, AXValueGetValue); LOAD(ax, AXIsProcessTrusted);
 	LOAD(cf, CFArrayGetCount); LOAD(cf, CFArrayGetValueAtIndex); LOAD(cf, CFDictionaryGetValue); LOAD(cf, CFStringGetCString); LOAD(cf, CFNumberGetValue);
 	LOAD(cf, CFStringCreateWithCString); LOAD(cf, CFRelease); LOAD(cf, CFRetain); LOAD(cf, CFDataGetBytePtr); LOAD(cf, CFDataGetLength);
+	if (argc > 1 && !strcmp(argv[1], "modes=1")) { display_setup(0, 1); return 0; }
+	{ const char *dw = 0; for (int i = 1; i < argc; i++) if (!memcmp(argv[i], "display=", 8)) dw = argv[i] + 8; display_setup(dw, 0); }
+	LOAD(ax, AXUIElementCreateApplication); LOAD(ax, AXUIElementCopyAttributeValue); LOAD(ax, AXUIElementSetAttributeValue); LOAD(ax, AXValueCreate); LOAD(ax, AXValueGetValue); LOAD(ax, AXIsProcessTrusted);
+	LOAD(cf, CFArrayGetCount); LOAD(cf, CFArrayGetValueAtIndex); LOAD(cf, CFDictionaryGetValue); LOAD(cf, CFStringGetCString); LOAD(cf, CFNumberGetValue);
+	LOAD(cf, CFStringCreateWithCString); LOAD(cf, CFRelease); LOAD(cf, CFRetain); LOAD(cf, CFDataGetBytePtr); LOAD(cf, CFDataGetLength);
+	if (argc > 1 && !strcmp(argv[1], "modes=1")) {   /* list the display's modes (public CoreGraphics): point size, pixel size */
+		unsigned (*CGMainDisplayID)(void) = dlsym(cg, "CGMainDisplayID"); CFTypeRef (*CopyAll)(unsigned, CFTypeRef) = dlsym(cg, "CGDisplayCopyAllDisplayModes");
+		unsigned long (*mw)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetWidth"), (*mh)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetHeight"), (*pw)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetPixelWidth"), (*ph)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetPixelHeight");
+		double (*hz)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetRefreshRate");
+		CFTypeRef opt = 0; { CFTypeRef *k = dlsym(cg, "kCGDisplayShowDuplicateLowResolutionModes"), *t = dlsym(cf, "kCFBooleanTrue"); void *kc = dlsym(cf, "kCFTypeDictionaryKeyCallBacks"), *vc = dlsym(cf, "kCFTypeDictionaryValueCallBacks");
+			CFTypeRef (*mk)(void *, const void **, const void **, CFIndex, const void *, const void *) = dlsym(cf, "CFDictionaryCreate"); if (k && t && mk) { const void *ks[1] = { *k }, *vs[1] = { *t }; opt = mk(0, ks, vs, 1, kc, vc); } }
+		CFTypeRef all = CopyAll(CGMainDisplayID(), opt); CFIndex n = all ? CFArrayGetCount(all) : 0; printf("modes: %ld\n", (long)n);
+		for (CFIndex i = 0; i < n; i++) { CFTypeRef m = CFArrayGetValueAtIndex(all, i); printf("mode: %lux%lu points, %lux%lu pixels, %.0f Hz\n", mw(m), mh(m), pw(m), ph(m), hz(m)); }
+		return 0;
+	}
 	LOAD(cg, CGWindowListCopyWindowInfo); LOAD(cg, CGWindowListCreateImage); LOAD(cg, CGImageGetWidth); LOAD(cg, CGImageGetHeight); LOAD(cg, CGImageGetBytesPerRow);
 	LOAD(cg, CGImageGetBitsPerPixel); LOAD(cg, CGImageGetBitmapInfo); LOAD(cg, CGImageGetDataProvider); LOAD(cg, CGDataProviderCopyData);
 	LOAD(cg, CGEventCreateMouseEvent); LOAD(cg, CGEventCreateKeyboardEvent); LOAD(cg, CGEventCreateScrollWheelEvent2); LOAD(cg, CGEventPost); LOAD(cg, CGEventSetFlags); LOAD(cg, CGEventSetIntegerValueField);

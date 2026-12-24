@@ -60,6 +60,19 @@ PL
 launchctl bootstrap gui/\$(id -u) \$P; fi"
 }
 
+# display_arg: the guest display follows the host screen: its mode gets the focused monitor's size in points at the monitor's scale
+# (2 on a scale-2 laptop screen, so the tiles are sharp). scale=1|2 overrides the scale; with no hyprctl the guest display is left alone.
+display_arg() {
+  dispspec=; local j; j=$(hyprctl monitors -j 2>/dev/null) || j=
+  if [ -n "$j" ]; then
+    dispspec=$(printf '%s' "$j" | python3 -c '
+import json, sys, math
+ms = json.load(sys.stdin); m = next((x for x in ms if x.get("focused")), ms[0] if ms else None)
+if m:
+    s = float(m["scale"]); o = "'"$scale"'"; k = int(o) if o else max(1, int(math.ceil(s - 1e-6)))
+    print("%dx%d@%d" % (round(m["width"] / s), round(m["height"] / s), k))' 2>/dev/null)
+  fi
+}
 cmd_open() {
   app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--clipboard] [fps=N]"; exit 2; }
   [ -n "$WAYLAND_DISPLAY" ] || { say "no WAYLAND_DISPLAY: run it inside the Wayland session whose tiles you want"; exit 1; }
@@ -72,7 +85,8 @@ cmd_open() {
     kill $(jobs -p) 2>/dev/null; rm -f $S/win.pid; true
   }
   trap 'cleanup; exit 130' INT TERM; trap cleanup EXIT
-  fps=60; clip=0; file=; while [ $# -gt 0 ]; do case $1 in fps=*) fps=${1#fps=};; --clipboard) clip=1;; --file) shift; file=$1;; esac; shift; done
+  fps=60; clip=0; file=; scale=; while [ $# -gt 0 ]; do case $1 in fps=*) fps=${1#fps=};; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; esac; shift; done
+  case $scale in ""|1|2|3) ;; *) say "scale must be 1 or 2"; exit 1;; esac; display_arg
   started_vm=0; ensure_vm; ensure_helper
   if ! ss -ltn 2>/dev/null | grep -q ":$PORT "; then
     [ -x $root/window/host/corona-win ] || make -C $root/window/host >/dev/null || exit 1
@@ -84,7 +98,7 @@ cmd_open() {
     kill -0 $tun_pid 2>/dev/null || { say "the tunnel did not start: $(tail -n 3 $S/tunnel.log)"; exit 1; }
   fi
   say "opening $app"
-  args="app=${app// /\\ } fps=$fps host=127.0.0.1 port=$PORT secs=86400 $CORONA_AGENT_ARGS"; [ $clip = 1 ] && args="$args clip=1"
+  args="app=${app// /\\ } fps=$fps host=127.0.0.1 port=$PORT secs=86400 ${dispspec:+display=$dispspec} $CORONA_AGENT_ARGS"; [ $clip = 1 ] && args="$args clip=1"
   agent_started=1
   G ssh ": > ~/$D/agent.log; printf '%s\n' '$args' > ~/$D/args; open -a '$app' $([ -n "$file" ] && printf "'%s'" "$file")" >/dev/null || { say "cannot start the helper"; exit 1; }
   # launchd starts the helper; if it dies at once with a code-signing reason, start it again (twice at most), then report

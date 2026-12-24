@@ -141,3 +141,23 @@ Speed, round 3 (evidence/speed-where-the-time-goes.txt): for the page that chang
 ScreenCaptureKit's callback (34 of 36 ms), about 200 MB/s through the virtual GPU. Three worker threads do not help (each lock takes 2.2 x
 longer), sending nothing gives the same 25 fps, and the tunnel keeps up without drops. So no shared-memory path was built. The helper
 keeps `workers=N` (default 1) and `nosend=1` for measuring.
+
+## Round 4: scale 2 (the user's laptop screen is 3024x1964 at scale 2, 1512x982 logical)
+- Seen first: with the guest at scale 1 and the 1512x982 host tile, buffers were attached 1:1 in points, so a scale-2 compositor upscaled them: blurry.
+- Now: the helper switches the guest display to the HiDPI mode of the host's logical size (`display=WxH@S`, public CoreGraphics:
+  CGDisplayCopyAllDisplayModes with the "show duplicate low-resolution modes" option, CGConfigureDisplayWithDisplayMode, for this login session
+  only), captures at pixel size (SCStreamConfiguration width/height = points x scale) and sends frames in pixels with `scale` in the frame header
+  (`cw_win_frame.scale`, `cw_win_add.scale_milli`); sizes, positions, popups, pointer and configure stay in points. The host uses
+  wp_viewport (source in buffer pixels, destination in points), popups use wl_surface.set_buffer_scale, so every buffer pixel lands on a device pixel
+  when the output scale equals the guest's. `scripts/corona` reads the focused monitor with `hyprctl monitors -j` (read-only); `scale=1|2` overrides.
+- The VM needs a display of the screen's pixel size: `reims-ctl set macos --resolution 3024x1964` (macOS offers the HiDPI mode from 2880 pixels wide).
+- Test: `HL_MODE=3024x1964@120 HL_SCALE=2 window/test/hl.sh start` gives the nested output at scale 2; corona-e2e.sh passes it through and checks
+  that the guest reports scale 2. Results: evidence/corona-e2e-scale2.txt (cold 3, warm 3, scale 1 once) and corona-e2e-scale2-final-build.txt.
+- Checked at scale 2 by screenshot: sharp text, pointer click lands on the right icon, the Safari tab-group popup opens under the pointer, a second
+  tile after Cmd+N and its resize, Calculator (fixed size) floats at 230x408 points and is sharp.
+- Menu bar: CW_MENU (host to guest), F10 or middle-click on the top 48 points of a tile, the helper presses the app's menu bar item 1 through
+  AXMenuBar/AXPress; the menu is then one more popup. Left/Right move to the next menu: the popup of the next menu has another size, a popup cannot be
+  resized, so the helper closes it and opens a new one when the size of its window changes.
+- Tried and dropped: a QEMU host forward (guest helper listens, host client connects, no ssh) instead of the reverse ssh tunnel. Raw guest to host
+  through the user-mode network is 190 MB/s, the same as ssh, so it gained nothing (evidence/speed-scale-2.txt). The helper cannot connect to 10.0.2.2
+  at all (macOS "No route to host", local network privacy), which is why the tunnel exists.

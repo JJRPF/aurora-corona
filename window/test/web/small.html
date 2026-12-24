@@ -1,0 +1,4 @@
+<!doctype html><title>corona small change</title><body style="margin:0;background:#fff;font:20px sans-serif">
+<p style="padding:20px">A page where only a 300x300 square changes every frame (the case of typing, a spinner, a cursor).</p>
+<canvas id=c width=300 height=300 style="margin:20px"></canvas>
+<script>const x=document.getElementById('c').getContext('2d');let n=0;(function f(){n++;x.fillStyle='hsl('+(n*7%360)+',80%,50%)';x.fillRect(0,0,300,300);x.fillStyle='#000';x.fillText(n,20,40);requestAnimationFrame(f)})()</script>

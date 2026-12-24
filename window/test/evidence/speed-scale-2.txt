@@ -1,0 +1,22 @@
+Speed at scale 2 (guest 1512x982 points = 3024x1964 pixels, tile 1488x958 points = 2976x1916 pixels), nested Hyprland 3024x1964@120 scale 2.
+Page: window/test/web/full.html (every pixel changes each frame). 2 s samples near the end of a 25 s run. Raw lines: speed-scale-matrix-raw.txt.
+
+scale 2 (sharp):    9.5 to 10 frames/s, 22 MB per frame, 200 MB/s on the wire, write 97 ms per frame, delivery 110 ms, no drops on the host.
+                    ScreenCaptureKit itself delivers 16 to 18 frames/s (lock 49 to 57 ms), so the stream to the host is what limits it here.
+scale 1 (blurry on a scale-2 screen: 1504x976 points, 5.6 MB per frame): 12.5 to 13.4 frames/s, 65 MB/s, write 4 to 5 ms, so here ScreenCaptureKit
+                    (the pixel-buffer lock inside the guest) is the limit. Earlier, on a 1920x1080 guest, the same page gave 25 to 28 frames/s; why this
+                    guest is slower at the same kind of size (its VM display is now 3024x1964) was not investigated.
+
+The stream guest -> host, measured on its own (no pixels from the helper involved):
+  ssh, default cipher                    188 MB/s     (aes128-gcm 214, chacha20 191, aes128-ctr 183)
+  QEMU host forward, host -> guest       456 MB/s     (opposite direction from the helper's frames)
+  user-mode network, guest -> host       188 MB/s     (dd | nc into a Python reader; the helper cannot connect to 10.0.2.2 itself, macOS local network
+                                                       privacy answers "No route to host")
+So a direct path (QEMU forward with the helper listening) was built and measured with the real helper: 9.5 to 10 frames/s, the same as the ssh tunnel,
+and dropped. The cap is the virtual NIC path guest -> host (about 190 to 200 MB/s). Only a different transport (virtio-vsock or shared memory,
+which needs a change to the VM's device list, not something corona can do alone) or fewer bytes per frame would change that.
+
+Small change at scale 2 (window/test/web/small.html, a 300x300 square changing every frame, browser at 60 Hz):
+    49 to 50 frames/s sent, 70 MB/s (1.4 MB per frame: only the changed box goes over), delivery 12 ms on average (max 20 ms), no drops on the host;
+    the guest spends 10 ms per capture finding the changed box in a 3024x1964 frame, 2 ms per frame writing it.
+So typing, a spinner, a video of modest size, or scrolling a part of the window is fine at scale 2; a window that changes everywhere is the slow case.

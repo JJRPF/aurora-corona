@@ -2,7 +2,7 @@
  * inject key TOKENS: evdev codes from a standard US keymap: N = press and release, +N down, -N up, mN = set held modifier mask
  *   (1 shift, 4 ctrl, 8 alt, 64 super), e.g. inject key m4 46 m0 types ctrl+c. Keys go to the focused window.
  * inject key hold: keep a virtual keyboard on the seat until killed (no keyboard, no keyboard focus)
- * usage: inject move X Y | click X Y [button=272] | scroll X Y N      (X Y are layout pixels of a 1920x1080 output) */
+ * usage: inject move X Y | click X Y [button=272] | scroll X Y N      (X Y are layout pixels of a 1920x1080 output, or of INJECT_W x INJECT_H: the logical size, e.g. 1512x982 for 3024x1964 at scale 2) */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
 	if (!mgr) { fprintf(stderr, "inject: no virtual pointer manager\n"); return 1; }
 	struct zwlr_virtual_pointer_v1 *p = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(mgr, seat);
 	unsigned x = (unsigned)atoi(argv[2]), y = (unsigned)atoi(argv[3]);
-	zwlr_virtual_pointer_v1_motion_absolute(p, ms(), x, y, 1920, 1080); zwlr_virtual_pointer_v1_frame(p); wl_display_roundtrip(d); usleep(120000);
+	zwlr_virtual_pointer_v1_motion_absolute(p, ms(), x, y, getenv("INJECT_W") ? atoi(getenv("INJECT_W")) : 1920, getenv("INJECT_H") ? atoi(getenv("INJECT_H")) : 1080); zwlr_virtual_pointer_v1_frame(p); wl_display_roundtrip(d); usleep(120000);
 	if (!strcmp(argv[1], "click")) {
 		unsigned b = argc > 4 ? (unsigned)atoi(argv[4]) : 272;
 		zwlr_virtual_pointer_v1_button(p, ms(), b, 1); zwlr_virtual_pointer_v1_frame(p); wl_display_roundtrip(d); usleep(30000);

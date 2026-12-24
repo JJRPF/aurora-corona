@@ -11,6 +11,8 @@ start) mkdir -p $S; rt=$(mktemp -d /tmp/corona-hl.XXXXXX); chmod 700 $rt
     export WAYLAND_DISPLAY=$(ls $rt | grep '^wayland-[0-9]*$' | head -1) HYPRLAND_INSTANCE_SIGNATURE=$(ls $rt/hypr | head -1)
     for i in $(seq 100); do [ -S $rt/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock ] && break; sleep 0.2; done
     hyprctl output create headless >/dev/null 2>&1; sleep 1
+    # HL_MODE=3024x1964@120 HL_SCALE=2 gives the user's real laptop screen (default: 1920x1080 at scale 1)
+    [ -n "$HL_SCALE" ] && { hyprctl eval "hl.monitor({output=\"HEADLESS-1\", mode=\"${HL_MODE:-1920x1080@60}\", position=\"0x0\", scale=$HL_SCALE})" >/dev/null 2>&1; sleep 1; }
     echo "export XDG_RUNTIME_DIR=$rt WAYLAND_DISPLAY=$WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE=$HYPRLAND_INSTANCE_SIGNATURE" > $S/env
     setsid nohup "$host/inject" key hold >/dev/null 2>&1 & echo $! > $S/kbd.pid; sleep 0.5   # a keyboard on the seat, or Hyprland gives no keyboard focus
     setsid nohup "$host/corona-win" ${PORT:-7077} >$S/corona-win.log 2>&1 & echo $! > $S/win.pid ); echo started;;

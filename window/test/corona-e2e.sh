@@ -4,6 +4,7 @@
 #   the app appears as a TILED window (floating False) within the limit; optionally a second window (Cmd+N) gives a second tile;
 #   SIGINT (what Ctrl-C sends) leaves nothing behind: no tiles, no host client on the port, no tunnel, no helper in the guest.
 #   cold = the VM is shut down first (corona has to start it, log in, install the helper); warm = it is already running.
+#   HL_MODE=3024x1964@120 HL_SCALE=2 in the environment runs it on the user's laptop screen (scale 2); the guest display must then be at scale 2 too.
 #   Needs the guest password file and 10 GB free memory for a cold start. Appends one result line to OUTFILE; exit 0 = pass.
 mode=$1; app=$2; second=$3; out=${4:-/dev/stdout}; [ "$second" = second ] || { out=${3:-$out}; second=; }
 openargs=(); [ -n "$CORONA_E2E_FILE" ] && openargs=(--file "$CORONA_E2E_FILE")   # e.g. a PDF for Preview
@@ -45,10 +46,12 @@ for i in $(seq 40); do
 done
 [ -n "$gone" ] || fail="$fail; left behind after Ctrl-C:$left"
 [ -n "$fail" ] && { "$G" ssh 'grep -v "perf:\|dbg:" ~/.corona/agent.log | head -40' > "${out%/*}/corona-e2e-fail-$(date +%H%M%S).log" 2>&1; }
+dsp=$("$G" ssh 'grep -a "^display: .*scale" ~/.corona/agent.log | tail -n 1' 2>/dev/null | sed 's/^display: //')
+[ -n "$HL_SCALE" ] && case "$dsp" in *"scale $HL_SCALE") ;; *) fail="$fail; guest display is not at scale $HL_SCALE ($dsp)";; esac
 helper=$("$G" ssh 'launchctl print gui/$(id -u)/corona.agent 2>/dev/null | grep -c "state = running"' 2>/dev/null)
 [ "$helper" = 0 ] || fail="$fail; the guest helper is still running"
 "$HL" stop >/dev/null 2>&1
 "$G" ssh "osascript -e 'tell application \"$app\" to quit' >/dev/null 2>&1; true" >/dev/null 2>&1   # leave no windows behind for the next run
 res=PASS; [ -n "$fail" ] && res="FAIL $fail"
-printf '%s %s %s: tile %ss, second tile %ss, all gone %ss after Ctrl-C: %s\n' "$(date +%F\ %T)" "$mode" "$app" "${t_tile:--}" "${t_second:--}" "${gone:--}" "$res" | tee -a "$out"
+printf '%s %s %s [host %s scale %s, guest %s]: tile %ss, second tile %ss, all gone %ss after Ctrl-C: %s\n' "$(date +%F\ %T)" "$mode" "$app" "${HL_MODE:-1920x1080}" "${HL_SCALE:-1}" "${dsp:--}" "${t_tile:--}" "${t_second:--}" "${gone:--}" "$res" | tee -a "$out"
 rm -f $cl; [ -z "$fail" ]

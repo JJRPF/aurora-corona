@@ -1,0 +1,6 @@
+2026-12-24 06:04:56 warm Safari [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 10.739155946s, second tile 2.193203729s, all gone 1.160125954s after Ctrl-C: PASS
+2026-12-24 06:05:17 warm Notes [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 10.125359405s, second tile -s, all gone 1.160744911s after Ctrl-C: PASS
+2026-12-24 06:05:40 warm System Settings [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 10.655657965s, second tile -s, all gone 1.187210298s after Ctrl-C: PASS
+2026-12-24 06:06:02 warm Preview [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 10.154110869s, second tile -s, all gone 1.193573629s after Ctrl-C: PASS
+2026-12-24 06:07:27 cold Safari [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 40.074831618s, second tile 2.194176308s, all gone 1.190117691s after Ctrl-C: PASS
+SERIES DONE

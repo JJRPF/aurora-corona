@@ -42,7 +42,8 @@ struct win {
 	int32_t sent_w, sent_h;         /* last size sent to the guest */
 	int inflight;
 	int32_t minw, minh, maxw, maxh;
-	int32_t fw, fh;                 /* content (shadow) size */
+	int32_t fw, fh;                 /* content (shadow) size, in pixels */
+	int32_t sc;                     /* pixels per point of the content (2 when the guest runs a HiDPI desktop); the tile and the protocol are in points */
 	uint8_t *shadow; struct buf bufs[NBUF]; int dirty; int dx0, dy0, dx1, dy1;
 	int focused;
 	/* statistics for the current interval */
@@ -101,11 +102,12 @@ static struct buf *get_buf(struct win *w) {
 }
 static void fit(struct win *w) {
 	if (!w->vp || w->kind != CW_KIND_TOPLEVEL) return;
+	int sc = w->sc > 0 ? w->sc : 1, lw = w->fw / sc, lh = w->fh / sc;      /* content size in points */
 	int tw = w->pend_w, th = w->pend_h;
-	if (tw <= 0 || th <= 0) { tw = w->fw; th = w->fh; }
+	if (tw <= 0 || th <= 0) { tw = lw; th = lh; }
 	if (fit_scale) { wp_viewport_set_source(w->vp, wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1)); wp_viewport_set_destination(w->vp, tw, th); return; }
-	int cw = tw < w->fw ? tw : w->fw, ch = th < w->fh ? th : w->fh;     /* 1:1, cropped to the tile */
-	wp_viewport_set_source(w->vp, 0, 0, wl_fixed_from_int(cw), wl_fixed_from_int(ch)); wp_viewport_set_destination(w->vp, cw, ch);
+	int cw = tw < lw ? tw : lw, ch = th < lh ? th : lh;     /* 1:1, cropped to the tile; the source is in buffer pixels, the destination in points, so every buffer pixel lands on a device pixel when the output scale is sc */
+	wp_viewport_set_source(w->vp, 0, 0, wl_fixed_from_int(cw * sc), wl_fixed_from_int(ch * sc)); wp_viewport_set_destination(w->vp, cw, ch);
 }
 static void present(struct win *w) {
 	if (!w->dirty || !w->configured || !w->shadow) return;
@@ -160,14 +162,19 @@ static void p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface
 	(void)d; (void)p; (void)s; struct win *w = by_surface(sf); if (!w) return; use(w);
 	struct cw_pointer m = { w->id, CW_PTR_LEAVE, 0, 0, 0, 0, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m); if (ptr_win == w) ptr_win = NULL;
 }
+static int last_py;      /* pointer height in the tile, in points */
 static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
 	(void)d; (void)p; (void)t; if (!ptr_win) return; use(ptr_win);
-	struct cw_pointer m = { ptr_win->id, CW_PTR_MOTION, wl_fixed_to_int(x), wl_fixed_to_int(y), 0, 0, 0, 0, 0, now_ns() };
-	if (fit_scale && ptr_win->pend_w > 0 && ptr_win->fw > 0) { m.x = m.x * ptr_win->fw / ptr_win->pend_w; m.y = m.y * ptr_win->fh / ptr_win->pend_h; }
+	struct cw_pointer m = { ptr_win->id, CW_PTR_MOTION, wl_fixed_to_int(x), wl_fixed_to_int(y), 0, 0, 0, 0, 0, now_ns() }; last_py = m.y;
+	if (fit_scale && ptr_win->pend_w > 0 && ptr_win->fw > 0) { int q = ptr_win->sc > 0 ? ptr_win->sc : 1; m.x = m.x * (ptr_win->fw / q) / ptr_win->pend_w; m.y = m.y * (ptr_win->fh / q) / ptr_win->pend_h; }
 	send_msg(CW_POINTER, &m, sizeof m);
 }
+/* the macOS menu bar is not in any window: F10, or a middle click on the title area (the top 48 points of a tile), opens the app's own menu */
+static void open_menu(struct win *w) { use(w); struct cw_menu m = { w->id, 1 }; send_msg(CW_MENU, &m, sizeof m); }
 static void p_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st) {
-	(void)d; (void)p; (void)t; last_serial = s; if (!ptr_win) return; use(ptr_win);
+	(void)d; (void)p; (void)t; last_serial = s; if (!ptr_win) return;
+	if (b == 274 /* BTN_MIDDLE */ && ptr_win->kind == CW_KIND_TOPLEVEL && last_py < 48) { if (st == WL_POINTER_BUTTON_STATE_PRESSED) open_menu(ptr_win); return; }
+	use(ptr_win);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_BUTTON, 0, 0, b, st, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m);
 }
 static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
@@ -193,7 +200,9 @@ static void k_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surfac
 }
 static uint32_t cur_mods;
 static void k_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t st) {
-	(void)d; (void)k; (void)t; last_serial = s; if (!kbd_win) return; use(kbd_win);
+	(void)d; (void)k; (void)t; last_serial = s; if (!kbd_win) return;
+	if (key == 68 /* KEY_F10 */) { if (st == WL_KEYBOARD_KEY_STATE_PRESSED) { use(kbd_win); struct win *tl = kbd_win; if (tl->kind == CW_KIND_POPUP && tl->parent) { struct win *pw = find(tl->parent); if (pw) tl = pw; } open_menu(tl); } return; }
+	use(kbd_win);
 	struct cw_key m = { kbd_win->id, key, st, cur_mods, now_ns() }; send_msg(CW_KEY, &m, sizeof m);
 }
 static void k_mods(void *d, struct wl_keyboard *k, uint32_t s, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) { (void)d; (void)k; (void)s; (void)lat; (void)lock; (void)grp; cur_mods = dep; }
@@ -312,7 +321,8 @@ static void on_add(const uint8_t *b, size_t n) {
 		if (a.minw > 0 || a.minh > 0) xdg_toplevel_set_min_size(w->tl, a.minw, a.minh);
 		if (a.maxw > 0 || a.maxh > 0) xdg_toplevel_set_max_size(w->tl, a.maxw, a.maxh);
 	}
-	w->fw = a.w; w->fh = a.h;      /* the first frame sets the real content size */
+	w->sc = a.scale_milli >= 1000 ? (int32_t)((a.scale_milli + 500) / 1000) : 1; w->fw = a.w * w->sc; w->fh = a.h * w->sc;      /* the first frame sets the real content size */
+	if (w->sc > 1 && a.kind == CW_KIND_POPUP) wl_surface_set_buffer_scale(w->surf, w->sc);
 	wl_surface_commit(w->surf);
 	fprintf(stderr, "corona-win: %s id=%u app=%s title=\"%s\" %dx%d\n", a.kind == CW_KIND_POPUP ? "popup" : "window", a.id, app, title, a.w, a.h);
 }
@@ -357,6 +367,7 @@ static void on_frame(const uint8_t *b, size_t n) {
 		need += (size_t)rs[i].w * rs[i].h * 4;
 	}
 	if (n < (size_t)(px - b) + need) return;
+	{ int q = f.scale >= 1 && f.scale <= 4 ? (int)f.scale : 1; if (q != w->sc) { w->sc = q; if (w->kind == CW_KIND_POPUP) wl_surface_set_buffer_scale(w->surf, q); } }
 	if (!w->shadow || w->fw != f.w || w->fh != f.h || (!w->shadow)) {
 		int full = f.nrects == 1 && rs[0].x == 0 && rs[0].y == 0 && rs[0].w == f.w && rs[0].h == f.h;
 		if (!full) { fprintf(stderr, "corona-win: id=%u size change without a full rect, frame dropped\n", f.id); return; }
