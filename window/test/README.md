@@ -27,3 +27,8 @@ Not good yet:
 
 Evidence: `evidence/shot-1-two-tiled.png`, `shot-2-resized.png`, `shot-2b-min-size.png`, and the two logs.
 (The yellow-red bar in the screenshots is Hyprland's own "started without start-hyprland" warning.)
+
+## Real-guest checks for step 4 (by hand, evidence in evidence/step4-*.txt and popup-*.png)
+Right-click in the TextEdit tile for a context menu (inject click X Y 273), click "Font" for a submenu, click the Linux terminal to
+dismiss, press Escape in the guest (vmin.py key esc) to dismiss from the guest, `hyprctl dispatch "hl.dsp.window.close()"` on
+Calculator's tile to close from the host, `inject key +125 16 -125` (Super+Q) to quit it. The `m64` token of inject did not give Command.

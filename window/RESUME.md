@@ -57,3 +57,35 @@ How to repeat: window/test/hl.sh start; scripts/guest.sh tunnel 7077 (background
 Recording again if rebuilt); window/agent/run-agent.sh winstream Safari fps=15 secs=20 host=127.0.0.1.
 Still untested: the v2 host features against the fake guest (run-headless.sh is for the old protocol), input, resize, popups.
 The guest is logged in at the desktop; Settings windows are open there. VM was shut down at the end of this session.
+
+## Where things stand (steps 1 to 4 of the launcher's list; all with the real guest)
+
+Done and pushed, with evidence in window/test/evidence/:
+1. Resize: three tiles (Linux terminal, real Safari, real TextEdit). AX resize round trip 100 to 220 ms. The guest screen caps a
+   window's height (1050 with the Dock hidden, tile wants 1056); the tile letterboxes or clips as chosen (CORONA_FIT).
+2. Input: click, scroll, typing from the host into the real window; focus follows Hyprland (the agent raises the window).
+   Ctrl and Super are passed 1:1 (Super is Command), not remapped.
+3. Speed (window/test/evidence/speed-sck.txt). CGWindowListCreateImage: about 5.6 fps at 1896x1050, 160 ms per grab.
+   ScreenCaptureKit with one stream per window: only 8.5 to 10 fps, even when not reading pixels (the lock of the pixel buffer
+   takes 90 to 130 ms). ScreenCaptureKit with ONE whole-display stream, cropped per window in the callback (`sck=display`):
+   58 fps delivered, 58 fps on the wire for an animated Safari page, delivery 12 ms, input to frame 40 to 75 ms (was 200 to 500).
+   Costs: windows must sit unoccluded on the guest screen (each in its own slot, as before), 70 MB/s on loopback at full motion.
+   Caveat: the 30 fps goal is met for the animated test page at 941x521 and 1896x1050; a page that changes everywhere is
+   bounded by the copy and by the host's wl_shm upload, not measured separately.
+4. Popups, close, quit (window/test/evidence/step4-*.txt, popup-*.png): menus and popovers of a streamed app (same process,
+   layer above 0) become xdg_popup with the parent's offset; the shadow is trimmed to the AXMenu frame (hit test at the
+   window's centre, then AXParent up to AXMenu); submenus become popups of the menu and may leave the parent's tile. Clicking outside
+   makes the compositor dismiss them: the host sends POPUP_DONE and the agent presses Escape. A menu that closes in the guest
+   (Escape typed there) sends WIN_REMOVE and the host destroys the popup. Host close (Hyprland's close) presses the window's
+   AXCloseButton; the window disappears from the guest list and the agent sends WIN_REMOVE. Cmd+Q typed on the host quits the
+   app, its windows vanish and are removed; the agent exits when every streamed window is gone.
+   Not done: menu bar menus (outside every window: no tile to click), tooltips, windows that appear later as new toplevels,
+   rounded-corner transparency of menus (the capture shows the desktop behind the corners), a save sheet on close.
+   Pitfall found: raising the window on a focus event closes an open menu, so focus events are ignored while a popup is open.
+
+Guest facts needed again: keep `caffeinate -d -i -u` running (display sleep stops capture and AX), unlock from the password file,
+the Dock auto-hides (defaults write com.apple.dock autohide -bool true), the agent is signed as identifier corona.winstream with the
+self-signed corona-dev identity so the Screen Recording and Accessibility grants survive rebuilds. `printf` in the agent flushes
+on every call (output is read from a file). Tests: window/test/run-headless.sh DIR (fake guest, 0 failures); with the real guest:
+window/agent/run-agent.sh winstream "#WINDOWID" ... sck=display fps=60 secs=N host=127.0.0.1 with `scripts/guest.sh tunnel 7077`
+and `window/test/hl.sh start` on the host.

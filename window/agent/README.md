@@ -24,3 +24,10 @@ Built on Linux with `build.sh` (clang + ld64.lld + our own libSystem stub): no A
 ## Not done yet
 Input back to the guest and resize from Hyprland (CONFIGURE arrives, the agent only logs it; needs the Accessibility grant and AX calls), popups,
 ScreenCaptureKit (the proper streaming API, needs hand-written Objective-C runtime calls), clock offset, a measured latency.
+
+## Capture modes and arguments (winstream)
+`winstream OWNER|#ID... [sck=display|sck=1|sck=count|sck=displaycount] [fps=N] [host=IP] [port=N] [secs=N]`.
+Default capture is CGWindowListCreateImage (about 5 fps at 1896x1050). `sck=display` is the fast one (58 fps): one ScreenCaptureKit
+stream of the whole display, cut into windows and popups in the callback. `sck=1` is one stream per window (slow, about 10 fps).
+`sck=count` and `sck=displaycount` only count delivered frames (for measuring). Popups (same process, layer above 0) are streamed
+automatically; closing from the host presses the AXCloseButton.

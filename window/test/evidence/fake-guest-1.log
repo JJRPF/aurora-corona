@@ -1,0 +1,41 @@
+fake-guest: configure id=1 1920x1080
+fake-guest: id=1 now 1920x1080
+fake-guest: host focus id=1 1
+fake-guest: configure id=2 1920x1080
+fake-guest: host focus id=1 0
+fake-guest: host focus id=2 1
+fake-guest: configure id=1 941x1056
+fake-guest: id=1 now 941x1056
+fake-guest: id=2 now 1920x1080
+fake-guest: configure id=2 941x1056
+fake-guest: id=2 now 941x1056
+fake-guest: configure id=1 1141x1056
+fake-guest: configure id=2 741x1056
+fake-guest: id=1 now 1141x1056
+fake-guest: id=2 now 741x1056
+fake-guest: configure id=1 1796x1056
+fake-guest: configure id=2 86x1056
+fake-guest: id=1 now 1796x1056
+fake-guest: id=2 now 400x1056
+fake-guest: host focus id=2 0
+fake-guest: host focus id=1 1
+fake-guest: scroll id=1 0,3840
+fake-guest: click id=1 at 388,388 button 272
+fake-guest: key id=1 code=35 down mods=0
+fake-guest: key id=1 code=35 up mods=0
+fake-guest: key id=1 code=23 down mods=0
+fake-guest: key id=1 code=23 up mods=0
+fake-guest: key id=1 code=46 down mods=4
+fake-guest: key id=1 code=46 up mods=4
+fake-guest: removed id=2
+fake-guest: configure id=1 1896x1056
+fake-guest: id=1 now 1896x1056
+fake-guest: configure id=1 941x1056
+fake-guest: id=1 now 941x1056
+fake-guest: host focus id=1 0
+fake-guest: host focus id=10 1
+fake-guest: host focus id=10 0
+fake-guest: popup dismissed by compositor
+fake-guest: host focus id=1 1
+fake-guest: configure id=1 1896x1056
+fake-guest: id=1 now 1896x1056
