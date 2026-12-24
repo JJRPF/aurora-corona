@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -46,6 +47,8 @@ struct win {
 	int32_t sc;                     /* pixels per point of the content (2 when the guest runs a HiDPI desktop); the tile and the protocol are in points */
 	uint8_t *shadow; struct buf bufs[NBUF]; int dirty; int dx0, dy0, dx1, dy1;
 	int focused;
+	int fs;                         /* the compositor has this tile full screen (from the configure states, so a Hyprland full-screen key counts too) */
+	uint32_t in_s[512]; int in_k;   /* input-to-frame samples (us) of this interval, for p50/p95 */
 	/* statistics for the current interval */
 	uint64_t frames, commits, bytes, drops, lat_n, lat_sum, lat_max, in_n, in_sum, in_max;
 	uint64_t tot_frames, tot_bytes;
@@ -71,10 +74,19 @@ static int send_all(int fd, const void *p, size_t n) {
 	const char *c = p; while (n) { ssize_t k = write(fd, c, n); if (k <= 0) { if (errno == EINTR) continue; return -1; } c += k; n -= (size_t)k; }
 	return 0;
 }
+/* Header and body leave in ONE write and the socket has TCP_NODELAY: two small writes in a row, with Nagle's algorithm on the sender and a delayed
+ * ACK on the receiver, waited 40 ms for each other (the best clock round trip in the user's session was 41 ms all the time). */
+static struct cw_pointer pm; static int pm_valid, pm_ci, in_flush;     /* pointer motion is coalesced: only the newest position leaves, before the next other message or at the end of the event batch */
+static void send_msg(uint32_t type, const void *body, size_t n);
+static void flush_motion(void) {
+	if (!pm_valid || in_flush) return; int save = cur_ci; in_flush = 1; pm_valid = 0; cur_ci = pm_ci; send_msg(CW_POINTER, &pm, sizeof pm); cur_ci = save; in_flush = 0;
+}
 static void send_msg(uint32_t type, const void *body, size_t n) {
-	if (conn < 0) return;
-	struct cw_hdr h = { (uint32_t)n, type };
-	if (send_all(conn, &h, sizeof h) < 0 || send_all(conn, body, n) < 0) fprintf(stderr, "corona-win: write to guest failed\n");
+	flush_motion(); if (conn < 0) return;
+	uint8_t stackbuf[512]; uint8_t *buf = n + sizeof(struct cw_hdr) <= sizeof stackbuf ? stackbuf : malloc(n + sizeof(struct cw_hdr)); if (!buf) return;
+	struct cw_hdr h = { (uint32_t)n, type }; memcpy(buf, &h, sizeof h); memcpy(buf + sizeof h, body, n);
+	if (send_all(conn, buf, n + sizeof h) < 0) fprintf(stderr, "corona-win: write to guest failed\n");
+	if (buf != stackbuf) free(buf);
 }
 static void send_configure(struct win *w, int32_t cw, int32_t ch) {
 	use(w); if (conn < 0 || cw <= 0 || ch <= 0) return;
@@ -139,7 +151,11 @@ static void xs_configure(void *d, struct xdg_surface *xs, uint32_t serial) {
 	if (w->shadow) { fit(w); w->dirty = 1; if (first) { w->dx0 = 0; w->dy0 = 0; w->dx1 = w->fw; w->dy1 = w->fh; } present(w); }
 }
 static const struct xdg_surface_listener xs_l = { xs_configure };
-static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *st) { (void)t; (void)st; struct win *x = d; x->pend_w = w; x->pend_h = h; }
+static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *st) {
+	(void)t; struct win *x = d; x->pend_w = w; x->pend_h = h; int fs = 0;
+	if (st) for (uint32_t *q = st->data; (char *)q < (char *)st->data + st->size; q++) if (*q == XDG_TOPLEVEL_STATE_FULLSCREEN) fs = 1;
+	if (fs != x->fs) { x->fs = fs; fprintf(stderr, "corona-win: id=%u is %s full screen by the compositor\n", x->id, fs ? "now" : "no longer"); }
+}
 static void tl_close(void *d, struct xdg_toplevel *t) { (void)t; struct win *w = d; fprintf(stderr, "corona-win: close requested by compositor id=%u\n", w->id); use(w); struct cw_close c = { w->id }; send_msg(CW_CLOSE, &c, sizeof c); }
 static void tl_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) { (void)d; (void)t; (void)w; (void)h; }
 static void tl_caps(void *d, struct xdg_toplevel *t, struct wl_array *c) { (void)d; (void)t; (void)c; }
@@ -162,17 +178,18 @@ static void p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface
 	(void)d; (void)p; (void)s; struct win *w = by_surface(sf); if (!w) return; use(w);
 	struct cw_pointer m = { w->id, CW_PTR_LEAVE, 0, 0, 0, 0, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m); if (ptr_win == w) ptr_win = NULL;
 }
-static int last_py;      /* pointer height in the tile, in points */
+static uint32_t btn_serial; static int last_py;      /* pointer height in the tile, in points */
 static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
 	(void)d; (void)p; (void)t; if (!ptr_win) return; use(ptr_win);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_MOTION, wl_fixed_to_int(x), wl_fixed_to_int(y), 0, 0, 0, 0, 0, now_ns() }; last_py = m.y;
 	if (fit_scale && ptr_win->pend_w > 0 && ptr_win->fw > 0) { int q = ptr_win->sc > 0 ? ptr_win->sc : 1; m.x = m.x * (ptr_win->fw / q) / ptr_win->pend_w; m.y = m.y * (ptr_win->fh / q) / ptr_win->pend_h; }
-	send_msg(CW_POINTER, &m, sizeof m);
+	if (pm_valid && pm_ci == cur_ci && pm.id == m.id) m.ts_ns = pm.ts_ns;      /* the oldest unsent input keeps its time: the latency we report is the user's wait */
+	pm = m; pm_valid = 1; pm_ci = cur_ci;      /* sent by flush_motion */
 }
 /* the macOS menu bar is not in any window: F10, or a middle click on the title area (the top 48 points of a tile), opens the app's own menu */
 static void open_menu(struct win *w) { use(w); struct cw_menu m = { w->id, 1 }; send_msg(CW_MENU, &m, sizeof m); }
 static void p_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st) {
-	(void)d; (void)p; (void)t; last_serial = s; if (!ptr_win) return;
+	(void)d; (void)p; (void)t; last_serial = s; if (!ptr_win) return; if (st == WL_POINTER_BUTTON_STATE_PRESSED) btn_serial = s;
 	if (b == 274 /* BTN_MIDDLE */ && ptr_win->kind == CW_KIND_TOPLEVEL && last_py < 48) { if (st == WL_POINTER_BUTTON_STATE_PRESSED) open_menu(ptr_win); return; }
 	use(ptr_win);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_BUTTON, 0, 0, b, st, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m);
@@ -202,6 +219,9 @@ static uint32_t cur_mods;
 static void k_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t st) {
 	(void)d; (void)k; (void)t; last_serial = s; if (!kbd_win) return;
 	if (key == 68 /* KEY_F10 */) { if (st == WL_KEYBOARD_KEY_STATE_PRESSED) { use(kbd_win); struct win *tl = kbd_win; if (tl->kind == CW_KIND_POPUP && tl->parent) { struct win *pw = find(tl->parent); if (pw) tl = pw; } open_menu(tl); } return; }
+	if (key == 33 /* KEY_F */ && (cur_mods & 4 /* ctrl */) && (cur_mods & 64 /* logo */)) {        /* Ctrl+Cmd+F: full screen of the TILE, never of the guest (a guest full-screen space cannot be left from the host) */
+		if (st == WL_KEYBOARD_KEY_STATE_PRESSED && kbd_win->kind == CW_KIND_TOPLEVEL && kbd_win->tl) { if (kbd_win->fs) xdg_toplevel_unset_fullscreen(kbd_win->tl); else xdg_toplevel_set_fullscreen(kbd_win->tl, NULL); }
+		return; }
 	use(kbd_win);
 	struct cw_key m = { kbd_win->id, key, st, cur_mods, now_ns() }; send_msg(CW_KEY, &m, sizeof m);
 }
@@ -346,9 +366,9 @@ static void on_geom(const uint8_t *b, size_t n) {
 	}
 	/* the app took LESS than we asked for (Calculator and the like): that is its maximum. With min == max the compositor floats the
 	 * tile at the app's own size instead of tiling it as a mostly black rectangle. */
-	if (w->tl && (g.w + 8 <= w->sent_w || g.h + 8 <= w->sent_h)) {
-		if (g.w + 8 <= w->sent_w) w->maxw = g.w;
-		if (g.h + 8 <= w->sent_h) w->maxh = g.h;
+	if (w->tl && !w->fs && (g.w + 48 <= w->sent_w || g.h + 48 <= w->sent_h)) {      /* never in full screen, and not for a shortfall of a menu bar's height: that is the guest screen, not the app */
+		if (g.w + 48 <= w->sent_w) w->maxw = g.w;
+		if (g.h + 48 <= w->sent_h) w->maxh = g.h;
 		if (w->maxw > 0 && w->maxh > 0 && w->maxw == g.w && w->maxh == g.h) {
 			xdg_toplevel_set_min_size(w->tl, g.w, g.h); xdg_toplevel_set_max_size(w->tl, g.w, g.h); wl_surface_commit(w->surf);
 			fprintf(stderr, "corona-win: id=%u is fixed size %dx%d: min = max, so the compositor can float it\n", g.id, g.w, g.h);
@@ -378,10 +398,20 @@ static void on_frame(const uint8_t *b, size_t n) {
 		px += (size_t)rs[i].w * rs[i].h * 4; owe(w, rs[i].x, rs[i].y, rs[i].x + rs[i].w, rs[i].y + rs[i].h); w->dirty = 1;
 	}
 	if (f.nrects) present(w);
+	{ struct cw_ack a = { f.id }; send_msg(CW_ACK, &a, sizeof a); }      /* the guest sends the next frame of this window only after this */
 	/* statistics: delivery latency (guest send time moved to our clock with the offset from the ping), and input-to-frame when the frame echoes an input timestamp */
 	w->frames++; w->tot_frames++; w->bytes += n; w->tot_bytes += n;
 	if (f.sent_ns && conns[cur_ci].have_off && (int64_t)t_in >= (int64_t)f.sent_ns - conns[cur_ci].off) { uint64_t l = (uint64_t)((int64_t)t_in - ((int64_t)f.sent_ns - conns[cur_ci].off)); w->lat_n++; w->lat_sum += l; if (l > w->lat_max) w->lat_max = l; }
-	if (f.input_ns && t_in >= f.input_ns) { uint64_t l = t_in - f.input_ns; w->in_n++; w->in_sum += l; if (l > w->in_max) w->in_max = l; }
+	if (f.input_ns && t_in >= f.input_ns) { uint64_t l = t_in - f.input_ns; w->in_n++; w->in_sum += l; if (l > w->in_max) w->in_max = l; if (w->in_k < 512) w->in_s[w->in_k++] = (uint32_t)(l / 1000); }
+}
+static void on_fullscreen(const uint8_t *b, size_t n) {
+	struct cw_fullscreen f; if (n < sizeof f) return; memcpy(&f, b, sizeof f); struct win *w = find(f.id); if (!w || !w->tl) return;
+	fprintf(stderr, "corona-win: id=%u asked for full screen %s: %s\n", f.id, f.on ? "on" : "off", f.on ? "xdg_toplevel_set_fullscreen" : "unset_fullscreen");
+	if (f.on) xdg_toplevel_set_fullscreen(w->tl, NULL); else xdg_toplevel_unset_fullscreen(w->tl);
+}
+static void on_move(const uint8_t *b, size_t n) {
+	struct cw_move m; if (n < sizeof m) return; memcpy(&m, b, sizeof m); struct win *w = find(m.id); if (!w || !w->tl || !seat || !btn_serial) return;
+	fprintf(stderr, "corona-win: id=%u dragged by its title: xdg_toplevel_move\n", m.id); xdg_toplevel_move(w->tl, seat, btn_serial);
 }
 static void on_remove(const uint8_t *b, size_t n) {
 	struct cw_win_remove r; if (n < sizeof r) return; memcpy(&r, b, sizeof r); struct win *w = find(r.id); if (!w) return;
@@ -396,12 +426,15 @@ static void on_focus(const uint8_t *b, size_t n) {
 static void drop_all(void) {
 	for (int i = MAXWIN - 1; i >= 0; i--) if (wins[i].used) destroy_win(&wins[i]);
 }
+static int cmp_u32(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return x < y ? -1 : x > y; }
 static void print_stats(double secs) {
 	for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].frames) {
 		struct win *w = &wins[i];
 		fprintf(stderr, "corona-win: stats id=%u received %.1f fps, committed %.1f fps, %.0f kB/s | delivery avg %.2f ms max %.2f ms (n=%llu) | input->frame avg %.2f ms max %.2f ms (n=%llu) | drops %llu\n",
 			w->id, w->frames / secs, w->commits / secs, w->bytes / 1000.0 / secs, w->lat_n ? w->lat_sum / 1e6 / w->lat_n : 0.0, w->lat_max / 1e6, (unsigned long long)w->lat_n,
 			w->in_n ? w->in_sum / 1e6 / w->in_n : 0.0, w->in_max / 1e6, (unsigned long long)w->in_n, (unsigned long long)w->drops);
+		if (w->in_k >= 5) { qsort(w->in_s, (size_t)w->in_k, 4, cmp_u32); fprintf(stderr, "corona-win: stats id=%u input->frame p50 %.1f ms p95 %.1f ms (n=%d)\n", w->id, w->in_s[w->in_k / 2] / 1000.0, w->in_s[(w->in_k * 95) / 100] / 1000.0, w->in_k); }
+		w->in_k = 0;
 		w->frames = w->commits = w->bytes = w->lat_n = w->lat_sum = w->lat_max = w->in_n = w->in_sum = w->in_max = 0;
 	}
 }
@@ -434,6 +467,8 @@ static int pump_guest(void) {
 		case CW_WIN_FOCUS: on_focus(body, h.len); break;
 		case CW_PONG: on_pong(body, h.len); break;
 		case CW_CLIP: on_clip(body, h.len); break;
+		case CW_FULLSCREEN: on_fullscreen(body, h.len); break;
+		case CW_MOVE: on_move(body, h.len); break;
 		default: break;
 		}
 		memmove(rbuf, rbuf + sizeof h + h.len, *rlen - sizeof h - h.len); *rlen -= sizeof h + h.len;
@@ -472,11 +507,12 @@ int main(int argc, char **argv) {
 		int r = poll(p, 2 + NCONN, 500);
 		if (r > 0 && (p[0].revents & POLLIN)) wl_display_read_events(dpy); else wl_display_cancel_read(dpy);
 		wl_display_dispatch_pending(dpy);
+		flush_motion();
 		for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].dirty) present(&wins[i]);   /* retry frames that found no free buffer */
 		if (r > 0 && (p[1].revents & POLLIN)) {
 			int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC), slot = -1; for (int i = 0; i < NCONN; i++) if (conns[i].fd < 0) { slot = i; break; }
 			if (c >= 0 && slot < 0) { fprintf(stderr, "corona-win: too many guests, refused\n"); close(c); }
-			else if (c >= 0) { conns[slot].fd = c; conns[slot].rl = 0; fprintf(stderr, "corona-win: guest connected (connection %d)\n", slot); }
+			else if (c >= 0) { int one2 = 1; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one2, sizeof one2); conns[slot].fd = c; conns[slot].rl = 0; fprintf(stderr, "corona-win: guest connected (connection %d)\n", slot); }
 		}
 		for (int i = 0; i < NCONN; i++) if (conns[i].fd >= 0 && r > 0 && (p[2 + i].revents & (POLLIN | POLLHUP | POLLERR))) {
 			cur_ci = i; if (pump_guest() < 0) drop_conn(i);
