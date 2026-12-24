@@ -93,3 +93,13 @@ Say what is measured and what is a guess in the write-up, as in `NOCOPY.md`.
 ## 7. What the write-up must contain
 The three signals, the decision-table row that applied, the numbers with the baseline beside them, CPU, what was guessed, and the exact blocker if the
 route was not taken (reason code, count, what Reims would have to change), as the issue's "done when" asks.
+
+## Update 2026-12-24 (later): the build is done; plan for the disk
+- **Built** (3 jobs, nice 19, a guard that pauses at <3 GB available; it never had to): the changed QEMU is at
+  `~/.local/share/corona-reims-nocopy/qemu/<date>-nocopy-97156b3ca/bin/qemu-system-aarch64` (path in `built-qemu-path.txt`), with `reims-vgpu-compile` beside it.
+  Checked: it lists `reims-graphics-pci`, holds the string `REIMS_VGPU_WINDOW_EXPORT`, links all its libraries. **Not yet run.**
+  The installed release's QEMU still has the sha256 taken before (`release-sha256.txt`). Build files: `build.sh`, `guard.sh` there; build tree in `~/.cache/corona-reims-nocopy`.
+- **Disk:** the VM's folder is on btrfs, so a reflink copy is cheap and instant: `cp --reflink=always` of `disk.img` (80 GiB sparse), `aux.img`, `config.cpio`,
+  `machine-identifier.bin` into a new VM folder, registered under another name, so the user's `macos` VM is never started with the new QEMU. The copy only
+  while the original is **stopped** (a copy of a running disk is not consistent). To be checked: that a copied machine identifier/serial boots (macOS may want a new one;
+  the copy has the same identity, so the two must never run at once).
