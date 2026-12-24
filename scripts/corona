@@ -33,7 +33,14 @@ stop_vm() { say "stopping the VM $1 (one macOS VM at a time)"; CORONA_SSH_PORT=$
 # special workspace that is never shown; Reims draws into it all the same (it is told to, see features.md in corona-reims). Hyprland 0.5x rules in Lua (hyprctl eval), older ones by keyword.
 hide_reims() {
   command -v hyprctl >/dev/null || return 0
-  hyprctl eval 'hl.window_rule({name="corona-hide-reims", match={class="^reims.*"}, workspace="special:corona silent"})' >/dev/null 2>&1 \
+  # The guest display can be as large as Reims' own window (its mode list follows it): make that window a floating one a little larger than the screen's
+  # points, hidden all the same, so a mode as tall as a tile plus the guest menu bar exists (else the Mac window ends 30 points above the tile's bottom edge).
+  local sz; sz=$(hyprctl monitors -j 2>/dev/null | python3 -c '
+import json, sys
+ms = [m for m in json.load(sys.stdin) if m.get("width", 0) > 0 and m.get("disabled") is not True]
+m = next((x for x in ms if x.get("focused")), ms[0] if ms else None)
+if m: print("%d %d" % (round(m["width"] / m["scale"]), round(m["height"] / m["scale"]) + 30))' 2>/dev/null)
+  hyprctl eval 'hl.window_rule({name="corona-hide-reims", match={class="^reims.*"}, workspace="special:corona silent"'"${sz:+, float=true, size=\"$sz\"}"'})' >/dev/null 2>&1 \
     || hyprctl keyword windowrulev2 'workspace special:corona silent, class:^reims.*' >/dev/null 2>&1 || say "cannot hide Reims' window: no Hyprland rule could be set"
 }
 nocopy_qemu() {
@@ -46,7 +53,7 @@ ensure_vm() {
   if ! vm_running; then
     # the other VM first (one macOS VM at a time): its memory counts as used until it is down
     if [ $nocopy = 1 ]; then vm_running macos && stop_vm macos 2222; else vm_running $NCVM && stop_vm $NCVM $NCPORT; fi
-    avail=$(free -g | awk '/^Mem:/{print $7}'); availm=$(free -m | awk '/^Mem:/{print $7}'); [ "${availm:-0}" -ge ${CORONA_MIN_MB:-11000} ] || { say "not starting: ${availm} MB of memory available, the macOS VM needs about 11000 MB (8 GB for the guest, about 10.7 GB held by the VM process when it runs). Close some apps (browsers, OrcaSlicer ...) and try again; nothing was started or changed."; exit 1; }
+    avail=$(free -g | awk '/^Mem:/{print $7}'); availm=$(free -m | awk '/^Mem:/{print $7}'); [ "${availm:-0}" -ge ${CORONA_MIN_MB:-$([ $nocopy = 1 ] && echo 9000 || echo 11000)} ] || { say "not starting: ${availm} MB of memory available, this VM needs about $([ $nocopy = 1 ] && echo 9000 || echo 11000) MB free ($([ $nocopy = 1 ] && echo "6 GB" || echo "8 GB") for the guest plus the graphics side). Close some apps (browsers, OrcaSlicer ...) and try again; nothing was started or changed."; exit 1; }
     if [ $nocopy = 1 ]; then
       nocopy_qemu; hide_reims; rm -f $NCSOCK      # Reims makes the socket when it starts
       say "starting the VM $VM with the changed Reims (8 GB, 4 CPUs, no-copy)"
