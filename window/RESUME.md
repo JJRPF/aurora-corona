@@ -184,3 +184,7 @@ keeps `workers=N` (default 1) and `nosend=1` for measuring.
   Idle frame rate with the bar shown and hidden is the same (4 fps, 2 kB/s of empty frames).
 - Not done: `bar=always` over the window instead of its own space; the app menus' right-to-left/overflow when the tile is narrow; keyboard use of the bar.
 - Latency idea (sourceRect / dirty rectangles): not tried. The guest captures the whole display and the lock costs scale with the captured surface; a crop would only help tiles much smaller than the display, not a full-size Safari tile, which is where typing is slow.
+
+## Round 7: an app with no window we can show
+- Reported: `corona open Safari` said "no window found" four times after Safari had started with a small first window, until killall. The guest looked for windows bigger than 100 points only. Now after 12 s the helper also accepts a small real window (accessibility subrole standard/dialog/panel), and `scripts/corona open` asks the app to open one (`open -a`, as the Dock does) and restarts the helper once before it gives an error that says what to do. It never quits an app. Not reproduced exactly (a tiny first window could not be made without killing/automation); e2e `E2E_NOWINDOW=1` runs an app with all its windows closed (TextEdit: passes, tile after 32 s).
+- bar=always with its own space: tried, reverted (see README).

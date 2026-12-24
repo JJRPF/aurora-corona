@@ -116,6 +116,18 @@ cmd_open() {
     echo "$out" | grep -q "no window found" && break
     echo "$out" | grep -q "state = running" || [ $i -lt 3 ] || break
     nap 1; done
+  if [ $up = 0 ] && G ssh "grep -q 'no window found' ~/$D/agent.log" 2>/dev/null; then
+    # the app is running but has no window we can show (all windows closed, or only a tiny one): ask it to open one the way the Dock does, and look again.
+    # Never kill the app: it may hold unsaved work.
+    say "$app has no window to show: asking it to open one"
+    G ssh "open -a '$app'" >/dev/null 2>&1; nap 2
+    G ssh ": > ~/$D/agent.log; launchctl kickstart -k gui/\$(id -u)/corona.agent" >/dev/null 2>&1; nap 2.5
+    for i in $(seq 60); do
+      out=$(G ssh "grep -m1 -E 'window [0-9]+ \(slot|no window found' ~/$D/agent.log" 2>/dev/null)
+      echo "$out" | grep -q "window [0-9]* (slot" && { up=1; break; }
+      echo "$out" | grep -q "no window found" && break; nap 1; done
+    [ $up = 0 ] && say "$app still has no window we can show. Open one in the VM yourself (File > New Window) and run corona again; corona never quits an app that may hold unsaved work."
+  fi
   if [ $up = 0 ]; then
     say "ERROR: the helper never showed a window of $app"
     G ssh "launchctl print gui/\$(id -u)/corona.agent | grep -E 'last exit|reason|state ='; tail -n 8 ~/$D/agent.log" 2>/dev/null | sed 's/^/  /' >&2; exit 1

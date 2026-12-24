@@ -21,6 +21,12 @@ fi
 if [ "$mode" = warm ] && ! vm_up; then log "warm run needs the VM running"; exit 2; fi
 "$HL" stop >/dev/null 2>&1; PORT=7099 "$HL" start >/dev/null 2>&1; eval "$("$HL" env)"
 tiles() { hyprctl clients -j | python3 -c "import json,sys;print(' '.join(('F' if w['floating'] else 'T')+w['class'] for w in json.load(sys.stdin)))"; }
+if [ -n "$E2E_NOWINDOW" ]; then
+  # the app is running with no window (all closed): corona must still get a window and show it (a user was stuck on "no window found" until they killed the app)
+  QMP=$HOME/.local/share/reims-ctl/vms/macos/qmp.sock; "$G" ssh "open -a '$app'" >/dev/null 2>&1; sleep 7
+  for k in 1 2 3; do python3 -I "$root/scripts/vmin.py" $QMP key meta_l+shift+w >/dev/null 2>&1; sleep 1.5; done
+  log "$app is running with its windows closed"
+fi
 cl=$(mktemp); t0=$(date +%s.%N)
 python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' "$root/scripts/corona" open "$app" "${openargs[@]}" >$cl 2>&1 &
 cpid=$!

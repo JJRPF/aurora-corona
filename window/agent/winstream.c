@@ -60,6 +60,7 @@ static int send_msg(unsigned type, const void *b, size_t n, const void *x, size_
 }
 struct target { int id, pid; double x, y, w, h; char owner[96], name[160]; };
 static AXRef find_ax_window(int pid, const struct target *t, int strict); static int ax_window_kind(AXRef w, char *role, char *sub, int n); static int ax_check;   /* ax_check: accessibility is granted, so a window of an app must be a real one (standard window, dialog, panel) to be chosen */
+static int find_min = 100;      /* smallest window (points) that counts for an app by name; lowered after a while, see below */
 static int find_window(const char *want, struct target *t) {
 	CFTypeRef kNum = key("kCGWindowNumber"), kOwner = key("kCGWindowOwnerName"), kName = key("kCGWindowName"), kPid = key("kCGWindowOwnerPID"), kLayer = key("kCGWindowLayer"), kBounds = key("kCGWindowBounds");
 	CFTypeRef list = CGWindowListCopyWindowInfo(1 | 16, 0); if (!list) return 0; CFIndex n = CFArrayGetCount(list);
@@ -69,7 +70,7 @@ static int find_window(const char *want, struct target *t) {
 		CFTypeRef d = CFArrayGetValueAtIndex(list, i); double id = 0, pid = 0, layer = 0, x = 0, y = 0, w = 0, h = 0; char owner[96], name[160];
 		num(d, kNum, &id); num(d, kPid, &pid); num(d, kLayer, &layer); str(d, kOwner, owner, sizeof owner); str(d, kName, name, sizeof name);
 		CFTypeRef b = CFDictionaryGetValue(d, kBounds); if (b) { num(b, kx, &x); num(b, ky, &y); num(b, kw, &w); num(b, kh, &h); }
-		int ok = want[0] == '#' ? (int)id == atoi(want + 1) : (layer == 0 && !strcmp(owner, want) && w > 100 && h > 100);
+		int ok = want[0] == '#' ? (int)id == atoi(want + 1) : (layer == 0 && !strcmp(owner, want) && w > find_min && h > find_min);
 		if (ok && ax_check && want[0] != '#') { struct target tt = { (int)id, (int)pid, x, y, w, h }; char r1[64], r2[64]; if (!ax_window_kind(find_ax_window((int)pid, &tt, 1), r1, r2, sizeof r1)) ok = 0; }      /* not a tab preview, a suggestion list or a tooltip left over from before */
 		if (ok) { t->id = (int)id; t->pid = (int)pid; t->x = x; t->y = y; t->w = w; t->h = h; memcpy(t->owner, owner, sizeof owner); memcpy(t->name, name, sizeof name); found = 1; }
 	}
@@ -716,7 +717,7 @@ int main(int argc, char **argv) {
 	ax_check = trusted; printf("accessibility: %s\n", trusted ? "trusted" : "NOT granted (resize and input will not work)");
 	if (app_name && !nwant) want[nwant++] = app_name;
 	for (int i = 0; i < nwant; i++) {
-		struct gw *g = &gws[ngw]; int tries = 0; while (!find_window(want[i], &g->t) && app_name && tries++ < 120) usleep(500000);
+		struct gw *g = &gws[ngw]; int tries = 0; while (!find_window(want[i], &g->t) && app_name && tries++ < 120) { usleep(500000); if (tries == 24 && trusted) { find_min = 20; printf("no window of \"%s\" bigger than 100 points after 12 s: accepting a small real window too (some apps start with a tiny first window)\n", want[i]); } }
 		if (!g->t.id) { printf("no window found for \"%s\"\n", want[i]); continue; }
 		g->slot = ngw; if (trusted) g->ax = find_ax_window(g->t.pid, &g->t, 0);
 		/* an app that has just started shows a start-up window first (small, no accessibility element yet) and replaces it: look again until the real one has an element */

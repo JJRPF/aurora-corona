@@ -43,8 +43,8 @@ Rest the pointer at the top edge of a tile for a moment (about a quarter of a se
 the app's menus by name on the left (File, Edit, ... a click opens the real macOS menu), float/tile, full screen and close on the right (they act on
 the Linux window), and the empty part drags the tile. It hides half a second after the pointer leaves, and stays while a menu is open. The bar is drawn by the
 host in the colours and font of the current Omarchy theme; showing it sends nothing to macOS and changes no frame.
-`corona open Safari bar=off` never shows it, `bar=always` keeps it shown. Today `always` draws the bar over the top 30 points of the window; it does not yet
-take its own space above the window.
+`corona open Safari bar=off` never shows it, `bar=always` keeps it shown. Today `always` draws the bar over the top 30 points of the window (it hides the top of Safari's toolbar); it does not yet
+take its own space above the window. A first try (guest window 30 points shorter, window geometry starting 30 points above the picture) did not work in Hyprland: the bar landed above the tile. It needs the picture to move into its own subsurface.
 
 ## Known problems
 
