@@ -56,7 +56,7 @@ ensure_vm() {
     avail=$(free -g | awk '/^Mem:/{print $7}'); availm=$(free -m | awk '/^Mem:/{print $7}'); [ "${availm:-0}" -ge ${CORONA_MIN_MB:-$([ $nocopy = 1 ] && echo 9000 || echo 11000)} ] || { say "not starting: ${availm} MB of memory available, this VM needs about $([ $nocopy = 1 ] && echo 9000 || echo 11000) MB free ($([ $nocopy = 1 ] && echo "6 GB" || echo "8 GB") for the guest plus the graphics side). Close some apps (browsers, OrcaSlicer ...) and try again; nothing was started or changed."; exit 1; }
     if [ $nocopy = 1 ]; then
       nocopy_qemu; hide_reims; rm -f $NCSOCK      # Reims makes the socket when it starts
-      say "starting the VM $VM with the changed Reims (8 GB, 4 CPUs, no-copy)"
+      say "starting the VM $VM with the changed Reims (6 GB, 4 CPUs, no-copy)"
       WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} REIMS_VGPU_WINDOW_EXPORT=$NCSOCK REIMS_CTL_QEMU=$q reims_env start $VM >/dev/null || exit 1; started_vm=1
     else
       say "starting the VM (8 GB, 4 CPUs)"; reims_env start macos --headless >/dev/null || exit 1; started_vm=1

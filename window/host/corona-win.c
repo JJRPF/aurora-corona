@@ -53,6 +53,7 @@ struct win {
 	uint64_t pr_t, pr_hash, pr_shows, pr_changed; uint64_t nc_wd, pr_lastchg; uint32_t pr_gap[512]; int pr_gk; uint32_t pr_s[512]; int pr_k;      /* the probe (CORONA_PROBE=1): input -> first changed picture, same definition on both routes */
 	uint8_t *shadow; struct buf bufs[NBUF]; int dirty; int dx0, dy0, dx1, dy1;
 	int focused;
+	unsigned long long born_ns;
 	int fs;                         /* the compositor has this tile full screen (from the configure states, so a Hyprland full-screen key counts too) */
 	uint32_t in_s[512]; int in_k;   /* input-to-frame samples (us) of this interval, for p50/p95 */
 	/* statistics for the current interval */
@@ -171,7 +172,10 @@ static const struct xdg_surface_listener xs_l = { xs_configure };
 static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *st) {
 	(void)t; struct win *x = d; x->pend_w = w; x->pend_h = h; int fs = 0;
 	if (st) for (uint32_t *q = st->data; (char *)q < (char *)st->data + st->size; q++) if (*q == XDG_TOPLEVEL_STATE_FULLSCREEN) fs = 1;
-	if (fs != x->fs) { x->fs = fs; fprintf(stderr, "corona-win: id=%u is %s full screen by the compositor\n", x->id, fs ? "now" : "no longer"); }
+	if (fs != x->fs) { x->fs = fs; fprintf(stderr, "corona-win: id=%u is %s full screen by the compositor\n", x->id, fs ? "now" : "no longer");
+		/* a window that opens while another tile is full screen takes the full screen over from it (the compositor's way): when the video is over and the app's
+		 * own window comes back, it must not stay full screen */
+		if (fs && x->tl && x->born_ns && now_ns() - x->born_ns < 1500000000ull) for (int i = 0; i < MAXWIN; i++) if (wins[i].used && &wins[i] != x && wins[i].fs && wins[i].kind == CW_KIND_TOPLEVEL) { xdg_toplevel_unset_fullscreen(x->tl); fprintf(stderr, "corona-win: id=%u took the full screen over from id=%u: not kept\n", x->id, wins[i].id); break; } }
 }
 static void tl_close(void *d, struct xdg_toplevel *t) { (void)t; struct win *w = d; fprintf(stderr, "corona-win: close requested by compositor id=%u\n", w->id); use(w); struct cw_close c = { w->id }; send_msg(CW_CLOSE, &c, sizeof c); }
 static void tl_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) { (void)d; (void)t; (void)w; (void)h; }
@@ -349,7 +353,7 @@ static void on_add(const uint8_t *b, size_t n) {
 	if (a.kind == CW_KIND_POPUP) { par = find(a.parent); if (!par || !par->configured) { fprintf(stderr, "corona-win: popup id=%u has no usable parent %u\n", a.id, a.parent); return; } }
 	struct win *w = NULL; for (int i = 0; i < MAXWIN; i++) if (!wins[i].used) { w = &wins[i]; break; }
 	if (!w) return;
-	memset(w, 0, sizeof *w); w->used = 1; w->ci = cur_ci; w->id = a.id; w->kind = a.kind; w->parent = a.parent; w->px = a.px; w->py = a.py; w->sent_w = a.w; w->sent_h = a.h;
+	memset(w, 0, sizeof *w); w->used = 1; w->born_ns = now_ns(); w->ci = cur_ci; w->id = a.id; w->kind = a.kind; w->parent = a.parent; w->px = a.px; w->py = a.py; w->sent_w = a.w; w->sent_h = a.h;
 	w->minw = a.minw; w->minh = a.minh;
 	w->surf = wl_compositor_create_surface(comp);
 	w->vp = (vpr && a.kind == CW_KIND_TOPLEVEL) ? wp_viewporter_get_viewport(vpr, w->surf) : NULL;

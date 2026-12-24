@@ -117,7 +117,7 @@ static int ax_resize(AXRef win, int lx, int ly, int w, int h, int *rw, int *rh) 
 static int corner_r = 16; static int sc = 1;   /* backing scale of the guest display: frame pixels per point (2 on a HiDPI desktop) */
 #define MAXTOP 8
 static unsigned long long total_sent; static int nosend_px;   /* nosend=1: measuring only, pixels are not sent */
-struct gw { char menus[1024]; unsigned long long menus_ns; int nc_en, nc_x, nc_y, nc_w, nc_h; unsigned long long nc_block, nc_back, nc_last_off; int fs_sent, drag_cand, drag_ignore; unsigned long long fs_ns, fix_ns; int rw, rh, lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
+struct gw { char menus[1024]; unsigned long long menus_ns; int nc_en, nc_x, nc_y, nc_w, nc_h; unsigned long long nc_block, nc_back, nc_last_off, nc_stab_ns; int nc_sx, nc_sy, nc_sw, nc_sh; int fs_sent, drag_cand, drag_ignore, green_swallow; unsigned long long fs_ns, fix_ns; int rw, rh, lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
 static unsigned long long acc_cap, acc_copy, acc_send, acc_caps, acc_sent;   /* ns spent per stage, for the perf line */
 static struct gw gws[MAXW]; static int ngw;
 static struct CGRect nullrect = { __builtin_inf(), __builtin_inf(), 0, 0 };
@@ -219,6 +219,15 @@ static void drag_away(struct gw *g, int cx, int cy) {
 	if (g->ax) { CFTypeRef kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100); struct pt pos = { (double)g->lx, (double)g->ly }; AXUIElementSetAttributeValue(g->ax, kp, AXValueCreate(1, &pos)); usleep(30000); refresh_origin(g); }
 	struct cw_move m = { (unsigned)g->t.id }; send_msg(CW_MOVE, &m, sizeof m, 0, 0); printf("window %d: dragged by its title: put back in its slot, the host moves the tile\n", g->t.id);
 }
+/* Is the pointer on the window's green button (full screen / zoom)? A click there would send the app into its own full-screen space, which hides its
+ * other windows and breaks the tiles: the click is never given to the app, the host is asked to toggle the tile's full screen instead. */
+static int ax_is_green(double x, double y) {
+	if (!AXUIElementCreateSystemWide || !AXUIElementCopyElementAtPosition) return 0;
+	AXRef sys = AXUIElementCreateSystemWide(), el = 0; if (!sys || AXUIElementCopyElementAtPosition(sys, (float)x, (float)y, &el) != 0 || !el) return 0;
+	CFTypeRef ksub = CFStringCreateWithCString(0, "AXSubrole", 0x08000100), v = 0; char sb[64] = "";
+	if (AXUIElementCopyAttributeValue(el, ksub, &v) == 0 && v) CFStringGetCString(v, sb, sizeof sb, 0x08000100);
+	return !strcmp(sb, "AXFullScreenButton") || !strcmp(sb, "AXZoomButton");
+}
 static void do_pointer(struct gw *g, const struct cw_pointer *m) {
 	if ((!g->ax && !g->is_popup) || !CGEventCreateMouseEvent) return; if (now_ns() - g->pos_ns > 1000000000ull) refresh_origin(g);
 	struct pt at = { g->ox + last_x, g->oy + last_y }; g->input_ns = m->ts_ns;
@@ -229,6 +238,12 @@ static void do_pointer(struct gw *g, const struct cw_pointer *m) {
 		post(CGEventCreateMouseEvent(0, buttons_down & 1 ? 6 : buttons_down & 2 ? 7 : buttons_down & 4 ? 27 : 5, at, buttons_down & 2 ? 1 : buttons_down & 4 ? 2 : 0));
 	} else if (m->type == CW_PTR_BUTTON) {      /* evdev: BTN_LEFT 0x110, BTN_RIGHT 0x111, BTN_MIDDLE 0x112 */
 		int b = m->button == 0x110 ? 0 : m->button == 0x111 ? 1 : 2, down = m->state != 0; unsigned long long n = now_ns();
+		if (b == 0 && !g->is_popup) {
+			if (down && last_y < 90 && ax_is_green(at.x, at.y)) { g->green_swallow = 1; struct cw_fullscreen f = { (unsigned)g->t.id, 1 }; send_msg(CW_FULLSCREEN, &f, sizeof f, 0, 0);
+				printf("window %d: green button clicked: not given to the app, the host toggles the tile's full screen\n", g->t.id);
+				post(CGEventCreateMouseEvent(0, 5, (struct pt){ at.x + 120, at.y + 60 }, 0));      /* off the button: no hover menu */
+				return; }
+			if (!down && g->green_swallow) { g->green_swallow = 0; return; } }
 		if (down) { int dx = last_x - last_click_x, dy = last_y - last_click_y; clicks = (b == last_click_btn && n - last_click_ns < 400000000ull && dx < 5 && dx > -5 && dy < 5 && dy > -5) ? clicks + 1 : 1;
 			last_click_ns = n; last_click_x = last_x; last_click_y = last_y; last_click_btn = b; buttons_down |= 1 << b; if (b == 0) g->drag_cand = last_y < 90; } else { buttons_down &= ~(1 << b); if (b == 0) { g->drag_cand = 0; if (last_y < 90) watch_fullscreen(); } }
 		CFTypeRef ev = CGEventCreateMouseEvent(0, b == 0 ? (down ? 1 : 2) : b == 1 ? (down ? 3 : 4) : (down ? 25 : 26), at, b == 0 ? 0 : b == 1 ? 1 : 2);
@@ -575,8 +590,9 @@ static void scan_windows(void) {
 					if (real) { int ok = add_toplevel((int)id, (int)pid, owner, name, x, y, w, h); if (ok) for (int k = 0; k < MAXTOP; k++) if (gws[k].t.id == (int)id) seen[k] = 1; }
 					else {
 						int inside = x >= pw->ox - 2 && y >= pw->oy - 2 && x + w <= pw->ox + pw->cw + 2 && y + h <= pw->oy + pw->ch + 2, ig = 0; for (int q = 0; q < nign; q++) if (ign_id[q] == (int)id) ig = 1;
-						if (!ig && nign < 64) { ign_id[nign++] = (int)id; printf("window %d (%s \"%s\"): not a real window (role \"%s\" subrole \"%s\", layer %d, %dx%d at %d,%d%s): %s\n", (int)id, owner, name, role, sub, (int)layer, (int)w, (int)h, (int)x, (int)y, aw ? "" : ", no accessibility element", inside ? "inside its tile, only the tile's picture shows it" : "reaches outside the tile, shown as a popup"); }
-						if (!inside && !((int)w >= disp_w - 4 && (int)h >= disp_h - 4)) helper_pop = 1; } } }     /* a window as big as the whole display is a full-screen space: never a popup */
+						if (!ig && nign < 64 && !(layer == 0 && w > 300 && h > 300 && !aw && (x < -50 || y < -50 || x + w > disp_w + 50 || y + h > disp_h + 50))) { ign_id[nign++] = (int)id; printf("window %d (%s \"%s\"): not a real window (role \"%s\" subrole \"%s\", layer %d, %dx%d at %d,%d%s): %s\n", (int)id, owner, name, role, sub, (int)layer, (int)w, (int)h, (int)x, (int)y, aw ? "" : ", no accessibility element", inside ? "inside its tile, only the tile's picture shows it" : "reaches outside the tile, shown as a popup"); }
+						int parked = layer == 0 && w > 300 && h > 300 && !aw && (x < -50 || y < -50 || x + w > disp_w + 50 || y + h > disp_h + 50);      /* a big window of the app, parked off the screen while another of its windows is full screen (a video): not a popup; it is a tile again when it comes back */
+						if (!inside && !parked && !((int)w >= disp_w - 4 && (int)h >= disp_h - 4)) helper_pop = 1; } } }     /* a window as big as the whole display is a full-screen space: never a popup */
 			if (!helper_pop) continue; }
 		if ((layer <= 0 && !helper_pop) || w < 24 || h < 16) continue;          /* a popup belongs to a window we stream: same process, above the normal layer */
 		struct gw *par = 0; for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead && gws[k].t.pid == (int)pid) par = &gws[k];
@@ -633,7 +649,9 @@ static void nc_update(void) {
 	if (!nocopy_on) return; int dw = disp_w * sc, dh = disp_h * sc;
 	for (int i = 0; i < ngw; i++) { struct gw *g = &gws[i]; if (g->dead || g->is_popup || !g->added) continue;
 		int x = g->ox * sc, y = g->oy * sc, w = g->cw * sc, h = g->ch * sc;
-		int want = now_ns() >= g->nc_block && g->cw > 0 && g->ch > 0 && g->ox == g->lx && g->oy == g->ly && x >= 0 && y >= 0 && x + w <= dw && y + h <= dh && !nc_overlap(g, x, y, w, h);
+		if (g->nc_sx != x || g->nc_sy != y || g->nc_sw != w || g->nc_sh != h) { g->nc_sx = x; g->nc_sy = y; g->nc_sw = w; g->nc_sh = h; g->nc_stab_ns = now_ns(); }
+		int settled = g->nc_en || now_ns() - g->nc_stab_ns > 700000000ull;      /* a new window is shown from the ring only once its place has not changed for 0.7 s (at start the windows are still being put in their slots) */
+		int want = settled && now_ns() >= g->nc_block && g->cw > 0 && g->ch > 0 && g->ox == g->lx && g->oy == g->ly && x >= 0 && y >= 0 && x + w <= dw && y + h <= dh && !nc_overlap(g, x, y, w, h);
 		if (want && (!g->nc_en || g->nc_x != x || g->nc_y != y || g->nc_w != w || g->nc_h != h)) {
 			struct cw_nc_rect r = { (unsigned)g->t.id, x, y, w, h, 1, dw, dh }; send_msg(CW_NC_RECT, &r, sizeof r, 0, 0);
 			if (!g->nc_en) printf("window %d: no-copy, %d,%d %dx%d of the %dx%d screen\n", g->t.id, x, y, w, h, dw, dh);

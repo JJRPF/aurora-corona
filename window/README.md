@@ -27,8 +27,9 @@ Times (measured, this host): VM off to window about 50 to 75 s, VM already runni
 **Known problems** (what to expect, none loses input):
 - A window that another Mac window of ours overlaps (a popup, a menu, a second window on top) goes back to copied frames while it overlaps (the log says "back to frames"); so do menus and the Safari address-bar suggestions. It returns to the new route by itself after a short wait.
 - Windows of other Mac apps over ours are not detected: the part under them is shown as the Mac drew it.
-- If Hyprland makes the tile larger than the Mac screen allows (a fullscreen tile bigger than the guest screen minus its menu bar) the Mac window stays smaller than the tile.
-- Dragging by the title with a synthetic pointer did not move the window in the nested test (`xdg_toplevel_move` is requested; not verified with a real mouse).
+- The guest screen follows Reims' hidden window (the screen's points plus the 30-point menu bar); a screen of another size than the one `corona open` started on (moving the tile to a monitor of another size) is scaled, not re-sized.
+- Dragging by the title moves the tile (tested with 25 pointer steps in the nested session; not with a real mouse). The green button never sends the Mac window into its own full-screen space: the click is taken by the helper and the tile goes full screen on the host (and back). A page's own full screen (a video) does open that space: the other tiles of the app disappear while it lasts and come back when it ends.
+- On a 4K screen at scale 1.5 the sharp default (guest at 2x the tile's points) gives 12 to 42 pictures per second; `CORONA_DISPLAY=1920x1110@2` is a smaller, faster guest screen (bigger UI). See NOCOPY.md section 15.
 - Every-pixel animations stay at 15 to 20 pictures per second (above); the cause is the guest's GPU time, not the copy (about 2 ms) or the route.
 - Safari's WebGL page: the canvas clear colour shows, the page's own triangle strip did not draw in the VM on either route (test page problem or guest, not found).
 - If the route ever stops (Reims says "detach", the connection drops, or no picture arrives 3 s after input) the window goes back to copied frames by itself.
