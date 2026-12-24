@@ -434,7 +434,8 @@ static void on_frame(const uint8_t *b, size_t n) {
 static void on_fullscreen(const uint8_t *b, size_t n) {
 	struct cw_fullscreen f; if (n < sizeof f) return; memcpy(&f, b, sizeof f); struct win *w = find(f.id); if (!w || !w->tl) return;
 	fprintf(stderr, "corona-win: id=%u asked for full screen %s: %s\n", f.id, f.on ? "on" : "off", f.on ? "xdg_toplevel_set_fullscreen" : "unset_fullscreen");
-	if (f.on) xdg_toplevel_set_fullscreen(w->tl, NULL); else xdg_toplevel_unset_fullscreen(w->tl);
+	/* the green button of a window that is already full screen (here) asks "on" again, as the guest window never is full screen: that means off */
+	if (f.on && !w->fs) xdg_toplevel_set_fullscreen(w->tl, NULL); else xdg_toplevel_unset_fullscreen(w->tl);
 }
 static void on_move(const uint8_t *b, size_t n) {
 	struct cw_move m; if (n < sizeof m) return; memcpy(&m, b, sizeof m); struct win *w = find(m.id); if (!w || !w->tl || !seat || !btn_serial) return;
@@ -482,8 +483,8 @@ static void on_pong(const uint8_t *b, size_t n) {
 }
 /* ---- connection ---- */
 static int pump_guest(void) {
-	if (!conns[cur_ci].rb) conns[cur_ci].rb = malloc(32 << 20);
-	uint8_t *rbuf = conns[cur_ci].rb; size_t *rlen = &conns[cur_ci].rl; const size_t cap = 32 << 20;
+	if (!conns[cur_ci].rb) conns[cur_ci].rb = malloc((size_t)128 << 20);
+	uint8_t *rbuf = conns[cur_ci].rb; size_t *rlen = &conns[cur_ci].rl; const size_t cap = (size_t)128 << 20;      /* a full frame of a 5120x2880 window is 59 MB: 32 MB closed the connection on a 4K screen at scale 1.5 */
 	ssize_t k = read(conn, rbuf + *rlen, cap - *rlen); if (k <= 0) return -1; *rlen += (size_t)k;
 	for (;;) {
 		struct cw_hdr h; if (*rlen < sizeof h) break; memcpy(&h, rbuf, sizeof h);
