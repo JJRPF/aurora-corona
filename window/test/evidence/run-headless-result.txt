@@ -19,7 +19,11 @@ PASS compositor close request reached the guest, window removed
 PASS host survives the guest dying (still running, no windows left)
 PASS a new guest gets its window again
 == 6 clip versus scale (CORONA_FIT)
-corona-win: stats id=1 14.3 fps 93 kB/s | delivery avg 0.57 ms max 0.77 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
-corona-win: stats id=1 14.3 fps 93 kB/s | delivery avg 0.60 ms max 1.37 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
-corona-win: stats id=1 14.3 fps 93 kB/s | delivery avg 0.55 ms max 0.77 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=1 14.4 fps 93 kB/s | delivery avg 0.87 ms max 4.18 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=1 14.5 fps 94 kB/s | delivery avg 0.79 ms max 1.80 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=1 14.3 fps 93 kB/s | delivery avg 0.74 ms max 0.93 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+== 7 guest clock 7.5 s ahead: the ping must bring delivery latency back to real milliseconds
+   corona-win: clock connection 0: guest - host = 7.500 s, best round trip 0.48 ms
+PASS clock offset found (7.5 s) from the ping
+PASS delivery latency under 50 ms once the offset is known
 failures: 0

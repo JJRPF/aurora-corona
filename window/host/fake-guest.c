@@ -27,6 +27,7 @@ static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,
 static void writeall(const void *p, size_t n) {
 	const char *c = p; while (n) { ssize_t k = write(fd, c, n); if (k < 0 && errno == EINTR) continue; if (k <= 0) { perror("fake-guest: write"); exit(1); } c += k; n -= (size_t)k; }
 }
+static int64_t clock_off;      /* clockoff=SECONDS: this guest's clock runs that far ahead of the host's, to test the ping */
 static void sendm(uint32_t type, const void *b, size_t n, const void *x, size_t xn) {
 	struct cw_hdr h = { (uint32_t)(n + xn), type }; writeall(&h, sizeof h); writeall(b, n); if (xn) writeall(x, xn);
 }
@@ -56,7 +57,7 @@ static void restore(struct fw *w, int x0, int y0, int bw, int bh) {
 }
 static void send_frame(struct fw *w, const struct cw_rect *rs, int nr) {
 	size_t px = 0; for (int i = 0; i < nr; i++) px += (size_t)rs[i].w * rs[i].h * 4;
-	struct cw_win_frame f = { w->id, w->w, w->h, CW_FMT_ARGB8888, (uint32_t)nr, 0, now_ns(), w->input_ns };
+	struct cw_win_frame f = { w->id, w->w, w->h, CW_FMT_ARGB8888, (uint32_t)nr, 0, now_ns() + (uint64_t)clock_off, w->input_ns };
 	struct cw_hdr h = { (uint32_t)(sizeof f + nr * sizeof *rs + px), CW_WIN_FRAME }; writeall(&h, sizeof h); writeall(&f, sizeof f); writeall(rs, nr * sizeof *rs);
 	for (int i = 0; i < nr; i++) for (int y = 0; y < rs[i].h; y++) writeall(w->px + ((size_t)(rs[i].y + y) * w->w + rs[i].x) * 4, (size_t)rs[i].w * 4);
 	w->input_ns = 0;
@@ -79,7 +80,7 @@ int main(int argc, char **argv) {
 		if (!strchr(argv[i], '=')) { if (i == 1) port = atoi(argv[i]); else if (i == 2) secs = atof(argv[i]); else if (i == 3) n = atoi(argv[i]); continue; }
 		if (!strncmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5); else if (!strncmp(argv[i], "secs=", 5)) secs = atof(argv[i] + 5);
 		else if (!strncmp(argv[i], "n=", 2)) n = atoi(argv[i] + 2); else if (!strncmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4);
-		else if (!strcmp(argv[i], "mode=die")) die = 1; else if (!strncmp(argv[i], "size=", 5)) sscanf(argv[i] + 5, "%dx%d", &W, &H);
+		else if (!strcmp(argv[i], "mode=die")) die = 1; else if (!strncmp(argv[i], "clockoff=", 9)) clock_off = (int64_t)(atof(argv[i] + 9) * 1e9); else if (!strncmp(argv[i], "size=", 5)) sscanf(argv[i] + 5, "%dx%d", &W, &H);
 	}
 	if (n < 1 || n > 6) n = 2;
 	if (fps < 1) fps = 60;
@@ -108,6 +109,8 @@ int main(int argc, char **argv) {
 				for (int i = 0; i < n; i++) if (ws[i].live && ws[i].id == c.id) {
 					ws[i].live = 0; struct cw_win_remove r = { c.id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); fprintf(stderr, "fake-guest: close requested id=%u, window closed\n", c.id);
 				}
+			} else if (h.type == CW_PING && h.len >= sizeof(struct cw_ping)) {
+				struct cw_ping pg; memcpy(&pg, b, sizeof pg); pg.guest_ns = now_ns() + (uint64_t)clock_off; sendm(CW_PONG, &pg, sizeof pg, NULL, 0);
 			} else if (h.type == CW_FOCUS && h.len >= sizeof(struct cw_focus)) {
 				struct cw_focus f; memcpy(&f, b, sizeof f); fprintf(stderr, "fake-guest: host focus id=%u %u\n", f.id, f.focused);
 			} else if (h.type == CW_POPUP_DONE) { if (pop->live) { pop->live = 0; fprintf(stderr, "fake-guest: popup dismissed by compositor\n"); }

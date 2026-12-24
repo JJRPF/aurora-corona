@@ -55,7 +55,7 @@ static struct xdg_wm_base *wm; static struct wp_viewporter *vpr; static struct w
 static struct wl_pointer *ptr; static struct wl_keyboard *kbd;
 static uint32_t last_serial; static struct win *ptr_win, *kbd_win;
 #define NCONN 4
-static struct { int fd; size_t rl; uint8_t *rb; } conns[NCONN]; static int cur_ci, fit_scale;
+static struct { int fd; size_t rl; uint8_t *rb; int64_t off, offs[8]; uint64_t rtts[8], best_rtt; int ns, have_off; } conns[NCONN]; static int cur_ci, fit_scale;
 #define conn (conns[cur_ci].fd)       /* the connection of the window being handled; use(w) selects it */
 static volatile sig_atomic_t quitting;
 
@@ -299,10 +299,9 @@ static void on_frame(const uint8_t *b, size_t n) {
 		px += (size_t)rs[i].w * rs[i].h * 4; owe(w, rs[i].x, rs[i].y, rs[i].x + rs[i].w, rs[i].y + rs[i].h); w->dirty = 1;
 	}
 	if (f.nrects) present(w);
-	/* statistics: delivery latency (guest clock = our clock only in the fake-guest test; the real pair needs an offset
-	 * estimate from a ping, see DESIGN.md), and input-to-frame when the frame echoes an input timestamp */
+	/* statistics: delivery latency (guest send time moved to our clock with the offset from the ping), and input-to-frame when the frame echoes an input timestamp */
 	w->frames++; w->tot_frames++; w->bytes += n; w->tot_bytes += n;
-	if (f.sent_ns && t_in >= f.sent_ns) { uint64_t l = t_in - f.sent_ns; w->lat_n++; w->lat_sum += l; if (l > w->lat_max) w->lat_max = l; }
+	if (f.sent_ns && conns[cur_ci].have_off && (int64_t)t_in >= (int64_t)f.sent_ns - conns[cur_ci].off) { uint64_t l = (uint64_t)((int64_t)t_in - ((int64_t)f.sent_ns - conns[cur_ci].off)); w->lat_n++; w->lat_sum += l; if (l > w->lat_max) w->lat_max = l; }
 	if (f.input_ns && t_in >= f.input_ns) { uint64_t l = t_in - f.input_ns; w->in_n++; w->in_sum += l; if (l > w->in_max) w->in_max = l; }
 }
 static void on_remove(const uint8_t *b, size_t n) {
@@ -328,6 +327,14 @@ static void print_stats(double secs) {
 	}
 }
 
+/* ---- clock offset from the ping ---- */
+static void on_pong(const uint8_t *b, size_t n) {
+	if (n < sizeof(struct cw_ping)) return;
+	struct cw_ping pg; memcpy(&pg, b, sizeof pg); uint64_t t1 = now_ns(); if (t1 < pg.host_ns) return;
+	int k = conns[cur_ci].ns++ % 8; uint64_t rtt = t1 - pg.host_ns; conns[cur_ci].rtts[k] = rtt; conns[cur_ci].offs[k] = (int64_t)pg.guest_ns - (int64_t)(pg.host_ns + rtt / 2);
+	int m = conns[cur_ci].ns < 8 ? conns[cur_ci].ns : 8, best = 0; for (int i = 1; i < m; i++) if (conns[cur_ci].rtts[i] < conns[cur_ci].rtts[best]) best = i;   /* the quickest of the last 8 */
+	conns[cur_ci].off = conns[cur_ci].offs[best]; conns[cur_ci].best_rtt = conns[cur_ci].rtts[best]; conns[cur_ci].have_off = 1;
+}
 /* ---- connection ---- */
 static int pump_guest(void) {
 	if (!conns[cur_ci].rb) conns[cur_ci].rb = malloc(32 << 20);
@@ -346,6 +353,7 @@ static int pump_guest(void) {
 		case CW_WIN_FRAME: on_frame(body, h.len); break;
 		case CW_WIN_REMOVE: on_remove(body, h.len); break;
 		case CW_WIN_FOCUS: on_focus(body, h.len); break;
+		case CW_PONG: on_pong(body, h.len); break;
 		default: break;
 		}
 		memmove(rbuf, rbuf + sizeof h + h.len, *rlen - sizeof h - h.len); *rlen -= sizeof h + h.len;
@@ -371,7 +379,7 @@ int main(int argc, char **argv) {
 	if (bind(ls, (void *)&sa, sizeof sa) < 0 || listen(ls, 1) < 0) { perror("corona-win: listen"); return 1; }
 	fprintf(stderr, "corona-win: listening on 127.0.0.1:%d\n", port);
 	for (int i = 0; i < NCONN; i++) conns[i].fd = -1;
-	uint64_t last_stats = now_ns();
+	uint64_t last_stats = now_ns(), last_ping = 0;
 	while (!quitting) {
 		wl_display_flush(dpy);
 		struct pollfd p[2 + NCONN]; p[0] = (struct pollfd){ wl_display_get_fd(dpy), POLLIN, 0 }; p[1] = (struct pollfd){ ls, POLLIN, 0 };
@@ -390,7 +398,10 @@ int main(int argc, char **argv) {
 		for (int i = 0; i < NCONN; i++) if (conns[i].fd >= 0 && r > 0 && (p[2 + i].revents & (POLLIN | POLLHUP | POLLERR))) {
 			cur_ci = i; if (pump_guest() < 0) drop_conn(i);
 		}
-		uint64_t t = now_ns(); if (t - last_stats >= 2000000000ull) { print_stats((t - last_stats) / 1e9); last_stats = t; }
+		uint64_t t = now_ns();
+		if (t - last_ping >= 1000000000ull) { last_ping = t; for (int i = 0; i < NCONN; i++) if (conns[i].fd >= 0) { cur_ci = i; struct cw_ping pg = { t, 0 }; send_msg(CW_PING, &pg, sizeof pg); } }
+		if (t - last_stats >= 2000000000ull) { for (int i = 0; i < NCONN; i++) if (conns[i].fd >= 0 && conns[i].have_off) fprintf(stderr, "corona-win: clock connection %d: guest - host = %.3f s, best round trip %.2f ms\n", i, conns[i].off / 1e9, conns[i].best_rtt / 1e6);
+			print_stats((t - last_stats) / 1e9); last_stats = t; }
 	}
 	drop_all(); wl_display_roundtrip(dpy); return 0;
 }

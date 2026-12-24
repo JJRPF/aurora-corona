@@ -31,8 +31,8 @@ hyprctl dispatch "hl.dsp.window.resize({ x = 800, y = 0, relative = true })" >/d
 check "window 2 refused below 400x300 and the host learned it" 'grep -q "id=2 learned min size 400x300" "$out/corona-win.log"'
 
 echo "== 2 input: pointer, click, scroll, keys with the true evdev codes, focus"
-"$host/inject" move 300 300 && "$host/inject" move 400 400 && "$host/inject" click 400 400; sleep 0.5
-"$host/inject" scroll 400 400 2; "$host/inject" key 35 23 m4 46 m0; sleep 1; shot s2-input
+"$host/inject" move 300 300 && "$host/inject" scroll 400 400 2; "$host/inject" click 400 400; sleep 0.5
+"$host/inject" key 35 23 m4 46 m0; sleep 1; shot s2-input
 check "pointer click arrived with window coordinates" 'grep -q "fake-guest: click id=1" "$out/fake-guest-1.log"'
 check "scroll arrived" 'grep -q "fake-guest: scroll id=" "$out/fake-guest-1.log"'
 check "key h (35) arrived" 'grep -q "key id=1 code=35 down" "$out/fake-guest-1.log"'
@@ -66,4 +66,9 @@ echo "== 6 clip versus scale (CORONA_FIT)"
 kill $cpid 2>/dev/null; sleep 1; CORONA_FIT=scale runwin; "$host/fake-guest" port=7099 secs=8 n=1 fps=15 size=500x400 2>"$out/fake-guest-5.log" & g=$!; sleep 3; shot s6-scale
 kill $cpid 2>/dev/null; sleep 1; runwin; "$host/fake-guest" port=7099 secs=8 n=1 fps=15 size=500x400 2>"$out/fake-guest-6.log" & g=$!; sleep 3; shot s6-clip; wait $g 2>/dev/null
 grep -h "stats id=1 " "$out/corona-win.log" | tail -n 3
+echo "== 7 guest clock 7.5 s ahead: the ping must bring delivery latency back to real milliseconds"
+kill $cpid 2>/dev/null; sleep 1; runwin; "$host/fake-guest" port=7099 secs=9 n=1 fps=15 clockoff=7.5 2>"$out/fake-guest-7.log" & g=$!; sleep 7; wait $g 2>/dev/null
+echo "   $(grep 'clock connection' "$out/corona-win.log" | tail -n 1)"
+check "clock offset found (7.5 s) from the ping" 'grep "clock connection" "$out/corona-win.log" | tail -n 1 | grep -q "= 7\.[45][0-9]* s"'
+check "delivery latency under 50 ms once the offset is known" 'grep "stats id=1 " "$out/corona-win.log" | tail -n 1 | sed "s/.*delivery avg \([0-9.-]*\) ms.*/\1/" | python3 -c "import sys;sys.exit(0 if abs(float(sys.stdin.read()))<50 else 1)"'
 echo "failures: $fails"; exit $fails

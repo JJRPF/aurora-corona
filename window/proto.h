@@ -8,8 +8,8 @@
 #define CORONA_PROTO_H
 #include <stdint.h>
 #define CW_VERSION 1
-enum { CW_HELLO = 1, CW_WIN_ADD, CW_WIN_TITLE, CW_WIN_GEOM, CW_WIN_FRAME, CW_WIN_REMOVE, CW_WIN_FOCUS,   /* guest -> host */
-       CW_CONFIGURE = 100, CW_CLOSE, CW_FOCUS, CW_POINTER, CW_KEY, CW_POPUP_DONE };                      /* host -> guest */
+enum { CW_HELLO = 1, CW_WIN_ADD, CW_WIN_TITLE, CW_WIN_GEOM, CW_WIN_FRAME, CW_WIN_REMOVE, CW_WIN_FOCUS, CW_PONG,   /* guest -> host */
+       CW_CONFIGURE = 100, CW_CLOSE, CW_FOCUS, CW_POINTER, CW_KEY, CW_POPUP_DONE, CW_PING };                      /* host -> guest */
 enum { CW_KIND_TOPLEVEL = 0, CW_KIND_POPUP = 1 };
 enum { CW_FMT_ARGB8888 = 0 };          /* premultiplied alpha, as wl_shm ARGB8888 and macOS's BGRA8 premultiplied */
 enum { CW_PTR_ENTER = 0, CW_PTR_LEAVE, CW_PTR_MOTION, CW_PTR_BUTTON, CW_PTR_AXIS };
@@ -34,5 +34,8 @@ struct cw_close { uint32_t id; };
 struct cw_focus { uint32_t id, focused; };                                        /* keyboard focus of the host surface */
 struct cw_pointer { uint32_t id, type; int32_t x, y; uint32_t button, state; int32_t dx256, dy256, pad; uint64_t ts_ns; };
 struct cw_key { uint32_t id, code /* evdev */, state /* 1 down 0 up */, mods /* wl_keyboard mods_depressed */; uint64_t ts_ns; };
+/* clock ping: the host sends CW_PING with its time; the guest answers CW_PONG with the same host_ns and its own clock.
+ * The host takes offset = guest_ns - (host_ns + rtt/2) from the sample with the smallest round trip. */
+struct cw_ping { uint64_t host_ns, guest_ns; };
 struct cw_popup_done { uint32_t id; };                                            /* compositor dismissed the popup */
 #endif
