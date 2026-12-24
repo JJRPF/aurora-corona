@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 """vmin.py SOCKET ACTION...: drive a VM's keyboard and pointer over QMP.
   click X Y [double]    drag X1 Y1 X2 Y2   (pixels of the 1920x1080 screen)    key NAME[+NAME]    type TEXT    shot FILE.png
   type reads TEXT, or @FILE to read it from a file (so a password never shows in a command line)."""
@@ -40,6 +41,9 @@ elif a[0] == "drag":
     ev([{"type": "btn", "data": {"down": True, "button": "left"}}]); time.sleep(0.2)
     for k in range(1, 21): move(x1 + (x2 - x1) * k / 20, y1 + (y2 - y1) * k / 20); time.sleep(0.05)
     ev([{"type": "btn", "data": {"down": False, "button": "left"}}])
+elif a[0] == "move":
+    for p in a[1:]:
+        x, y = map(float, p.split(",")); move(x, y); time.sleep(0.8)
 elif a[0] == "key": key(a[1])
 elif a[0] == "type":
     t = a[1]

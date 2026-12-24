@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later */
 // GPU load through Metal Performance Shaders from JXA: C = A x B on N x N float matrices, A and B all ones, so every
 // element of C must be exactly N. Three buffers of N*N*4 bytes (N=6144: 151 MB each, 453 MB in all).
 // usage: osascript -l JavaScript mps-load.js [seconds] [N]

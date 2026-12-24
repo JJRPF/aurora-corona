@@ -1,0 +1,29 @@
+== 1 two windows tile, resize reaches the guest, minimum size learned
+PASS two guest windows become two tiles of 941x1056
+PASS the guest was configured to the new size
+PASS the host learned what the guest really has
+PASS window 2 refused below 400x300 and the host learned it
+== 2 input: pointer, click, scroll, keys with the true evdev codes, focus
+PASS pointer click arrived with window coordinates
+PASS scroll arrived
+PASS key h (35) arrived
+PASS ctrl+c arrived with the ctrl modifier (mods=4)
+PASS keyboard focus reached the guest
+== 3 popup as xdg_popup, dismissed from both sides
+PASS a click in the window opens the guest's popup as an xdg_popup
+PASS a click in another client dismisses the popup (compositor side), the guest is told
+== 4 close from the host side
+PASS compositor close request reached the guest, window removed
+== 5 the guest vanishes mid-frame, then a new guest connects
+   after the guest died: host alive=yes, windows=0
+PASS host survives the guest dying (still running, no windows left)
+PASS a new guest gets its window again
+== 6 clip versus scale (CORONA_FIT)
+corona-win: stats id=1 14.4 fps 93 kB/s | delivery avg 0.87 ms max 4.18 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=1 14.5 fps 94 kB/s | delivery avg 0.79 ms max 1.80 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=1 14.3 fps 93 kB/s | delivery avg 0.74 ms max 0.93 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+== 7 guest clock 7.5 s ahead: the ping must bring delivery latency back to real milliseconds
+   corona-win: clock connection 0: guest - host = 7.500 s, best round trip 0.48 ms
+PASS clock offset found (7.5 s) from the ping
+PASS delivery latency under 50 ms once the offset is known
+failures: 0

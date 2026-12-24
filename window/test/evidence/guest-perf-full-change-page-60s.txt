@@ -1,0 +1,64 @@
+perf: 12.9 captures/s, 12.9 frames sent/s | per capture: grab 0.0 ms, copy+diff 1.2 ms | per frame sent: write 31.8 ms
+perf: ScreenCaptureKit delivered 16.4 frames/s, copy inside its callback 58.0 ms each
+perf: 19.8 captures/s, 19.8 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 26.9 ms
+perf: ScreenCaptureKit delivered 19.8 frames/s, copy inside its callback 51.0 ms each
+perf: 19.6 captures/s, 19.6 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 27.4 ms
+perf: ScreenCaptureKit delivered 19.6 frames/s, copy inside its callback 50.7 ms each
+perf: 19.5 captures/s, 19.5 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 25.5 ms
+perf: ScreenCaptureKit delivered 19.5 frames/s, copy inside its callback 50.7 ms each
+perf: 19.8 captures/s, 19.8 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 23.3 ms
+perf: ScreenCaptureKit delivered 19.8 frames/s, copy inside its callback 50.7 ms each
+perf: 18.4 captures/s, 18.4 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 14.2 ms
+perf: ScreenCaptureKit delivered 18.4 frames/s, copy inside its callback 53.9 ms each
+perf: 19.9 captures/s, 19.9 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 13.2 ms
+perf: ScreenCaptureKit delivered 19.9 frames/s, copy inside its callback 50.3 ms each
+perf: 19.4 captures/s, 19.4 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 12.4 ms
+perf: ScreenCaptureKit delivered 19.9 frames/s, copy inside its callback 50.5 ms each
+perf: 19.9 captures/s, 19.9 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 13.4 ms
+perf: ScreenCaptureKit delivered 19.4 frames/s, copy inside its callback 50.9 ms each
+perf: 19.4 captures/s, 19.4 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 13.4 ms
+perf: ScreenCaptureKit delivered 19.4 frames/s, copy inside its callback 51.3 ms each
+perf: 19.4 captures/s, 19.4 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 11.2 ms
+perf: ScreenCaptureKit delivered 19.4 frames/s, copy inside its callback 51.4 ms each
+perf: 19.4 captures/s, 19.4 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 8.4 ms
+perf: ScreenCaptureKit delivered 19.4 frames/s, copy inside its callback 51.3 ms each
+perf: 19.9 captures/s, 19.9 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 5.4 ms
+perf: ScreenCaptureKit delivered 19.9 frames/s, copy inside its callback 50.1 ms each
+perf: 19.5 captures/s, 19.5 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 4.0 ms
+perf: ScreenCaptureKit delivered 19.5 frames/s, copy inside its callback 50.4 ms each
+perf: 19.9 captures/s, 19.9 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 4.4 ms
+perf: ScreenCaptureKit delivered 19.9 frames/s, copy inside its callback 50.4 ms each
+perf: 19.5 captures/s, 19.5 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.6 ms | per frame sent: write 3.3 ms
+perf: ScreenCaptureKit delivered 19.5 frames/s, copy inside its callback 51.1 ms each
+perf: 19.4 captures/s, 19.4 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 4.4 ms
+perf: ScreenCaptureKit delivered 19.4 frames/s, copy inside its callback 50.9 ms each
+perf: 19.9 captures/s, 19.9 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 10.8 ms
+perf: ScreenCaptureKit delivered 19.9 frames/s, copy inside its callback 50.4 ms each
+perf: 19.4 captures/s, 19.4 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 14.2 ms
+perf: ScreenCaptureKit delivered 19.4 frames/s, copy inside its callback 51.5 ms each
+perf: 19.5 captures/s, 19.5 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 8.7 ms
+perf: ScreenCaptureKit delivered 19.5 frames/s, copy inside its callback 51.2 ms each
+perf: 19.5 captures/s, 19.5 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 8.8 ms
+perf: ScreenCaptureKit delivered 19.5 frames/s, copy inside its callback 50.7 ms each
+perf: 19.9 captures/s, 19.9 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 8.9 ms
+perf: ScreenCaptureKit delivered 19.9 frames/s, copy inside its callback 50.2 ms each
+perf: 19.0 captures/s, 19.0 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 8.0 ms
+perf: ScreenCaptureKit delivered 19.0 frames/s, copy inside its callback 51.5 ms each
+perf: 19.9 captures/s, 19.9 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 8.4 ms
+perf: ScreenCaptureKit delivered 19.9 frames/s, copy inside its callback 50.8 ms each
+perf: 19.5 captures/s, 19.5 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 8.7 ms
+perf: ScreenCaptureKit delivered 19.5 frames/s, copy inside its callback 51.3 ms each
+perf: 19.0 captures/s, 19.0 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.9 ms | per frame sent: write 4.6 ms
+perf: ScreenCaptureKit delivered 19.0 frames/s, copy inside its callback 51.5 ms each
+perf: 19.9 captures/s, 19.9 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 4.1 ms
+perf: ScreenCaptureKit delivered 19.9 frames/s, copy inside its callback 50.5 ms each
+perf: 19.0 captures/s, 19.0 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.9 ms | per frame sent: write 5.2 ms
+perf: ScreenCaptureKit delivered 19.0 frames/s, copy inside its callback 51.1 ms each
+perf: 19.5 captures/s, 19.5 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 4.3 ms
+perf: ScreenCaptureKit delivered 19.5 frames/s, copy inside its callback 51.6 ms each
+perf: 19.9 captures/s, 19.9 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 4.6 ms
+perf: ScreenCaptureKit delivered 19.9 frames/s, copy inside its callback 50.0 ms each
+perf: 19.9 captures/s, 19.9 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.9 ms | per frame sent: write 5.4 ms
+perf: ScreenCaptureKit delivered 19.9 frames/s, copy inside its callback 51.0 ms each
+perf: 19.5 captures/s, 19.5 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.7 ms | per frame sent: write 3.7 ms
+perf: ScreenCaptureKit delivered 19.5 frames/s, copy inside its callback 50.9 ms each

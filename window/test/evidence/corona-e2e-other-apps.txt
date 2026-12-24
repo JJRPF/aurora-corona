@@ -1,0 +1,4 @@
+2026-12-24 05:19:55 warm Notes: tile 6.922568095s, second tile -s, all gone 1.179181608s after Ctrl-C: PASS
+2026-12-24 05:20:14 warm System Settings: tile 9.620133854s, second tile -s, all gone 1.162165160s after Ctrl-C: PASS
+2026-12-24 05:20:34 warm Preview: tile 9.607229278s, second tile -s, all gone 1.171718369s after Ctrl-C: PASS
+done

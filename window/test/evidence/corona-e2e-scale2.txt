@@ -1,0 +1,8 @@
+2026-12-24 05:54:31 cold Safari [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 62.786678148s, second tile 2.177819134s, all gone .630991330s after Ctrl-C: PASS
+2026-12-24 05:55:57 cold Safari [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 41.291976927s, second tile 2.174124813s, all gone 1.150427475s after Ctrl-C: PASS
+2026-12-24 05:57:21 cold Safari [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 40.062276862s, second tile 2.190535262s, all gone .634674962s after Ctrl-C: PASS
+2026-12-24 05:57:47 warm Safari [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 8.054927280s, second tile 2.189397961s, all gone 1.132247706s after Ctrl-C: PASS
+2026-12-24 05:58:17 warm Safari [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 10.178171199s, second tile 2.170304665s, all gone 1.182506828s after Ctrl-C: PASS
+2026-12-24 05:58:45 warm Safari [host 3024x1964@120 scale 2, guest 1512x982 points, 3024x1964 pixels, scale 2]: tile 9.628795908s, second tile 2.189310327s, all gone 1.186511852s after Ctrl-C: PASS
+2026-12-24 05:59:16 warm Safari [host 2016x1308@60 scale 1, guest 2016x1308 points, 2016x1308 pixels, scale 1]: tile 11.689785515s, second tile 2.161542219s, all gone 1.200116951s after Ctrl-C: PASS
+SERIES DONE

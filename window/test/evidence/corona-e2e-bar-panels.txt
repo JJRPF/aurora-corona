@@ -1,0 +1,3 @@
+2026-12-24 11:03:26 warm Safari [host 3024x1964@120 scale 2, guest 1512x1012 points, 3024x2024 pixels, scale 2]: tile 10.188011879s, second tile -s, all gone .068998366s after Ctrl-C: FAIL the address bar's suggestions became a window (tiles: ); a tab's hover preview became a window (tiles: ); the guest never saw a helper window (the check did not test anything)
+2026-12-24 11:05:02 warm Safari [host 3024x1964@120 scale 2, guest 1512x1012 points, 3024x2024 pixels, scale 2]: tile 11.333123274s, second tile .578358748s, all gone 1.176063226s after Ctrl-C: PASS
+2026-12-24 11:07:54 warm TextEdit [host 3024x1964@120 scale 2, guest 1512x1012 points, 3024x2024 pixels, scale 2]: tile 10.758568556s, second tile -s, all gone 1.175672242s after Ctrl-C: PASS

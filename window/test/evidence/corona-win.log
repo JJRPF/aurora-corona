@@ -1,0 +1,236 @@
+corona-win: viewporter yes, fit=clip, seat yes
+corona-win: listening on 127.0.0.1:7099
+corona-win: guest connected (connection 0)
+corona-win: guest hello (connection 0)
+corona-win: window id=1 app=corona.fake title="Fake window one" 640x400
+corona-win: configure id=1 1920x1080 -> guest
+corona-win: window id=2 app=corona.fake title="Fake window two (min 400x300)" 640x400
+corona-win: keyboard focus id=1
+corona-win: configure id=2 950x1060 -> guest
+corona-win: keyboard focus id=2
+corona-win: geom id=1 guest has 1920x1080 (wanted 1920x1080)
+corona-win: configure id=1 941x1056 -> guest
+corona-win: geom id=2 guest has 950x1060 (wanted 950x1060)
+corona-win: configure id=2 941x1056 -> guest
+corona-win: geom id=1 guest has 941x1056 (wanted 941x1056)
+corona-win: geom id=2 guest has 941x1056 (wanted 941x1056)
+corona-win: title id=1 "Fake window 1 - tick 1"
+corona-win: title id=2 "Fake window 2 - tick 1"
+corona-win: clock connection 0: guest - host = -0.000 s, best round trip 1.59 ms
+corona-win: stats id=1 received 11.5 fps, committed 12.5 fps, 6695 kB/s | delivery avg 0.39 ms max 0.53 ms (n=13) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=2 received 11.5 fps, committed 12.0 fps, 4567 kB/s | delivery avg 0.74 ms max 1.53 ms (n=13) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: guest focus id=2 gained (not forced on the host)
+corona-win: title id=1 "Fake window 1 - tick 2"
+corona-win: title id=2 "Fake window 2 - tick 2"
+corona-win: title id=1 "Fake window 1 - tick 3"
+corona-win: title id=2 "Fake window 2 - tick 3"
+corona-win: configure id=1 1141x1056 -> guest
+corona-win: configure id=2 741x1056 -> guest
+corona-win: geom id=1 guest has 1141x1056 (wanted 1141x1056)
+corona-win: geom id=2 guest has 741x1056 (wanted 741x1056)
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.64 ms
+corona-win: stats id=1 received 14.5 fps, committed 15.0 fps, 2427 kB/s | delivery avg 1.50 ms max 22.99 ms (n=30) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=2 received 14.5 fps, committed 15.0 fps, 1608 kB/s | delivery avg 1.15 ms max 16.29 ms (n=30) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 4"
+corona-win: title id=2 "Fake window 2 - tick 4"
+corona-win: title id=1 "Fake window 1 - tick 5"
+corona-win: title id=2 "Fake window 2 - tick 5"
+corona-win: configure id=1 1796x1056 -> guest
+corona-win: configure id=2 86x1056 -> guest
+corona-win: geom id=1 guest has 1796x1056 (wanted 1796x1056)
+corona-win: geom id=2 guest has 400x1056 (wanted 86x1056)
+corona-win: id=2 learned min size 400x300
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.64 ms
+corona-win: stats id=1 received 14.6 fps, committed 15.0 fps, 3772 kB/s | delivery avg 1.23 ms max 15.39 ms (n=30) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=2 received 14.6 fps, committed 15.0 fps, 911 kB/s | delivery avg 1.07 ms max 12.57 ms (n=30) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 6"
+corona-win: title id=2 "Fake window 2 - tick 6"
+corona-win: title id=1 "Fake window 1 - tick 7"
+corona-win: title id=2 "Fake window 2 - tick 7"
+corona-win: keyboard focus id=1
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.64 ms
+corona-win: stats id=1 received 15.0 fps, committed 15.5 fps, 94 kB/s | delivery avg 0.97 ms max 3.97 ms (n=30) | input->frame avg 34.56 ms max 39.15 ms (n=2) | drops 0
+corona-win: stats id=2 received 14.5 fps, committed 15.0 fps, 94 kB/s | delivery avg 0.52 ms max 1.08 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: popup id=10 app=corona.fake title="popup" 160x120
+corona-win: popup placed at 388,388 160x120
+corona-win: title id=1 "Fake window 1 - tick 8"
+corona-win: title id=2 "Fake window 2 - tick 8"
+corona-win: title id=1 "Fake window 1 - tick 9"
+corona-win: title id=2 "Fake window 2 - tick 9"
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.64 ms
+corona-win: stats id=1 received 16.0 fps, committed 16.0 fps, 96 kB/s | delivery avg 0.78 ms max 1.42 ms (n=33) | input->frame avg 14.14 ms max 40.63 ms (n=3) | drops 0
+corona-win: stats id=2 received 14.6 fps, committed 14.6 fps, 94 kB/s | delivery avg 0.87 ms max 2.29 ms (n=30) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=10 received 0.5 fps, committed 0.5 fps, 37 kB/s | delivery avg 1.30 ms max 1.30 ms (n=1) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 10"
+corona-win: title id=2 "Fake window 2 - tick 10"
+corona-win: removed id=2
+corona-win: configure id=1 1896x1056 -> guest
+corona-win: title id=1 "Fake window 1 - tick 11"
+corona-win: geom id=1 guest has 1896x1056 (wanted 1896x1056)
+corona-win: configure id=1 941x1056 -> guest
+corona-win: geom id=1 guest has 941x1056 (wanted 941x1056)
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.91 ms
+corona-win: stats id=1 received 15.0 fps, committed 16.0 fps, 6082 kB/s | delivery avg 2.47 ms max 23.48 ms (n=30) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 12"
+corona-win: keyboard focus id=10
+corona-win: popup dismissed by compositor id=10
+corona-win: title id=1 "Fake window 1 - tick 13"
+corona-win: keyboard focus id=1
+corona-win: configure id=1 1896x1056 -> guest
+corona-win: geom id=1 guest has 1896x1056 (wanted 1896x1056)
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.47 ms
+corona-win: stats id=1 received 14.8 fps, committed 15.3 fps, 4051 kB/s | delivery avg 1.47 ms max 17.98 ms (n=30) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 14"
+corona-win: title id=1 "Fake window 1 - tick 15"
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.45 ms
+corona-win: stats id=1 received 14.5 fps, committed 14.5 fps, 94 kB/s | delivery avg 0.67 ms max 0.74 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 16"
+corona-win: title id=1 "Fake window 1 - tick 17"
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.45 ms
+corona-win: stats id=1 received 14.3 fps, committed 14.3 fps, 92 kB/s | delivery avg 0.86 ms max 3.26 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 18"
+corona-win: title id=1 "Fake window 1 - tick 19"
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.45 ms
+corona-win: stats id=1 received 14.4 fps, committed 14.4 fps, 93 kB/s | delivery avg 0.72 ms max 0.80 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 20"
+corona-win: title id=1 "Fake window 1 - tick 21"
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.45 ms
+corona-win: stats id=1 received 14.5 fps, committed 14.5 fps, 94 kB/s | delivery avg 0.73 ms max 0.82 ms (n=30) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: removed id=1
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connected (connection 0)
+corona-win: guest hello (connection 0)
+corona-win: window id=1 app=corona.fake title="Fake window one" 640x400
+corona-win: configure id=1 1920x1080 -> guest
+corona-win: keyboard focus id=1
+corona-win: geom id=1 guest has 1920x1080 (wanted 1920x1080)
+corona-win: configure id=1 1896x1056 -> guest
+corona-win: geom id=1 guest has 1896x1056 (wanted 1896x1056)
+corona-win: title id=1 "Fake window 1 - tick 1"
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.48 ms
+corona-win: stats id=1 received 13.9 fps, committed 14.4 fps, 8671 kB/s | delivery avg 2.37 ms max 21.70 ms (n=28) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 2"
+corona-win: close requested by compositor id=1
+corona-win: title id=1 "Fake window 1 - tick 3"
+corona-win: removed id=1
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.48 ms
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.48 ms
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.48 ms
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.53 ms
+corona-win: clock connection 0: guest - host = 0.020 s, best round trip 40.51 ms
+corona-win: clock connection 0: guest - host = 0.020 s, best round trip 40.51 ms
+corona-win: clock connection 0: guest - host = 0.020 s, best round trip 40.51 ms
+corona-win: clock connection 0: guest - host = 0.020 s, best round trip 40.51 ms
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connected (connection 0)
+corona-win: guest hello (connection 0)
+corona-win: window id=1 app=corona.fake title="Fake window one" 640x400
+corona-win: configure id=1 1920x1080 -> guest
+corona-win: keyboard focus id=1
+corona-win: geom id=1 guest has 1920x1080 (wanted 1920x1080)
+corona-win: configure id=1 1896x1056 -> guest
+corona-win: geom id=1 guest has 1896x1056 (wanted 1896x1056)
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 10.99 ms
+corona-win: stats id=1 received 6.0 fps, committed 6.5 fps, 8687 kB/s | delivery avg 11.35 ms max 39.72 ms (n=12) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 1"
+corona-win: title id=1 "Fake window 1 - tick 2"
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.46 ms
+corona-win: stats id=1 received 13.9 fps, committed 13.9 fps, 90 kB/s | delivery avg 0.74 ms max 0.94 ms (n=28) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 3"
+corona-win: title id=1 "Fake window 1 - tick 4"
+corona-win: guest connection 0 gone (4004416 bytes of a partial message dropped)
+corona-win: guest connected (connection 0)
+corona-win: guest hello (connection 0)
+corona-win: window id=1 app=corona.fake title="Fake window one" 640x400
+corona-win: configure id=1 1920x1080 -> guest
+corona-win: keyboard focus id=1
+corona-win: geom id=1 guest has 1920x1080 (wanted 1920x1080)
+corona-win: configure id=1 1896x1056 -> guest
+corona-win: geom id=1 guest has 1896x1056 (wanted 1896x1056)
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.46 ms
+corona-win: stats id=1 received 4.0 fps, committed 4.5 fps, 8604 kB/s | delivery avg 5.97 ms max 17.88 ms (n=8) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 1"
+corona-win: title id=1 "Fake window 1 - tick 2"
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.46 ms
+corona-win: stats id=1 received 14.3 fps, committed 14.3 fps, 93 kB/s | delivery avg 0.71 ms max 1.26 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 3"
+corona-win: title id=1 "Fake window 1 - tick 4"
+corona-win: clock connection 0: guest - host = -0.000 s, best round trip 0.19 ms
+corona-win: stats id=1 received 14.8 fps, committed 14.8 fps, 96 kB/s | delivery avg 0.67 ms max 0.83 ms (n=30) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 5"
+corona-win: title id=1 "Fake window 1 - tick 6"
+corona-win: clock connection 0: guest - host = -0.000 s, best round trip 0.19 ms
+corona-win: stats id=1 received 14.3 fps, committed 14.3 fps, 93 kB/s | delivery avg 0.55 ms max 1.13 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 7"
+corona-win: removed id=1
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: viewporter yes, fit=scale, seat yes
+corona-win: listening on 127.0.0.1:7099
+corona-win: guest connected (connection 0)
+corona-win: guest hello (connection 0)
+corona-win: window id=1 app=corona.fake title="Fake window one" 500x400
+corona-win: configure id=1 1920x1080 -> guest
+corona-win: keyboard focus id=1
+corona-win: geom id=1 guest has 1920x1080 (wanted 1920x1080)
+corona-win: configure id=1 1896x1056 -> guest
+corona-win: geom id=1 guest has 1896x1056 (wanted 1896x1056)
+corona-win: title id=1 "Fake window 1 - tick 1"
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.48 ms
+corona-win: stats id=1 received 11.7 fps, committed 12.2 fps, 8412 kB/s | delivery avg 0.91 ms max 2.49 ms (n=14) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 2"
+corona-win: title id=1 "Fake window 1 - tick 3"
+corona-win: viewporter yes, fit=clip, seat yes
+corona-win: listening on 127.0.0.1:7099
+corona-win: guest connected (connection 0)
+corona-win: guest hello (connection 0)
+corona-win: window id=1 app=corona.fake title="Fake window one" 500x400
+corona-win: configure id=1 1920x1080 -> guest
+corona-win: keyboard focus id=1
+corona-win: geom id=1 guest has 1920x1080 (wanted 1920x1080)
+corona-win: configure id=1 1896x1056 -> guest
+corona-win: geom id=1 guest has 1896x1056 (wanted 1896x1056)
+corona-win: title id=1 "Fake window 1 - tick 1"
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.47 ms
+corona-win: stats id=1 received 11.7 fps, committed 12.2 fps, 8381 kB/s | delivery avg 0.74 ms max 0.89 ms (n=14) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 2"
+corona-win: title id=1 "Fake window 1 - tick 3"
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.45 ms
+corona-win: stats id=1 received 14.3 fps, committed 14.3 fps, 93 kB/s | delivery avg 0.70 ms max 0.82 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 4"
+corona-win: title id=1 "Fake window 1 - tick 5"
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.35 ms
+corona-win: stats id=1 received 14.3 fps, committed 14.3 fps, 93 kB/s | delivery avg 0.65 ms max 0.86 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 6"
+corona-win: title id=1 "Fake window 1 - tick 7"
+corona-win: clock connection 0: guest - host = 0.000 s, best round trip 0.32 ms
+corona-win: stats id=1 received 14.3 fps, committed 14.3 fps, 93 kB/s | delivery avg 0.67 ms max 0.74 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: removed id=1
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: viewporter yes, fit=clip, seat yes
+corona-win: listening on 127.0.0.1:7099
+corona-win: guest connected (connection 0)
+corona-win: guest hello (connection 0)
+corona-win: window id=1 app=corona.fake title="Fake window one" 640x400
+corona-win: configure id=1 1920x1080 -> guest
+corona-win: keyboard focus id=1
+corona-win: geom id=1 guest has 1920x1080 (wanted 1920x1080)
+corona-win: configure id=1 1896x1056 -> guest
+corona-win: geom id=1 guest has 1896x1056 (wanted 1896x1056)
+corona-win: title id=1 "Fake window 1 - tick 1"
+corona-win: clock connection 0: guest - host = 7.500 s, best round trip 0.48 ms
+corona-win: stats id=1 received 11.7 fps, committed 12.2 fps, 8490 kB/s | delivery avg 0.71 ms max 0.75 ms (n=14) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 2"
+corona-win: title id=1 "Fake window 1 - tick 3"
+corona-win: clock connection 0: guest - host = 7.500 s, best round trip 0.46 ms
+corona-win: stats id=1 received 14.3 fps, committed 14.3 fps, 93 kB/s | delivery avg 0.71 ms max 1.03 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 4"
+corona-win: title id=1 "Fake window 1 - tick 5"
+corona-win: clock connection 0: guest - host = 7.500 s, best round trip 0.45 ms
+corona-win: stats id=1 received 14.8 fps, committed 14.8 fps, 96 kB/s | delivery avg 0.69 ms max 1.32 ms (n=30) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 6"
+corona-win: title id=1 "Fake window 1 - tick 7"
+corona-win: clock connection 0: guest - host = 7.500 s, best round trip 0.45 ms
+corona-win: stats id=1 received 14.3 fps, committed 14.3 fps, 93 kB/s | delivery avg 0.72 ms max 1.20 ms (n=29) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: title id=1 "Fake window 1 - tick 8"
+corona-win: removed id=1
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)

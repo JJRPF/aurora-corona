@@ -1,0 +1,8 @@
+2026-12-24 05:15:24 cold Safari: tile 41.255806705s, second tile 1.648940667s, all gone .618177915s after Ctrl-C: PASS
+2026-12-24 05:16:59 cold Safari: tile 40.712293438s, second tile 1.633405989s, all gone .597185417s after Ctrl-C: PASS
+2026-12-24 05:18:21 cold Safari: tile 39.573402743s, second tile 1.646507484s, all gone 1.160178783s after Ctrl-C: PASS
+2026-12-24 05:18:46 warm Safari: tile 9.587096560s, second tile 1.674579543s, all gone .603930729s after Ctrl-C: PASS
+2026-12-24 05:19:12 warm Safari: tile 9.032589190s, second tile 1.625953057s, all gone 1.169200136s after Ctrl-C: PASS
+2026-12-24 05:19:38 warm Safari: tile 10.090601091s, second tile 2.170647710s, all gone .617645019s after Ctrl-C: PASS
+done
+2026-12-24 05:27:59 warm Safari: tile 33.112587602s, second tile 2.159674103s, all gone .600609237s after Ctrl-C: PASS

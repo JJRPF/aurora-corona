@@ -1,0 +1,16 @@
+perf: 9.6 captures/s, 9.6 frames sent/s | per capture: grab 0.0 ms, copy+diff 3.3 ms | per frame sent: write 96.9 ms
+perf: 9.7 captures/s, 9.7 frames sent/s | per capture: grab 0.0 ms, copy+diff 3.2 ms | per frame sent: write 96.9 ms
+corona-win: stats id=52 received 9.5 fps, committed 9.5 fps, 199960 kB/s | delivery avg 112.07 ms max 122.05 ms (n=19) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=52 received 9.5 fps, committed 9.5 fps, 200079 kB/s | delivery avg 109.40 ms max 117.88 ms (n=19) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+perf: 9.8 captures/s, 9.8 frames sent/s | per capture: grab 0.0 ms, copy+diff 3.9 ms | per frame sent: write 94.5 ms
+perf: 9.8 captures/s, 9.8 frames sent/s | per capture: grab 0.0 ms, copy+diff 3.8 ms | per frame sent: write 93.2 ms
+corona-win: stats id=52 received 9.5 fps, committed 9.5 fps, 200014 kB/s | delivery avg 121.91 ms max 138.92 ms (n=19) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 2626
+corona-win: stats id=52 received 10.0 fps, committed 10.0 fps, 210469 kB/s | delivery avg 120.79 ms max 128.21 ms (n=20) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 2626
+perf: 13.0 captures/s, 13.0 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.8 ms | per frame sent: write 4.2 ms
+perf: 12.9 captures/s, 12.9 frames sent/s | per capture: grab 0.0 ms, copy+diff 1.0 ms | per frame sent: write 5.0 ms
+corona-win: stats id=52 received 12.5 fps, committed 12.5 fps, 64986 kB/s | delivery avg 40.25 ms max 53.38 ms (n=25) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=52 received 13.4 fps, committed 13.4 fps, 69972 kB/s | delivery avg 41.46 ms max 56.81 ms (n=27) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+perf: 13.0 captures/s, 13.0 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.6 ms | per frame sent: write 3.8 ms
+perf: 13.0 captures/s, 13.0 frames sent/s | per capture: grab 0.0 ms, copy+diff 0.9 ms | per frame sent: write 4.5 ms
+corona-win: stats id=52 received 12.4 fps, committed 12.4 fps, 64652 kB/s | delivery avg 42.86 ms max 62.18 ms (n=25) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=52 received 13.0 fps, committed 13.0 fps, 67651 kB/s | delivery avg 48.03 ms max 64.25 ms (n=26) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0

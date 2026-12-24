@@ -1,0 +1,7 @@
+2026-12-24 04:54:29 cold Safari: tile 58.179772185s, second tile .596952954s, all gone .627503307s after Ctrl-C: PASS
+2026-12-24 04:55:49 cold Safari: tile 39.514980577s, second tile .585775100s, all gone .605275112s after Ctrl-C: PASS
+2026-12-24 04:57:08 cold Safari: tile -s, second tile -s, all gone .072157780s after Ctrl-C: FAIL no tiled window of Safari within 300s (tiles: ); corona said: corona: opening Safari|corona: Safari is on the screen|corona: the last window of Safari is closed|
+2026-12-24 04:57:31 warm Safari: tile 8.551905155s, second tile .586186816s, all gone .618587242s after Ctrl-C: PASS
+2026-12-24 04:57:54 warm Safari: tile 7.434413438s, second tile .741675863s, all gone 1.172837464s after Ctrl-C: PASS
+2026-12-24 04:58:18 warm Safari: tile 9.112746819s, second tile .593984372s, all gone 1.408687759s after Ctrl-C: PASS
+done

@@ -1,0 +1,10 @@
+Clipboard test (text, both ways, opt in). Strings are made-up test text.
+With --clipboard (CORONA_CLIPBOARD=1 on the host, clip=1 in the helper):
+  Linux -> macOS: wl-copy "canary-from-linux-4711"  -> guest pbpaste prints it   (helper log: "clipboard: host -> guest")
+  macOS -> Linux: guest pbcopy "canary-from-mac-0815" -> host wl-paste prints it (host log:  "clipboard: guest -> host")
+  UTF-8 Linux -> macOS: "grüße € 日本" arrived intact (guest pbpaste with a UTF-8 locale).
+  Text in either log: none. The logs hold only the direction, not the text and not its length (grep for the test strings: 0 hits).
+  (the first macOS -> Linux string had "äö" and showed as mojibake because the ssh session's pbcopy used MacRoman for the bytes I piped in;
+   the pasteboard itself held what pbcopy made of them, and the transfer carried it unchanged.)
+Without the flag: wl-copy "should-not-arrive-1" on the host and pbcopy "should-not-leave-2" in the guest: each side kept its own text,
+  no clipboard line in either log.

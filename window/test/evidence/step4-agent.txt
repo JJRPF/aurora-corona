@@ -1,0 +1,16 @@
+accessibility: trusted
+window 75 (slot 0): pid=1038 941x1050 owner="TextEdit" title="Untitled", accessibility element found
+window 242 (slot 1): pid=11366 230x408 owner="Calculator" title="Calculator", accessibility element found
+sck: protocol SCStreamOutput not found (continuing)
+sck: callback queue is concurrent
+sck: capturing the whole display 1920x1080
+window 75: ScreenCaptureKit stream started at up to 60 fps
+window 75: configure 950x1060 -> app has 950x1050 (AX error 0, 115 ms)
+window 75: keyboard focus, raising
+window 242: configure 950x530 -> app has 230x408 (AX error -25200, 133 ms)
+window 242: keyboard focus, raising
+window 75: configure 941x521 -> app has 941x521 (AX error 0, 144 ms)
+window 242: configure 941x521 -> app has 230x408 (AX error -25200, 91 ms)
+window 242 (the window closed or the app quit): removed
+window 75: keyboard focus, raising
+window 75: configure 941x1056 -> app has 941x1050 (AX error 0, 149 ms)
