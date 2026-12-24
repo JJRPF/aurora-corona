@@ -12,3 +12,7 @@ boot4-before 00:03:21 avail_kB=19890144 shmem_kB=2120928 unevictable_kB=1625888 
 boot4-running 00:03:34 avail_kB=11703936 shmem_kB=10200272 unevictable_kB=2082320 dmabuf_B=283049984
 boot4-running+20s 00:03:54 avail_kB=11000400 shmem_kB=10887392 unevictable_kB=2083280 dmabuf_B=281640960
 boot4-after-stop 00:04:13 avail_kB=19982400 shmem_kB=2126032 unevictable_kB=1624864 dmabuf_B=278921216
+boot8-before 00:56:27 avail_kB=18818576 shmem_kB=3654000 unevictable_kB=1709456 dmabuf_B=303562752
+boot8-running 00:56:40 avail_kB=12037264 shmem_kB=10209008 unevictable_kB=2166752 dmabuf_B=307527680
+boot8-running+20s 00:57:00 avail_kB=9797632 shmem_kB=12426096 unevictable_kB=2172320 dmabuf_B=306888704
+boot8-after-stop 00:57:19 avail_kB=18265776 shmem_kB=3661120 unevictable_kB=1710480 dmabuf_B=303562752
