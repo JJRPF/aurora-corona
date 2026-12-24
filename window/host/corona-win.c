@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/syscall.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -96,6 +97,8 @@ static void send_configure(struct win *w, int32_t cw, int32_t ch) {
 	w->sent_w = cw; w->sent_h = ch; w->inflight = 1; fprintf(stderr, "corona-win: configure id=%u %dx%d -> guest\n", w->id, cw, ch);
 }
 
+#include "bar.inc"
+
 /* ---- buffers ---- */
 static void buf_release(void *d, struct wl_buffer *b) { (void)b; struct buf *x = d; x->busy = 0; }
 static const struct wl_buffer_listener buf_l = { buf_release };
@@ -173,16 +176,18 @@ static const struct xdg_popup_listener pop_l = { pop_configure, pop_done, pop_re
 
 /* ---- seat ---- */
 static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-	(void)d; (void)p; last_serial = s; ptr_win = by_surface(sf); if (!ptr_win) return; use(ptr_win);
+	(void)d; (void)p; last_serial = s; struct win *bw = win_of_bar_surface(sf); if (bw) { ptr_win = NULL; bar_ptr = bar_of(bw); bar_motion(bar_ptr, wl_fixed_to_int(x)); return; }
+	ptr_win = by_surface(sf); if (!ptr_win) return; use(ptr_win);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_ENTER, wl_fixed_to_int(x), wl_fixed_to_int(y), 0, 0, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m);
 }
 static void p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf) {
-	(void)d; (void)p; (void)s; struct win *w = by_surface(sf); if (!w) return; use(w);
+	(void)d; (void)p; (void)s; struct win *bw = win_of_bar_surface(sf); if (bw) { if (bar_ptr == bar_of(bw)) bar_ptr = NULL; bar_pointer_gone(bw); return; }
+	struct win *w = by_surface(sf); if (!w) return; bar_pointer_gone(w); use(w);
 	struct cw_pointer m = { w->id, CW_PTR_LEAVE, 0, 0, 0, 0, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m); if (ptr_win == w) ptr_win = NULL;
 }
 static uint32_t btn_serial; static int last_py;      /* pointer height in the tile, in points */
 static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
-	(void)d; (void)p; (void)t; if (!ptr_win) return; use(ptr_win);
+	(void)d; (void)p; (void)t; if (!ptr_win && bar_ptr) { bar_motion(bar_ptr, wl_fixed_to_int(x)); return; } if (!ptr_win) return; bar_main_motion(ptr_win, wl_fixed_to_int(x), wl_fixed_to_int(y)); use(ptr_win);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_MOTION, wl_fixed_to_int(x), wl_fixed_to_int(y), 0, 0, 0, 0, 0, now_ns() }; last_py = m.y;
 	if (fit_scale && ptr_win->pend_w > 0 && ptr_win->fw > 0) { int q = ptr_win->sc > 0 ? ptr_win->sc : 1; m.x = m.x * (ptr_win->fw / q) / ptr_win->pend_w; m.y = m.y * (ptr_win->fh / q) / ptr_win->pend_h; }
 	if (pm_valid && pm_ci == cur_ci && pm.id == m.id) m.ts_ns = pm.ts_ns;      /* the oldest unsent input keeps its time: the latency we report is the user's wait */
@@ -191,7 +196,7 @@ static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl
 /* the macOS menu bar is not in any window: F10, or a middle click on the title area (the top 48 points of a tile), opens the app's own menu */
 static void open_menu(struct win *w) { use(w); struct cw_menu m = { w->id, 1 }; send_msg(CW_MENU, &m, sizeof m); }
 static void p_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st) {
-	(void)d; (void)p; (void)t; last_serial = s; if (!ptr_win) return; if (st == WL_POINTER_BUTTON_STATE_PRESSED) btn_serial = s;
+	(void)d; (void)p; (void)t; last_serial = s; if (!ptr_win && bar_ptr) { bar_button(bar_ptr, s, b, st); return; } if (!ptr_win) return; if (st == WL_POINTER_BUTTON_STATE_PRESSED) btn_serial = s;
 	if (b == 274 /* BTN_MIDDLE */ && ptr_win->kind == CW_KIND_TOPLEVEL && last_py < 48) { if (st == WL_POINTER_BUTTON_STATE_PRESSED) open_menu(ptr_win); return; }
 	use(ptr_win);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_BUTTON, 0, 0, b, st, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m);
@@ -220,7 +225,7 @@ static void k_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surfac
 static uint32_t cur_mods;
 static void k_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t st) {
 	(void)d; (void)k; (void)t; last_serial = s; if (!kbd_win) return;
-	if (key == 68 /* KEY_F10 */) { if (st == WL_KEYBOARD_KEY_STATE_PRESSED) { use(kbd_win); struct win *tl = kbd_win; if (tl->kind == CW_KIND_POPUP && tl->parent) { struct win *pw = find(tl->parent); if (pw) tl = pw; } open_menu(tl); } return; }
+	if (key == 68 /* KEY_F10 */) { if (st == WL_KEYBOARD_KEY_STATE_PRESSED) { use(kbd_win); struct win *tl = kbd_win; if (tl->kind == CW_KIND_POPUP && tl->parent) { struct win *pw = find(tl->parent); if (pw) tl = pw; } bar_show(tl); open_menu(tl); } return; }
 	if (key == 33 /* KEY_F */ && (cur_mods & 4 /* ctrl */) && (cur_mods & 64 /* logo */)) {        /* Ctrl+Cmd+F: full screen of the TILE, never of the guest (a guest full-screen space cannot be left from the host) */
 		if (st == WL_KEYBOARD_KEY_STATE_PRESSED && kbd_win->kind == CW_KIND_TOPLEVEL && kbd_win->tl) { if (kbd_win->fs) xdg_toplevel_unset_fullscreen(kbd_win->tl); else xdg_toplevel_set_fullscreen(kbd_win->tl, NULL); }
 		return; }
@@ -301,6 +306,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
 	else if (!strcmp(iface, "wl_shm")) shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
 	else if (!strcmp(iface, "xdg_wm_base")) { wm = wl_registry_bind(r, name, &xdg_wm_base_interface, 1); xdg_wm_base_add_listener(wm, &wm_l, NULL); }
 	else if (!strcmp(iface, "wl_data_device_manager")) ddm = wl_registry_bind(r, name, &wl_data_device_manager_interface, ver < 3 ? ver : 3);
+	else if (!strcmp(iface, "wl_subcompositor")) subc = wl_registry_bind(r, name, &wl_subcompositor_interface, 1);
 	else if (!strcmp(iface, "wp_viewporter")) vpr = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
 	else if (!strcmp(iface, "wl_seat")) { seat = wl_registry_bind(r, name, &wl_seat_interface, ver < 5 ? ver : 5); wl_seat_add_listener(seat, &seat_l, NULL); }
 }
@@ -311,6 +317,7 @@ static const struct wl_registry_listener reg_l = { reg_global, reg_remove };
 static void destroy_win(struct win *w) {
 	if (ptr_win == w) ptr_win = NULL;
 	if (kbd_win == w) kbd_win = NULL;
+	bar_destroy(w);
 	free_bufs(w); free(w->shadow);
 	if (w->vp) wp_viewport_destroy(w->vp);
 	if (w->pop) xdg_popup_destroy(w->pop);
@@ -472,6 +479,7 @@ static int pump_guest(void) {
 		case CW_WIN_FOCUS: on_focus(body, h.len); break;
 		case CW_PONG: on_pong(body, h.len); break;
 		case CW_CLIP: on_clip(body, h.len); break;
+		case CW_MENUS: on_menus(body, h.len); break;
 		case CW_FULLSCREEN: on_fullscreen(body, h.len); break;
 		case CW_MOVE: on_move(body, h.len); break;
 		default: break;
@@ -492,6 +500,7 @@ int main(int argc, char **argv) {
 	signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGPIPE, SIG_IGN);
 	dpy = wl_display_connect(NULL); if (!dpy) { fprintf(stderr, "corona-win: no Wayland display\n"); return 1; }
 	struct wl_registry *reg = wl_display_get_registry(dpy); wl_registry_add_listener(reg, &reg_l, NULL); wl_display_roundtrip(dpy); wl_display_roundtrip(dpy);
+	{ const char *bm = getenv("CORONA_BAR"); if (bm && !strcmp(bm, "off")) bar_mode = BAR_OFF; else if (bm && !strcmp(bm, "always")) bar_mode = BAR_ALWAYS; if (!subc) bar_mode = BAR_OFF; }
 	clip_on = getenv("CORONA_CLIPBOARD") && !strcmp(getenv("CORONA_CLIPBOARD"), "1");
 	if (clip_on && ddm && seat) { ddev = wl_data_device_manager_get_data_device(ddm, seat); wl_data_device_add_listener(ddev, &dd_l, NULL); fprintf(stderr, "corona-win: clipboard sharing is ON (text only, contents are never logged)\n"); }
 	else if (clip_on) { fprintf(stderr, "corona-win: clipboard asked for, but the compositor has no data device\n"); clip_on = 0; }
@@ -509,10 +518,10 @@ int main(int argc, char **argv) {
 		for (int i = 0; i < NCONN; i++) p[2 + i] = (struct pollfd){ conns[i].fd, POLLIN, 0 };    /* fd -1 is ignored by poll */
 		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
 		wl_display_flush(dpy);
-		int r = poll(p, 2 + NCONN, 500);
+		int r = poll(p, 2 + NCONN, bar_pending() ? 40 : 500);
 		if (r > 0 && (p[0].revents & POLLIN)) wl_display_read_events(dpy); else wl_display_cancel_read(dpy);
 		wl_display_dispatch_pending(dpy);
-		flush_motion();
+		flush_motion(); bar_tick();
 		for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].dirty) present(&wins[i]);   /* retry frames that found no free buffer */
 		if (r > 0 && (p[1].revents & POLLIN)) {
 			int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC), slot = -1; for (int i = 0; i < NCONN; i++) if (conns[i].fd < 0) { slot = i; break; }

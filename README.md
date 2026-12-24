@@ -32,10 +32,19 @@ Tested on a MacBook Pro with M2 Pro (J414s), Aurora kernel 7.3, macOS 27.2.1 as 
 | Preview | Opens a PDF. Shows nothing without a file |
 | Calculator | Floats at its own fixed size |
 
-Also working: mouse, scrolling, keyboard, right-click menus, the app's menu bar on F10, sharp text on a 2x screen, and
+Also working: mouse, scrolling, keyboard, right-click menus, the app's menu bar on F10 and in the bar at the top of each tile (below), sharp text on a 2x screen, and
 copying text between Linux and macOS (off unless you ask for it).
 
 macOS takes about 40 seconds to start. After that, an app opens in about 10.
+
+## The bar at the top of a tile
+
+Rest the pointer at the top edge of a tile for a moment (about a quarter of a second), or press F10, and a bar slides over the top of the window:
+the app's menus by name on the left (File, Edit, ... a click opens the real macOS menu), float/tile, full screen and close on the right (they act on
+the Linux window), and the empty part drags the tile. It hides half a second after the pointer leaves, and stays while a menu is open. The bar is drawn by the
+host in the colours and font of the current Omarchy theme; showing it sends nothing to macOS and changes no frame.
+`corona open Safari bar=off` never shows it, `bar=always` keeps it shown. Today `always` draws the bar over the top 30 points of the window; it does not yet
+take its own space above the window.
 
 ## Known problems
 

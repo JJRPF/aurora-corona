@@ -9,7 +9,7 @@
 #define CORONA_PROTO_H
 #include <stdint.h>
 #define CW_VERSION 1
-enum { CW_HELLO = 1, CW_WIN_ADD, CW_WIN_TITLE, CW_WIN_GEOM, CW_WIN_FRAME, CW_WIN_REMOVE, CW_WIN_FOCUS, CW_PONG, CW_CLIP, CW_FULLSCREEN, CW_MOVE,   /* guest -> host */
+enum { CW_HELLO = 1, CW_WIN_ADD, CW_WIN_TITLE, CW_WIN_GEOM, CW_WIN_FRAME, CW_WIN_REMOVE, CW_WIN_FOCUS, CW_PONG, CW_CLIP, CW_FULLSCREEN, CW_MOVE, CW_MENUS,   /* guest -> host */
        CW_CONFIGURE = 100, CW_CLOSE, CW_FOCUS, CW_POINTER, CW_KEY, CW_POPUP_DONE, CW_PING, CW_CLIP_SET, CW_MENU, CW_ACK };                      /* host -> guest */
 enum { CW_KIND_TOPLEVEL = 0, CW_KIND_POPUP = 1 };
 enum { CW_FMT_ARGB8888 = 0 };          /* premultiplied alpha, as wl_shm ARGB8888 and macOS's BGRA8 premultiplied */
@@ -32,6 +32,7 @@ struct cw_win_remove { uint32_t id; };
 struct cw_win_focus { uint32_t id, focused; };                                    /* the guest's own focus changed */
 struct cw_configure { uint32_t id; int32_t w, h; };                               /* the compositor wants this size (points) */
 struct cw_close { uint32_t id; };
+struct cw_menus { uint32_t id, count, len; };                                     /* guest -> host: the names of the app's menus (File, Edit, ...; not the Apple menu), len bytes of UTF-8 after this struct, separated by newlines; menu number i here is item i + 1 of the menu bar for CW_MENU */
 struct cw_menu { uint32_t id, index; };                                           /* open the app's menu bar item number index (0 = Apple menu, 1 = the app's own menu, ...) */
 struct cw_ack { uint32_t id; };                                                   /* the host has taken (shown) a frame of this window: the guest sends the next one only after this (at most one frame in flight) */
 struct cw_fullscreen { uint32_t id, on; };                                        /* guest -> host: the app asked for full screen (green button, Ctrl+Cmd+F); the guest has put its window back, the host shows the tile full screen (xdg_toplevel_set_fullscreen) or back (on = 0) */

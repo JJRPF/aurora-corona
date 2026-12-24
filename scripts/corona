@@ -75,7 +75,7 @@ if m:
   fi
 }
 cmd_open() {
-  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--clipboard] [fps=N]"; exit 2; }
+  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--clipboard] [fps=N] [scale=1|2] [bar=auto|always|off]"; exit 2; }
   [ -n "$WAYLAND_DISPLAY" ] || { say "no WAYLAND_DISPLAY: run it inside the Wayland session whose tiles you want"; exit 1; }
   win_pid=; tun_pid=; agent_started=0; done_clean=0
   cleanup() {          # idempotent; stops only what this run started
@@ -86,12 +86,13 @@ cmd_open() {
     kill $(jobs -p) 2>/dev/null; rm -f $S/win.pid; true
   }
   trap 'cleanup; exit 130' INT TERM; trap cleanup EXIT
-  fps=60; clip=0; file=; scale=; while [ $# -gt 0 ]; do case $1 in fps=*) fps=${1#fps=};; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; esac; shift; done
+  fps=60; clip=0; file=; scale=; bar=${CORONA_BAR:-auto}; while [ $# -gt 0 ]; do case $1 in fps=*) fps=${1#fps=};; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; bar=*) bar=${1#bar=};; esac; shift; done
+  case $bar in auto|always|off) ;; *) say "bar must be auto, always or off"; exit 1;; esac
   case $scale in ""|1|2|3) ;; *) say "scale must be 1 or 2"; exit 1;; esac; display_arg
   started_vm=0; ensure_vm; ensure_helper
   if ! ss -ltn 2>/dev/null | grep -q ":$PORT "; then
     [ -x $root/window/host/corona-win ] || make -C $root/window/host >/dev/null || exit 1
-    CORONA_CLIPBOARD=$clip "$root/window/host/corona-win" $PORT >$S/win.log 2>&1 & win_pid=$!; echo $win_pid > $S/win.pid; nap 0.5
+    CORONA_BAR=$bar CORONA_CLIPBOARD=$clip "$root/window/host/corona-win" $PORT >$S/win.log 2>&1 & win_pid=$!; echo $win_pid > $S/win.pid; nap 0.5
     kill -0 $win_pid 2>/dev/null || { say "the host client did not start: $(tail -n 3 $S/win.log)"; exit 1; }
   fi
   if ! pgrep -F $S/tunnel.pid >/dev/null 2>&1; then

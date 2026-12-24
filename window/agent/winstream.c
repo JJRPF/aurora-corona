@@ -116,7 +116,7 @@ static int ax_resize(AXRef win, int lx, int ly, int w, int h, int *rw, int *rh) 
 static int corner_r = 16; static int sc = 1;   /* backing scale of the guest display: frame pixels per point (2 on a HiDPI desktop) */
 #define MAXTOP 8
 static unsigned long long total_sent; static int nosend_px;   /* nosend=1: measuring only, pixels are not sent */
-struct gw { int fs_sent, drag_cand, drag_ignore; unsigned long long fs_ns, fix_ns; int rw, rh, lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
+struct gw { char menus[1024]; unsigned long long menus_ns; int fs_sent, drag_cand, drag_ignore; unsigned long long fs_ns, fix_ns; int rw, rh, lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
 static unsigned long long acc_cap, acc_copy, acc_send, acc_caps, acc_sent;   /* ns spent per stage, for the perf line */
 static struct gw gws[MAXW]; static int ngw;
 static struct CGRect nullrect = { __builtin_inf(), __builtin_inf(), 0, 0 };
@@ -489,6 +489,19 @@ static void open_menu(struct gw *g, unsigned index) {
 	if (AXUIElementCopyAttributeValue(mb, kc, &kids) != 0 || !kids) return; CFIndex n = CFArrayGetCount(kids); if (n <= 0) return; if ((CFIndex)index >= n) index = (unsigned)n - 1;
 	int e = AXUIElementPerformAction(CFArrayGetValueAtIndex(kids, (CFIndex)index), ka); printf("menu: item %u of %ld pressed (error %d)\n", index, (long)n, e);
 }
+/* the names of the app's menus for the host's bar (public accessibility API): read about once a second per window, sent only when they change */
+static void send_menus(struct gw *g) {
+	if (g->is_popup || !g->added || now_ns() - g->menus_ns < 1200000000ull) return; g->menus_ns = now_ns();
+	AXRef app = AXUIElementCreateApplication(g->t.pid); if (!app) return;
+	CFTypeRef kb = CFStringCreateWithCString(0, "AXMenuBar", 0x08000100), kc = CFStringCreateWithCString(0, "AXChildren", 0x08000100), kt = CFStringCreateWithCString(0, "AXTitle", 0x08000100), mb = 0, kids = 0;
+	char buf[1024]; int len = 0, cnt = 0; buf[0] = 0;
+	if (AXUIElementCopyAttributeValue(app, kb, &mb) == 0 && mb && AXUIElementCopyAttributeValue(mb, kc, &kids) == 0 && kids) {
+		CFIndex n = CFArrayGetCount(kids);
+		for (CFIndex i = 1; i < n && cnt < 24; i++) { CFTypeRef v = 0; char t[96]; t[0] = 0; if (AXUIElementCopyAttributeValue(CFArrayGetValueAtIndex(kids, i), kt, &v) == 0 && v) CFStringGetCString(v, t, sizeof t, 0x08000100); int tl = (int)strlen(t); if (!tl || len + tl + 2 >= (int)sizeof buf) continue; memcpy(buf + len, t, (size_t)tl); len += tl; buf[len++] = '\n'; cnt++; }
+	}
+	buf[len] = 0; if (!strcmp(buf, g->menus)) return; memcpy(g->menus, buf, (size_t)len + 1);
+	struct cw_menus m = { (unsigned)g->t.id, (unsigned)cnt, (unsigned)len }; send_msg(CW_MENUS, &m, sizeof m, buf, (unsigned)len); printf("menus of window %d (%s): %d (%s)\n", g->t.id, g->t.owner, cnt, len ? buf : "none");
+}
 static void close_window(struct gw *g) {        /* the compositor's close button: press the window's own close button, as a click would */
 	if (!g->ax) { printf("window %d: no accessibility element, cannot close it\n", g->t.id); return; }
 	CFTypeRef kc = CFStringCreateWithCString(0, "AXCloseButton", 0x08000100), ka = CFStringCreateWithCString(0, "AXPress", 0x08000100), b = 0;
@@ -726,7 +739,7 @@ int main(int argc, char **argv) {
 	unsigned long long t0 = now_ns(), last_perf = t0;
 	while ((now_ns() - t0) / 1000000000ull < (unsigned long long)secs) {
 		unsigned long long ts = now_ns(); int alive = 0;
-		scan_windows(); fs_poll(); if (use_sck) sck_sync(); clip_poll();
+		scan_windows(); for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead) send_menus(&gws[k]); fs_poll(); if (use_sck) sck_sync(); clip_poll();
 		for (int i = 0; i < ngw; i++) { if (gws[i].dead) continue; if (!gws[i].is_popup) alive++; if (!(use_sck ? stream_sck(&gws[i]) : stream_one(&gws[i]))) goto done; }
 		if (!alive && app_name) {      /* an app can close a start-up window and open the real one: wait a little before ending */
 			if (!empty_since) empty_since = now_ns(); if (now_ns() - empty_since > (total_sent ? 4000000000ull : 60000000000ull)) { printf("every streamed window is gone\n"); break; }

@@ -50,6 +50,12 @@ if [ -z "$fail" ] && [ "$app" = TextEdit ]; then
   [ "$(tiles | wc -w)" -ge 2 ] || fail="the Fonts panel did not become a tile (tiles: $(tiles))"
   "$INJ" key +125 20 -125 >/dev/null 2>&1; sleep 2
 fi
+if [ -z "$fail" ] && [ "$app" = Safari ]; then
+  # the auto-hiding bar: shows when the pointer rests at the top edge, and the guest's own picture does not change because of it
+  b0=$(grep -a -c "bar of id=.* shown" ~/.cache/corona/win.log 2>/dev/null); "$INJ" move 600 300 >/dev/null 2>&1; sleep 1; "$INJ" move 600 14 >/dev/null 2>&1; sleep 0.3; "$INJ" move 601 13 >/dev/null 2>&1; sleep 1.5
+  b1=$(grep -a -c "bar of id=.* shown" ~/.cache/corona/win.log 2>/dev/null); [ "${b1:-0}" -gt "${b0:-0}" ] || fail="$fail; the bar did not show when the pointer rested at the top edge"
+  "$INJ" move 600 500 >/dev/null 2>&1; sleep 1
+fi
 if [ -z "$fail" ] && [ -n "$second" ]; then
   sleep 4; "$INJ" move 900 600 >/dev/null 2>&1; "$INJ" click 900 600 >/dev/null 2>&1; sleep 1; t1=$(date +%s.%N); "$INJ" key +125 49 -125 >/dev/null 2>&1
   for i in $(seq 40); do n=$(tiles | wc -w); [ "$n" -ge 2 ] && { t_second=$(echo "$(date +%s.%N) - $t1" | bc); break; }; sleep 0.5; done

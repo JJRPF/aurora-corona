@@ -8,8 +8,8 @@ xdg-shell-protocol.c: ; wayland-scanner private-code $(PROTO)/stable/xdg-shell/x
 xdg-shell-client-protocol.h: ; wayland-scanner client-header $(PROTO)/stable/xdg-shell/xdg-shell.xml $@
 viewporter-protocol.c: ; wayland-scanner private-code $(PROTO)/stable/viewporter/viewporter.xml $@
 viewporter-client-protocol.h: ; wayland-scanner client-header $(PROTO)/stable/viewporter/viewporter.xml $@
-corona-win: corona-win.c xdg-shell-protocol.c xdg-shell-client-protocol.h viewporter-protocol.c viewporter-client-protocol.h ../proto.h
-	$(CC) $(CFLAGS) -o $@ corona-win.c xdg-shell-protocol.c viewporter-protocol.c $(shell pkg-config --cflags --libs wayland-client)
+corona-win: corona-win.c xdg-shell-protocol.c xdg-shell-client-protocol.h viewporter-protocol.c viewporter-client-protocol.h ../proto.h bar.inc
+	$(CC) $(CFLAGS) -o $@ corona-win.c xdg-shell-protocol.c viewporter-protocol.c $(shell pkg-config --cflags --libs wayland-client cairo pangocairo)
 virtual-pointer-protocol.c: ../test/virtual-pointer.xml ; wayland-scanner private-code $< $@
 virtual-pointer-client-protocol.h: ../test/virtual-pointer.xml ; wayland-scanner client-header $< $@
 virtual-keyboard-protocol.c: ../test/virtual-keyboard.xml ; wayland-scanner private-code $< $@
