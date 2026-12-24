@@ -242,3 +242,23 @@ Honest estimate: a few hundred lines in the graphics core plus two or three buil
 **Not measured yet (do not read as results):** tearing and stale frames (the frame counter check), input-to-picture p50/p95 for typing and scrolling, the every-pixel-changing page, CPU, resizing, a dying peer, WebGL, memory after a stop. Known costs of this first version: the render thread **waits for the GPU** after each slot draw (`wait_until_completed`), ~2 ms a frame, to make the acquire point real; a fence the peer waits on would remove it. The guest here only presented ~10 frames a second (lock screen), so the load is untested.
 **Where a frame is finished:** the slot's draw is committed after the present's writes (the same rule as a swapchain draw) and waited for before the show; the compositor reads only the slot, never the guest's surface, so a guest frame cannot change under it; a slot is rewritten only after its release point. Tearing can then only come from a slot rewritten while shown, which the release forbids; this is the claim the counter check will test.
 **State:** `macos-nocopy` stopped and kept; original `macos` running with the installed release (sha256 unchanged) and `corona open Safari` works.
+
+## 14. Early test version: corona nocopy=on (2026-12-24, measured in a nested headless Hyprland, scale 2, 3024x1964@120; the host also had the user's apps running, load average about 3)
+
+Evidence: `window/test/evidence/nocopy/vm-measure.txt` (first full run, Reims ring12 build), `vm-measure-ring12b.txt` (second, after the watchdog and leaving the capture stream running),
+`vm-gpu-time-full-html.txt` (where the guest GPU time goes), `vm-ring-stamp.txt` (step 2: stamped=2938, torn=0, stale=0). `vm-measure.txt` was replaced: the first runs typed the URL as a search and the route had died (fixed in Reims 41fed5101, d857bd19f, 9fed1afdc).
+
+| change | what it showed | proves |
+|---|---|---|
+| ring of 3 → 5 slots, host 8 buffers, agent backs off after a refusal | small.html 58-60 different pictures/s, gaps p50 16.5 ms, p95 31 ms, longest 52 ms; no route flip-flop | bursts of frames no longer fill the ring |
+| Reims recovers alone after a late release (ring12) | one session: full.html 17-19/s, then small.html 60/s again, then typing 24 samples p50 40-75 ms, p95 103-133 ms | the route no longer dies |
+| host watchdog (no picture 3 s after input: back to frames, agent asked again after 2 s) | the window falls back by itself; not yet shown with a real silent stall | a stalled route can not hold input |
+| guest capture stream stopped while every window is on the ring | no change in presents (16-19/s); and the first input after a fall back waited about 1.9 s while it restarted | not worth it: removed. The 1.9 s outlier in the bursts was this (max after: 129 ms); one 1.87 s gap remains in steady scrolling, most likely scrolling at the end of the page where nothing changes (not confirmed) |
+| resolution scale 1 vs 2, quarter-size window | presents 26/s vs 15-18/s; quarter window 21/s | guest GPU time per frame is mostly a fixed cost (30-40 ms at full.html), not copy (2 ms) |
+
+Results (ring12b, one session): full.html 17 pictures/s (gaps p50 57 ms, p95 92 ms), small.html 60/s (p50 16.6, p95 31, longest 52 ms), typing p50 75 / p95 133 ms, scrolling bursts p50 49 / p95 118 ms, steady scrolling 17-21 pictures/s with p50 gap 49 ms.
+Native Chromium on full.html in the same session showed page fps 58: the 60 fps goal is not reached for full-window animations; small changes reach it.
+Checks done: resize, popup/menu fall back to frames and return, second window (two tiles, both on the ring, each its own rectangle), Cmd+Tab/tab overview without an extra window, fullscreen by key and by Hyprland (works; the picture stays the Mac window's size), WebGL clear colour, video (30 pictures/s, no sound), client killed and reopened (ring resumes), Ctrl-C (no process left, exit 130), `corona stop` (no process, socket removed),
+swap both ways (nocopy → plain: `macos` on the installed Reims, Safari shown; plain → nocopy). Cold start to first ring picture: 75, 52, 51 s; VM already running: 39 (first), 9, 9 s.
+Not verified: window drag with a real mouse (the synthetic drag did not move the tile), the 6 GB guest, the user's real session (never opened by me).
+Memory: guest 8 GB, VM process about 10.7 GB resident; `corona open` refuses below about 11000 MB available.

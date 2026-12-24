@@ -1,0 +1,22 @@
+[17:13:47] measure GH-11 2026-12-24, nested Hyprland, probe on; scale 2 3024x1964@120
+[17:13:53] === route: no-copy (new) ===
+  every pixel changing (full.html), 20 s: CPU of one core over 20 s (qemu with Reims window, corona-win, nested Hyprland): 205% 6% 2% 
+    input -> first changed picture: NO SAMPLES
+    ring: pictures that differ per second, median 17.0, max 17.5 (2 s samples: 10)
+    gaps between different pictures (per 2 s): median of p50 57.1 ms, worst p95 92.2 ms, longest of all 99.4 ms (2 s samples: 10)
+  a 300x300 square changing (small.html), 20 s: CPU of one core over 20 s (qemu with Reims window, corona-win, nested Hyprland): 250% 25% 8% 
+    input -> first changed picture: NO SAMPLES
+    ring: pictures that differ per second, median 60.0, max 60.5 (2 s samples: 10)
+    gaps between different pictures (per 2 s): median of p50 16.6 ms, worst p95 31.3 ms, longest of all 52.4 ms (2 s samples: 10)
+  typing in the address bar (24 keys, 450 ms apart): CPU of one core over 22 s (qemu with Reims window, corona-win, nested Hyprland): 160% 4% 2% 
+    input -> first changed picture: n=24  p50 75 ms  p95 133 ms  min 13  max 181
+    ring: pictures that differ per second, median 8.5, max 9.0 (2 s samples: 11)
+    gaps between different pictures (per 2 s): median of p50 115.9 ms, worst p95 403.0 ms, longest of all 403.0 ms (2 s samples: 11)
+  scrolling a text page (15 events, 16 ms apart, 12 bursts): CPU of one core over 23 s (qemu with Reims window, corona-win, nested Hyprland): 77% 2% 1% 
+    input -> first changed picture: n=44  p50 49 ms  p95 118 ms  min 17  max 129
+    ring: pictures that differ per second, median 3.5, max 3.5 (2 s samples: 12)
+    gaps between different pictures (per 2 s): median of p50 49.1 ms, worst p95 3361.2 ms, longest of all 3361.2 ms (2 s samples: 12)
+  steady scrolling (120 wheel events 16 ms apart, 5 times each way): CPU of one core over 23 s (qemu with Reims window, corona-win, nested Hyprland): 170% 10% 4% 
+    input -> first changed picture: n=362  p50 44 ms  p95 75 ms  min 10  max 1867
+    ring: pictures that differ per second, median 17.0, max 21.0 (2 s samples: 12)
+    gaps between different pictures (per 2 s): median of p50 48.6 ms, worst p95 1869.0 ms, longest of all 1869.0 ms (2 s samples: 12)

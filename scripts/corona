@@ -44,14 +44,14 @@ nocopy_qemu() {
 
 ensure_vm() {
   if ! vm_running; then
-    avail=$(free -g | awk '/^Mem:/{print $7}'); [ "${avail:-0}" -ge 10 ] || { say "only ${avail}G memory available, the VM needs 10G: not starting"; exit 1; }
+    # the other VM first (one macOS VM at a time): its memory counts as used until it is down
+    if [ $nocopy = 1 ]; then vm_running macos && stop_vm macos 2222; else vm_running $NCVM && stop_vm $NCVM $NCPORT; fi
+    avail=$(free -g | awk '/^Mem:/{print $7}'); availm=$(free -m | awk '/^Mem:/{print $7}'); [ "${availm:-0}" -ge 11000 ] || { say "not starting: ${availm} MB of memory available, the macOS VM needs about 11000 MB (8 GB for the guest, about 10.7 GB held by the VM process when it runs). Close some apps (browsers, OrcaSlicer ...) and try again; nothing was started or changed."; exit 1; }
     if [ $nocopy = 1 ]; then
-      vm_running macos && stop_vm macos 2222
       nocopy_qemu; hide_reims; rm -f $NCSOCK      # Reims makes the socket when it starts
       say "starting the VM $VM with the changed Reims (8 GB, 4 CPUs, no-copy)"
       WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} REIMS_VGPU_WINDOW_EXPORT=$NCSOCK REIMS_CTL_QEMU=$q reims_env start $VM >/dev/null || exit 1; started_vm=1
     else
-      vm_running $NCVM && stop_vm $NCVM $NCPORT
       say "starting the VM (8 GB, 4 CPUs)"; reims_env start macos --headless >/dev/null || exit 1; started_vm=1
     fi
   fi

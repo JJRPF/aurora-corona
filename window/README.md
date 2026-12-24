@@ -18,6 +18,10 @@ workspace (a runtime window rule, gone when Hyprland reloads its config) and nev
 **The way back:** `scripts/corona stop` (stops the VM too), then plain `scripts/corona open Safari` as before. To drop only the new route while it runs (the windows
 keep working with copied frames): `touch ~/.cache/corona/nocopy.off` (and `rm` it to switch it on again). Ctrl-C in the terminal stops the helper; the VM keeps running until `scripts/corona stop`.
 
+Memory: the VM is given 8 GB (4 CPUs); measured, the VM process holds about 10.7 GB of your RAM while it runs (guest memory plus the GPU side).
+`corona open` refuses to start when less than about 11 GB is available ("not starting: ... MB available") and starts nothing. Close big apps first, and stop the VM
+(`scripts/corona stop`) when you are done. Not yet tried: a 6 GB guest.
+
 Times (measured, this host): VM off to window about 50 to 75 s, VM already running about 5 s.
 
 **Known problems** (what to expect, none loses input):
