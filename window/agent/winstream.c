@@ -7,7 +7,7 @@
 typedef unsigned long size_t; typedef long ssize_t; typedef long CFIndex; typedef const void *CFTypeRef; typedef unsigned char Boolean;
 #include "../proto.h"
 extern int printf(const char *, ...); extern int strcmp(const char *, const char *); extern size_t strlen(const char *);
-extern void *memcpy(void *, const void *, size_t); extern int memcmp(const void *, const void *, size_t); extern void *memset(void *, int, size_t); extern int fflush(void *);
+extern void *memcpy(void *, const void *, size_t); extern int memcmp(const void *, const void *, size_t); extern void *memset(void *, int, size_t); extern char *strncpy(char *, const char *, size_t); extern int fflush(void *);
 #define printf(...) (printf(__VA_ARGS__), fflush(0))
 extern void *malloc(size_t); extern void free(void *); extern int atoi(const char *);
 extern void *dlopen(const char *, int); extern void *dlsym(void *, const char *);
@@ -59,7 +59,7 @@ static int find_window(const char *want, struct target *t) {
 	CFRelease(list); return found;
 }
 
-static AXRef find_ax_window(int pid, const struct target *t) {
+static AXRef find_ax_window(int pid, const struct target *t, int strict) {
 	AXRef app = AXUIElementCreateApplication(pid); if (!app) return 0;
 	CFTypeRef kw = CFStringCreateWithCString(0, "AXWindows", 0x08000100), kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100), ks = CFStringCreateWithCString(0, "AXSize", 0x08000100);
 	CFTypeRef arr = 0; if (AXUIElementCopyAttributeValue(app, kw, &arr) != 0 || !arr) return 0;
@@ -70,14 +70,14 @@ static AXRef find_ax_window(int pid, const struct target *t) {
 		if (AXUIElementCopyAttributeValue(w, ks, &sv) == 0 && sv) AXValueGetValue(sv, 2, &sz);
 		double dx = p.x - t->x, dy = p.y - t->y, dw = sz.x - t->w, dh = sz.y - t->h;
 		if (dx < 3 && dx > -3 && dy < 3 && dy > -3 && dw < 3 && dw > -3 && dh < 3 && dh > -3) { best = w; break; }
-		if (!best) best = w;
+		if (!best && !strict) best = w;
 	}
 	return best;
 }
 /* set the window to w x h points (position kept near the top left so it fits), return what the app really has */
-static int ax_resize(AXRef win, int slot, int w, int h, int *rw, int *rh) {
+static int ax_resize(AXRef win, int lx, int ly, int w, int h, int *rw, int *rh) {
 	CFTypeRef kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100), ks = CFStringCreateWithCString(0, "AXSize", 0x08000100);
-	struct pt pos = { slot * 960.0, 30 }  /* slots side by side so no window is fully hidden: macOS gives no image of an occluded window */, sz = { (double)w, (double)h };
+	struct pt pos = { (double)lx, (double)ly }  /* windows are laid out side by side (relayout): the capture of a window needs it unoccluded */, sz = { (double)w, (double)h };
 	int e1 = AXUIElementSetAttributeValue(win, kp, AXValueCreate(1, &pos)); int e2 = AXUIElementSetAttributeValue(win, ks, AXValueCreate(2, &sz));
 	usleep(80000); CFTypeRef sv = 0; struct pt got = { (double)w, (double)h };
 	if (AXUIElementCopyAttributeValue(win, ks, &sv) == 0 && sv) AXValueGetValue(sv, 2, &got);
@@ -87,8 +87,9 @@ static int ax_resize(AXRef win, int slot, int w, int h, int *rw, int *rh) {
 /* One process streams all windows: two processes capturing at the same time stall each other in the system's capture proxy
  * (measured: the second one blocks inside CGWindowListCreateImage), so there is one capture loop for every window. */
 #define MAXW 16
+static int corner_r = 16;
 #define MAXTOP 8
-struct gw { int ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
+struct gw { int lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
 static unsigned long long acc_cap, acc_copy, acc_send, acc_caps, acc_sent;   /* ns spent per stage, for the perf line */
 static struct gw gws[MAXW]; static int ngw;
 static struct CGRect nullrect = { __builtin_inf(), __builtin_inf(), 0, 0 };
@@ -101,6 +102,11 @@ static int emit(struct gw *g, const unsigned char *src, int w, int h, int bpr, u
 		uint8_t *cur = g->cur, *prev = g->prev;
 		for (int y = 0; y < h; y++) memcpy(cur + (size_t)y * w * 4, src + (size_t)y * bpr, (size_t)w * 4);
 		if ((bi & 31) != 2) for (int i = 3; i < w * h * 4; i += 4) cur[i] = 255;       /* no premultiplied alpha: treat as opaque */
+		{ int R = g->is_popup ? (corner_r * 3 / 4) : corner_r; if (R > 0 && w > 2 * R && h > 2 * R)         /* round the corners: the capture holds the desktop there, the window itself is transparent */
+			for (int cy = 0; cy < R; cy++) for (int cx = 0; cx < R; cx++) {
+				float dx = R - cx - 0.5f, dy = R - cy - 0.5f, d = __builtin_sqrtf(dx * dx + dy * dy), a = (float)R - d + 0.5f; if (a >= 1.0f) continue; if (a < 0) a = 0;
+				int xs[2] = { cx, w - 1 - cx }, ys[2] = { cy, h - 1 - cy };
+				for (int q = 0; q < 4; q++) { uint8_t *p = cur + ((size_t)ys[q >> 1] * w + xs[q & 1]) * 4; for (int c = 0; c < 4; c++) p[c] = (uint8_t)(p[c] * a); } } }
 		if (!g->added) {
 			struct cw_win_add a = { (unsigned)t->id, g->is_popup ? CW_KIND_POPUP : CW_KIND_TOPLEVEL, (unsigned)g->parent, w, h, 1000, 0, 0, 0, 0, g->px, g->py, (uint16_t)strlen(t->owner), (uint16_t)strlen(t->name) };
 			char x[256]; memcpy(x, t->owner, a.applen); memcpy(x + a.applen, t->name, a.titlelen); send_msg(CW_WIN_ADD, &a, sizeof a, x, a.applen + a.titlelen); g->added = 1;
@@ -152,7 +158,7 @@ static int buttons_down;                /* bit 0 left, 1 right, 2 other */
 static int last_x, last_y, clicks; static unsigned long long last_click_ns; static int last_click_x, last_click_y, last_click_btn;
 static void post(CFTypeRef ev) { if (ev) { CGEventPost(0 /* HID event tap */, ev); CFRelease(ev); } }
 static void refresh_origin(struct gw *g) {      /* where the window really is: its own content (0,0) */
-	if (!g->ax) return; CFTypeRef kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100), pv = 0; struct pt p = { g->slot * 960.0, 30 };
+	if (!g->ax) return; CFTypeRef kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100), pv = 0; struct pt p = { (double)g->lx, (double)g->ly };
 	if (AXUIElementCopyAttributeValue(g->ax, kp, &pv) == 0 && pv) AXValueGetValue(pv, 1, &p); g->ox = (int)p.x; g->oy = (int)p.y; g->pos_ns = now_ns();
 }
 static void raise_window(struct gw *g) {
@@ -194,7 +200,7 @@ static CFTypeRef (*CMSampleBufferGetImageBuffer)(CFTypeRef); static int (*CVPixe
 static void *(*CVPixelBufferGetBaseAddress)(CFTypeRef); static size_t (*CVPixelBufferGetBytesPerRow)(CFTypeRef), (*CVPixelBufferGetWidth)(CFTypeRef), (*CVPixelBufferGetHeight)(CFTypeRef);
 static int (*CFRunLoopRunInMode)(CFTypeRef, double, unsigned char); static CFTypeRef kRunLoopMode;
 int pipe(int *);
-static int use_display, count_only, use_sck, g_fps = 5, wake[2], wake_pending; static unsigned long long acc_cb_ns, acc_cb_n;
+static const char *app_name; static int use_sck = 1, g_fps = 5, wake[2], wake_pending; static unsigned long long acc_cb_ns, acc_cb_n;
 struct cmtime { long long value; int timescale; unsigned flags; long long epoch; };
 struct blk { void *isa; int flags, reserved; void *invoke; void *desc; };
 static struct { unsigned long reserved, size; } bdesc = { 0, sizeof(struct blk) };
@@ -218,28 +224,31 @@ static void publish(struct gw *g, const unsigned char *base, int bpr, int x0, in
 	for (int y = 0; y < h; y++) memcpy(g->sbuf + (size_t)y * w * 4, base + (size_t)(y0 + y) * bpr + (size_t)x0 * 4, (size_t)w * 4);
 	g->sw = w; g->sh = h; g->sfresh = 1; __atomic_store_n(&g->slock, 0, __ATOMIC_RELEASE);
 }
-static unsigned long long disp_seq;
-/* runs on SCK's queue: cut the new frame into the windows' hand-over buffers and wake the main loop */
+static int excl_mode = 1, noshadow, noexcl = 1; static id top_stream, pop_stream; static unsigned long long disp_seq[2];
+/* runs on SCK's queue: cut the new frame into the windows' hand-over buffers and wake the main loop.
+ * Two streams of the whole display, each with a filter that INCLUDES only certain windows: the top-level windows (and their sheets),
+ * and the popups. So other windows (notification banners, other apps) never show, areas outside a window's shape are transparent
+ * (rounded corners), and a menu keeps its own alpha instead of showing the window it covers. */
 static void out_cb(id self, SEL cmd, id stream, CFTypeRef sb, long type) {
 	(void)self; (void)cmd; if (type != 0 || !sb) return; unsigned long long a = now_ns();
-	struct gw *g = 0; for (int i = 0; i < ngw; i++) if (gws[i].stream == stream) g = &gws[i]; if (!g) return;
-	unsigned long long my = use_display ? __atomic_add_fetch(&disp_seq, 1, __ATOMIC_RELAXED) : __atomic_add_fetch(&g->seq, 1, __ATOMIC_RELAXED);
+	int which = stream == pop_stream ? 1 : stream == top_stream ? 0 : -1; if (which < 0) return;
+	unsigned long long my = __atomic_add_fetch(&disp_seq[which], 1, __ATOMIC_RELAXED);
 	CFTypeRef pb = CMSampleBufferGetImageBuffer(sb); if (!pb) return;       /* idle frames carry no image */
-	if (count_only) { __atomic_fetch_add(&acc_cb_n, 1, __ATOMIC_RELAXED); return; }       /* how fast does SCK deliver when nobody reads the pixels? */
 	unsigned long long l0 = now_ns(); CVPixelBufferLockBaseAddress(pb, 1); unsigned long long l1 = now_ns();
 	int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb), bpr = (int)CVPixelBufferGetBytesPerRow(pb); const unsigned char *base = CVPixelBufferGetBaseAddress(pb);
 	if (base && w > 0 && h > 0) {
-		if (use_display) { for (int i = 0; i < ngw; i++) { struct gw *k = &gws[i]; if (k->dead || !k->added_ok) continue;
-				int x0 = k->ox < 0 ? 0 : k->ox, y0 = k->oy < 0 ? 0 : k->oy, cw = k->cw, ch = k->ch; if (x0 + cw > w) cw = w - x0; if (y0 + ch > h) ch = h - y0; publish(k, base, bpr, x0, y0, cw, ch, my); } }
-		else publish(g, base, bpr, 0, 0, w, h, my);
-		static int dbg; if (dbg++ % 40 == 5) printf("dbg: lock %.1f ms (%dx%d)\n", (l1 - l0) / 1e6, w, h);
+		for (int i = 0; i < MAXW; i++) { struct gw *k = &gws[i]; if (k->dead || !k->added_ok || (!excl_mode && k->is_popup != which)) continue;
+			int x0 = k->ox < 0 ? 0 : k->ox, y0 = k->oy < 0 ? 0 : k->oy, cw = k->cw, ch = k->ch; if (x0 + cw > w) cw = w - x0; if (y0 + ch > h) ch = h - y0; publish(k, base, bpr, x0, y0, cw, ch, my); }
+		static int dbg; if (dbg++ % 200 == 5) printf("dbg: stream %d lock %.1f ms (%dx%d)\n", which, (l1 - l0) / 1e6, w, h);
 		if (!__atomic_exchange_n(&wake_pending, 1, __ATOMIC_ACQ_REL)) write(wake[1], "x", 1);
 	}
 	CVPixelBufferUnlockBaseAddress(pb, 1); __atomic_fetch_add(&acc_cb_ns, now_ns() - a, __ATOMIC_RELAXED); __atomic_fetch_add(&acc_cb_n, 1, __ATOMIC_RELAXED);
 }
-static id make_config(int w, int h, int fps) {
+static int disp_w = 1920, disp_h = 1080;
+static id make_config(int fps) {
 	id conf = m0(m0(objc_getClass("SCStreamConfiguration"), "alloc"), "init");
-	mu(conf, "setWidth:", (unsigned long)w); mu(conf, "setHeight:", (unsigned long)h); mu(conf, "setPixelFormat:", 0x42475241 /* 'BGRA' */); mu(conf, "setShowsCursor:", 0); mu(conf, "setQueueDepth:", 8);
+	mu(conf, "setWidth:", (unsigned long)disp_w); mu(conf, "setHeight:", (unsigned long)disp_h); mu(conf, "setPixelFormat:", 0x42475241 /* 'BGRA' */); mu(conf, "setShowsCursor:", 0); mu(conf, "setQueueDepth:", 8);
+	if (noshadow && ((char (*)(id, SEL, SEL))objc_msgSend_p)(conf, sel_registerName("respondsToSelector:"), sel_registerName("setIgnoreShadowsDisplay:"))) mu(conf, "setIgnoreShadowsDisplay:", 1);
 	struct cmtime iv = { 1, fps, 1, 0 }; ((void (*)(id, SEL, struct cmtime))objc_msgSend_p)(conf, sel_registerName("setMinimumFrameInterval:"), iv);
 	return conf;
 }
@@ -253,37 +262,57 @@ static int sck_init(void) {
 	if (!objc_msgSend_p || !objc_getClass("SCStream") || !dispatch_queue_create || !CMSampleBufferGetImageBuffer || !CVPixelBufferGetBaseAddress) { printf("sck: missing entry points\n"); return 0; }
 	if (pipe(wake) != 0) return 0;
 	id cls = objc_allocateClassPair(objc_getClass("NSObject"), "CoronaOut", 0); class_addMethod(cls, sel_registerName("stream:didOutputSampleBuffer:ofType:"), (void *)out_cb, "v@:@@q");
-	void *proto = objc_getProtocol("SCStreamOutput"); if (proto) class_addProtocol(cls, proto); else printf("sck: protocol SCStreamOutput not found (continuing)\n");
-	objc_registerClassPair(cls); out_obj = m0(m0(cls, "alloc"), "init"); { void *conc = dlsym((void *)-2, "_dispatch_queue_attr_concurrent"); out_queue = dispatch_queue_create("corona.sck", conc); printf("sck: callback queue is %s\n", conc ? "concurrent" : "serial"); }
-	sem_done = dispatch_semaphore_create(0);
-	((void (*)(id, SEL, char, char, void *))objc_msgSend_p)(objc_getClass("SCShareableContent"), sel_registerName("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"), 0, 0, mkblock((void *)content_done));
-	for (int i = 0; i < 200; i++) { CFRunLoopRunInMode(kRunLoopMode, 0.05, 0); if (dispatch_semaphore_wait(sem_done, 0) == 0) break; }   /* DISPATCH_TIME_NOW: just test it */
-	if (!g_content) { printf("sck: no shareable content: %s\n", errtext(g_err)); return 0; }
-	return 1;
+	void *proto = objc_getProtocol("SCStreamOutput"); if (proto) class_addProtocol(cls, proto);
+	objc_registerClassPair(cls); out_obj = m0(m0(cls, "alloc"), "init"); { void *conc = dlsym((void *)-2, "_dispatch_queue_attr_concurrent"); out_queue = dispatch_queue_create("corona.sck", conc); }
+	sem_done = dispatch_semaphore_create(0); return 1;
 }
-static int sck_start(struct gw *g, int fps) {
-	id wins = m0(g_content, "windows"); unsigned long n = mcount(wins, "count"); id win = 0;
-	for (unsigned long i = 0; i < n; i++) { id w = ((id (*)(id, SEL, unsigned long))objc_msgSend_p)(wins, sel_registerName("objectAtIndex:"), i);
-		if (((unsigned (*)(id, SEL))objc_msgSend_p)(w, sel_registerName("windowID")) == (unsigned)g->t.id) win = w; }
-	if (!win) { printf("window %d: sck does not list it (%lu windows)\n", g->t.id, n); return 0; }
-	id filter; int cw = (int)g->t.w, ch = (int)g->t.h;
-	if (use_display) { id ds = m0(g_content, "displays"); id d0 = ((id (*)(id, SEL, unsigned long))objc_msgSend_p)(ds, sel_registerName("objectAtIndex:"), 0);
-		cw = (int)mcount(d0, "width"); ch = (int)mcount(d0, "height"); printf("sck: capturing the whole display %dx%d\n", cw, ch);
-		filter = ((id (*)(id, SEL, id, id))objc_msgSend_p)(m0(objc_getClass("SCContentFilter"), "alloc"), sel_registerName("initWithDisplay:excludingWindows:"), d0, m0(objc_getClass("NSArray"), "array")); }
-	else filter = m1(m0(objc_getClass("SCContentFilter"), "alloc"), "initWithDesktopIndependentWindow:", win);
-	g->sconf = make_config(cw, ch, fps);
-	id stream = ((id (*)(id, SEL, id, id, id))objc_msgSend_p)(m0(objc_getClass("SCStream"), "alloc"), sel_registerName("initWithFilter:configuration:delegate:"), filter, g->sconf, 0);
-	id err = 0; g->stream = stream;
-	int ok = ((int (*)(id, SEL, id, long, id, id *))objc_msgSend_p)(stream, sel_registerName("addStreamOutput:type:sampleHandlerQueue:error:"), out_obj, 0, out_queue, &err);
-	if (!ok) { printf("window %d: sck addStreamOutput failed: %s\n", g->t.id, errtext(err)); g->stream = 0; return 0; }
-	g_err = 0; ((void (*)(id, SEL, void *))objc_msgSend_p)(stream, sel_registerName("startCaptureWithCompletionHandler:"), mkblock((void *)start_done));
-	for (int i = 0; i < 100; i++) { CFRunLoopRunInMode(kRunLoopMode, 0.05, 0); if (dispatch_semaphore_wait(sem_done, 0) == 0) break; }
-	if (g_err) { printf("window %d: sck start failed: %s\n", g->t.id, errtext(g_err)); g->stream = 0; return 0; }
-	printf("window %d: ScreenCaptureKit stream started at up to %d fps\n", g->t.id, fps); return 1;
+static int wait_sem(int ms) { for (int i = 0; i < ms / 20; i++) { CFRunLoopRunInMode(kRunLoopMode, 0.02, 0); if (dispatch_semaphore_wait(sem_done, 0) == 0) return 1; } return 0; }
+static int fetch_content(void) {        /* the system's current list of windows and displays (needed to name windows to the filter) */
+	g_content = 0; g_err = 0; while (dispatch_semaphore_wait(sem_done, 0) == 0) { }
+	((void (*)(id, SEL, char, char, void *))objc_msgSend_p)(objc_getClass("SCShareableContent"), sel_registerName("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"), 0, 1, mkblock((void *)content_done));
+	if (!wait_sem(4000) || !g_content) { printf("sck: no shareable content: %s\n", errtext(g_err)); return 0; } return 1;
 }
-static void sck_resize(struct gw *g, int w, int h) { int fps = g_fps;          /* the window got a new size: tell the stream */
-	if (!g->stream) return; id conf = make_config(w, h, fps); g->sconf = conf;
-	((void (*)(id, SEL, id, void *))objc_msgSend_p)(g->stream, sel_registerName("updateConfiguration:completionHandler:"), conf, mkblock((void *)start_done));
+static id filter_for(const int *ids, int n) {
+	if (excl_mode) {        /* everything on the display except windows that are not ours: a display capture, which is the fast path */
+		id arr = m0(m0(objc_getClass("NSMutableArray"), "alloc"), "init"), wins = m0(g_content, "windows"); unsigned long cnt = mcount(wins, "count");
+		for (unsigned long i = 0; i < cnt; i++) { id w = ((id (*)(id, SEL, unsigned long))objc_msgSend_p)(wins, sel_registerName("objectAtIndex:"), i); unsigned wid = ((unsigned (*)(id, SEL))objc_msgSend_p)(w, sel_registerName("windowID")); int ours = 0; for (int k = 0; k < n; k++) if ((unsigned)ids[k] == wid) ours = 1;
+			if (!noexcl && !ours && ((long (*)(id, SEL))objc_msgSend_p)(w, sel_registerName("windowLayer")) > 0) m1(arr, "addObject:", w); }
+		id ds = m0(g_content, "displays"), d0 = ((id (*)(id, SEL, unsigned long))objc_msgSend_p)(ds, sel_registerName("objectAtIndex:"), 0); disp_w = (int)mcount(d0, "width"); disp_h = (int)mcount(d0, "height");
+		return ((id (*)(id, SEL, id, id))objc_msgSend_p)(m0(objc_getClass("SCContentFilter"), "alloc"), sel_registerName("initWithDisplay:excludingWindows:"), d0, arr); }
+	id arr = m0(m0(objc_getClass("NSMutableArray"), "alloc"), "init"), wins = m0(g_content, "windows"); unsigned long cnt = mcount(wins, "count");
+	for (int k = 0; k < n; k++) for (unsigned long i = 0; i < cnt; i++) { id w = ((id (*)(id, SEL, unsigned long))objc_msgSend_p)(wins, sel_registerName("objectAtIndex:"), i);
+		if (((unsigned (*)(id, SEL))objc_msgSend_p)(w, sel_registerName("windowID")) == (unsigned)ids[k]) { m1(arr, "addObject:", w); break; } }
+	if (!mcount(arr, "count")) return 0;
+	id ds = m0(g_content, "displays"), d0 = ((id (*)(id, SEL, unsigned long))objc_msgSend_p)(ds, sel_registerName("objectAtIndex:"), 0);
+	disp_w = (int)mcount(d0, "width"); disp_h = (int)mcount(d0, "height");
+	return ((id (*)(id, SEL, id, id))objc_msgSend_p)(m0(objc_getClass("SCContentFilter"), "alloc"), sel_registerName("initWithDisplay:includingWindows:"), d0, arr);
+}
+static void stop_stream(id *st) { if (!*st) return; id old = *st; *st = 0; g_err = 0; ((void (*)(id, SEL, void *))objc_msgSend_p)(old, sel_registerName("stopCaptureWithCompletionHandler:"), mkblock((void *)start_done)); wait_sem(2000); }
+/* make the stream show exactly these windows: start it, or change its filter */
+static int apply_filter(id *st, const int *ids, int n) {
+	if (n == 0) { stop_stream(st); return 1; }
+	if (!fetch_content()) return 0; id f = filter_for(ids, n); if (!f) { printf("sck: none of the %d windows is known to ScreenCaptureKit yet\n", n); return 0; }
+	if (*st) { g_err = 0; ((void (*)(id, SEL, id, void *))objc_msgSend_p)(*st, sel_registerName("updateContentFilter:completionHandler:"), f, mkblock((void *)start_done)); wait_sem(2000); if (g_err) { printf("sck: filter update failed: %s\n", errtext(g_err)); return 0; } return 1; }
+	id stream = ((id (*)(id, SEL, id, id, id))objc_msgSend_p)(m0(objc_getClass("SCStream"), "alloc"), sel_registerName("initWithFilter:configuration:delegate:"), f, make_config(g_fps), 0), err = 0;
+	if (!((int (*)(id, SEL, id, long, id, id *))objc_msgSend_p)(stream, sel_registerName("addStreamOutput:type:sampleHandlerQueue:error:"), out_obj, 0, out_queue, &err)) { printf("sck: addStreamOutput failed: %s\n", errtext(err)); return 0; }
+	*st = stream; g_err = 0; ((void (*)(id, SEL, void *))objc_msgSend_p)(stream, sel_registerName("startCaptureWithCompletionHandler:"), mkblock((void *)start_done)); wait_sem(4000);
+	if (g_err) { printf("sck: start failed: %s\n", errtext(g_err)); *st = 0; return 0; } return 1;
+}
+static unsigned long long sig_applied[2] = { 0, 0 }, next_try[2];
+static unsigned long long sig_of(const int *ids, int n) { unsigned long long h = 1469598103934665603ull ^ (unsigned)n; for (int i = 0; i < n; i++) h = (h ^ (unsigned)ids[i]) * 1099511628211ull; return h ? h : 1; }
+static int sheet_id[8], nsheet;
+/* when the set of windows we show changed (a window or a popup came or went), tell both streams */
+static void sck_sync(void) {
+	if (noexcl) {           /* default: one plain display stream (any window filter halves the frame rate, measured) */
+		if (!top_stream && now_ns() >= next_try[0]) { int dummy = 0; unsigned long long a = now_ns(); if (apply_filter(&top_stream, &dummy, 1)) printf("sck: display stream started (%llu ms)\n", (now_ns() - a) / 1000000); else next_try[0] = now_ns() + 1000000000ull; }
+		return; }
+	int tid[MAXTOP + 8], nt = 0, pid[MAXW], np = 0;
+	for (int i = 0; i < MAXW; i++) { struct gw *g = &gws[i]; if (g->dead || !g->added_ok) continue; if (g->is_popup) pid[np++] = g->t.id; else if (nt < MAXTOP) tid[nt++] = g->t.id; }
+	for (int i = 0; i < nsheet && nt < MAXTOP + 8; i++) tid[nt++] = sheet_id[i];
+	if (excl_mode) { for (int i = 0; i < np && nt < MAXTOP + 8; i++) tid[nt++] = pid[i]; np = 0; }
+	unsigned long long st = nt ? sig_of(tid, nt) : 0, sp = np ? sig_of(pid, np) : 0;
+	if (st != sig_applied[0] && now_ns() >= next_try[0]) { unsigned long long a = now_ns(); if (apply_filter(&top_stream, tid, nt)) sig_applied[0] = st; else { sig_applied[0] = 0; next_try[0] = now_ns() + 1000000000ull; } printf("sck: window stream now shows %d windows (%llu ms)\n", nt, (now_ns() - a) / 1000000); }
+	if (sp != sig_applied[1] && now_ns() >= next_try[1]) { unsigned long long a = now_ns(); if (apply_filter(&pop_stream, pid, np)) sig_applied[1] = sp; else { sig_applied[1] = 0; next_try[1] = now_ns() + 500000000ull; } printf("sck: popup stream now shows %d windows (%llu ms)\n", np, (now_ns() - a) / 1000000); }
 }
 static int stream_sck(struct gw *g) {
 	int got = 0; while (__atomic_exchange_n(&g->slock, 1, __ATOMIC_ACQUIRE)) { }
@@ -292,6 +321,43 @@ static int stream_sck(struct gw *g) {
 	unsigned long long tb0 = now_ns(); acc_caps++; return emit(g, g->mbuf, g->mw, g->mh, g->mw * 4, 2, tb0);
 }
 
+
+/* Where each window sits on the guest screen. A window's capture needs it unoccluded and on the screen, so the windows are packed
+ * side by side (first fit, biggest first, free space split in two): the host's tiles together cover at most the output, which is as
+ * big as the guest screen, so tiles normally fit. If they do not, a window overlaps another and its capture is partly wrong. */
+struct fr { int x, y, w, h; };
+static void relayout(void) {
+	struct fr f[40]; int nf = 1; f[0] = (struct fr){ 0, 30, disp_w, disp_h - 30 };
+	int order[MAXTOP], n = 0; for (int i = 0; i < MAXTOP; i++) if (!gws[i].dead && !gws[i].is_popup && gws[i].cw > 0) order[n++] = i;
+	for (int a = 1; a < n; a++) for (int b = a; b > 0 && gws[order[b]].cw * gws[order[b]].ch > gws[order[b - 1]].cw * gws[order[b - 1]].ch; b--) { int t = order[b]; order[b] = order[b - 1]; order[b - 1] = t; }
+	for (int k = 0; k < n; k++) {
+		struct gw *g = &gws[order[k]]; int best = -1, x = 0, y = 30;
+		for (int j = 0; j < nf; j++) if (f[j].w >= g->cw && f[j].h >= g->ch && (best < 0 || f[j].w * f[j].h < f[best].w * f[best].h)) best = j;
+		if (best < 0) printf("window %d (%dx%d): no free space on the guest screen, it overlaps another window\n", g->t.id, g->cw, g->ch);
+		else { x = f[best].x; y = f[best].y; struct fr r = { x + g->cw, y, f[best].w - g->cw, g->ch }, b = { x, y + g->ch, f[best].w, f[best].h - g->ch };
+			if (b.h > 0) f[best] = b; else f[best] = f[--nf]; if (r.w > 0 && nf < 40) f[nf++] = r; }
+		g->lx = x; g->ly = y;
+		if (g->ax && (g->ox != x || g->oy != y)) { CFTypeRef kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100); struct pt pos = { (double)x, (double)y }; AXUIElementSetAttributeValue(g->ax, kp, AXValueCreate(1, &pos)); usleep(40000); refresh_origin(g); }
+		else if (!g->ax) { g->ox = x; g->oy = y; }
+	}
+}
+/* is the window whose centre is (cx,cy) a sheet (a save panel, an alert) hanging off another window? Then it is drawn inside that window. */
+static int ax_is_sheet(double cx, double cy) {
+	if (!AXUIElementCreateSystemWide || !AXUIElementCopyElementAtPosition) return 0;
+	AXRef sys = AXUIElementCreateSystemWide(), el = 0; if (!sys || AXUIElementCopyElementAtPosition(sys, (float)cx, (float)cy, &el) != 0 || !el) return 0;
+	CFTypeRef krole = CFStringCreateWithCString(0, "AXRole", 0x08000100), kpar = CFStringCreateWithCString(0, "AXParent", 0x08000100);
+	for (int depth = 0; depth < 10 && el; depth++) { CFTypeRef role = 0; char rs[64] = ""; if (AXUIElementCopyAttributeValue(el, krole, &role) == 0 && role) CFStringGetCString(role, rs, sizeof rs, 0x08000100);
+		if (!strcmp(rs, "AXSheet")) return 1; CFTypeRef par = 0; if (AXUIElementCopyAttributeValue(el, kpar, &par) != 0) break; el = par; }
+	return 0;
+}
+static int add_toplevel(int id, int pid, const char *owner, const char *name, double x, double y, double w, double h) {
+	for (int i = 0; i < MAXTOP; i++) if (gws[i].dead && !gws[i].is_popup) { struct gw *g = &gws[i]; free(g->cur); free(g->prev); free(g->sbuf); free(g->mbuf); memset(g, 0, sizeof *g);
+		g->t.id = id; g->t.pid = pid; g->t.x = x; g->t.y = y; g->t.w = w; g->t.h = h; strncpy(g->t.owner, owner, sizeof g->t.owner - 1); strncpy(g->t.name, name, sizeof g->t.name - 1);
+		g->ax = find_ax_window(pid, &g->t, 1); if (!g->ax) { g->dead = 1; return 0; }
+		g->slot = i; g->cw = (int)w; g->ch = (int)h; g->ox = (int)x; g->oy = (int)y; g->added_ok = 1;
+		printf("window %d appeared: %s %dx%d, it gets its own tile\n", id, owner, (int)w, (int)h); relayout(); return 1; }
+	return 0;
+}
 
 /* ---- windows coming and going: popups (menus, popovers, context menus), closing, quitting ---- */
 static void key_tap(int vk) { CFTypeRef d = CGEventCreateKeyboardEvent(0, (unsigned short)vk, 1), u = CGEventCreateKeyboardEvent(0, (unsigned short)vk, 0); post(d); usleep(20000); post(u); }
@@ -313,7 +379,7 @@ static int ax_menu_frame(int pid, double bx, double by, double bw, double bh, do
 }
 static void remove_win(struct gw *g, const char *why) {
 	if (g->added) { unsigned id = (unsigned)g->t.id; send_msg(CW_WIN_REMOVE, &id, sizeof id, 0, 0); }
-	printf("%s %d (%s): removed\n", g->is_popup ? "popup" : "window", g->t.id, why); g->dead = 1; g->added_ok = 0;
+	printf("%s %d (%s): removed\n", g->is_popup ? "popup" : "window", g->t.id, why); g->dead = 1; g->added_ok = 0; if (!g->is_popup) relayout();
 }
 static void close_window(struct gw *g) {        /* the compositor's close button: press the window's own close button, as a click would */
 	if (!g->ax) { printf("window %d: no accessibility element, cannot close it\n", g->t.id); return; }
@@ -322,7 +388,7 @@ static void close_window(struct gw *g) {        /* the compositor's close button
 	printf("window %d: close requested by the host, close button: copy %d, press %d\n", g->t.id, e, e2);
 }
 static struct gw *new_popup(void) {
-	for (int i = 0; i < MAXW; i++) if (gws[i].is_popup && gws[i].dead) { struct gw *g = &gws[i]; free(g->cur); free(g->prev); free(g->sbuf); free(g->mbuf); memset(g, 0, sizeof *g); g->is_popup = 1; return g; }
+	for (int i = MAXTOP; i < MAXW; i++) if (gws[i].dead) { struct gw *g = &gws[i]; free(g->cur); free(g->prev); free(g->sbuf); free(g->mbuf); memset(g, 0, sizeof *g); g->is_popup = 1; return g; }
 	return 0;
 }
 static unsigned long long last_scan;
@@ -331,13 +397,20 @@ static void scan_windows(void) {
 	CFTypeRef kNum = key("kCGWindowNumber"), kOwner = key("kCGWindowOwnerName"), kName = key("kCGWindowName"), kPid = key("kCGWindowOwnerPID"), kLayer = key("kCGWindowLayer"), kBounds = key("kCGWindowBounds");
 	CFTypeRef list = CGWindowListCopyWindowInfo(1 | 16, 0); if (!list) return; CFIndex n = CFArrayGetCount(list);
 	CFTypeRef kx = CFStringCreateWithCString(0, "X", 0x08000100), ky = CFStringCreateWithCString(0, "Y", 0x08000100), kw = CFStringCreateWithCString(0, "Width", 0x08000100), kh = CFStringCreateWithCString(0, "Height", 0x08000100);
-	char seen[MAXW] = { 0 };
+	char seen[MAXW] = { 0 }, sheet_seen[8] = { 0 };
 	for (CFIndex i = 0; i < n; i++) {
 		CFTypeRef d = CFArrayGetValueAtIndex(list, i); double id = 0, pid = 0, layer = 0, x = 0, y = 0, w = 0, h = 0; char owner[96], name[160];
 		num(d, kNum, &id); num(d, kPid, &pid); num(d, kLayer, &layer); str(d, kOwner, owner, sizeof owner); str(d, kName, name, sizeof name);
 		CFTypeRef b = CFDictionaryGetValue(d, kBounds); if (b) { num(b, kx, &x); num(b, ky, &y); num(b, kw, &w); num(b, kh, &h); }
+		int is_sh = 0; for (int q = 0; q < nsheet; q++) if (sheet_id[q] == (int)id) { sheet_seen[q] = 1; is_sh = 1; } if (is_sh) continue;
 		struct gw *known = 0; for (int k = 0; k < ngw; k++) if (!gws[k].dead && gws[k].t.id == (int)id) known = &gws[k];
-		if (known) { seen[known - gws] = 1; if (known->is_popup) { known->ox = (int)x + known->ix; known->oy = (int)y + known->iy; if (!known->trimmed) { known->cw = (int)w; known->ch = (int)h; } known->px = known->ox - gws[known->parent_slot].ox; known->py = known->oy - gws[known->parent_slot].oy; } continue; }
+		if (known) { seen[known - gws] = 1; if (!known->is_popup && strcmp(name, known->t.name)) { strncpy(known->t.name, name, sizeof known->t.name - 1); if (known->added) { struct cw_win_title tt = { (unsigned)known->t.id, (uint16_t)strlen(name), 0 }; send_msg(CW_WIN_TITLE, &tt, sizeof tt, name, tt.titlelen); } }
+			if (known->is_popup) { known->ox = (int)x + known->ix; known->oy = (int)y + known->iy; if (!known->trimmed) { known->cw = (int)w; known->ch = (int)h; } known->px = known->ox - gws[known->parent_slot].ox; known->py = known->oy - gws[known->parent_slot].oy; } continue; }
+		if (layer == 0 && w > 100 && h > 100) {          /* another window of an app we show: a sheet (drawn inside its window) or a window of its own (a new tile) */
+			struct gw *pw = 0; for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead && gws[k].t.pid == (int)pid) pw = &gws[k];
+			if (pw && pw->added) { if (ax_is_sheet(x + w / 2, y + h / 2)) { if (nsheet < 8) { sheet_id[nsheet] = (int)id; sheet_seen[nsheet++] = 1; printf("sheet %d appeared (%dx%d): drawn inside its window\n", (int)id, (int)w, (int)h); } }
+				else { int ok = add_toplevel((int)id, (int)pid, owner, name, x, y, w, h); if (ok) for (int k = 0; k < MAXTOP; k++) if (gws[k].t.id == (int)id) seen[k] = 1; } }
+			continue; }
 		if (layer <= 0 || w < 24 || h < 16) continue;          /* a popup belongs to a window we stream: same process, above the normal layer */
 		struct gw *par = 0; for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead && gws[k].t.pid == (int)pid) par = &gws[k];
 		if (!par || !par->added) continue;
@@ -350,6 +423,7 @@ static void scan_windows(void) {
 		seen[g - gws] = 1; g->added_ok = 1;
 	}
 	CFRelease(list);
+	for (int q = 0; q < nsheet; ) if (!sheet_seen[q]) { printf("sheet %d went away\n", sheet_id[q]); for (int r = q; r < nsheet - 1; r++) sheet_id[r] = sheet_id[r + 1]; nsheet--; for (int r = q; r < nsheet; r++) sheet_seen[r] = sheet_seen[r + 1]; } else q++;
 	for (int k = 0; k < ngw; k++) if (!gws[k].dead && !seen[k] && gws[k].added_ok) remove_win(&gws[k], gws[k].is_popup ? "it went away" : "the window closed or the app quit");
 }
 
@@ -369,8 +443,8 @@ static int handle_host(void) {
 			if (pop) printf("window %u: keyboard focus, not raising: it has a popup open (raising would close the menu)\n", id); else { printf("window %u: keyboard focus, raising\n", id); raise_window(g); } } }
 		else if (hd.type == CW_CONFIGURE && hd.len >= sizeof(struct cw_configure) && g) {
 			struct cw_configure c; memcpy(&c, buf, sizeof c); int rw = 0, rh = 0, err = -1; unsigned long long a = now_ns();
-			if (g->ax) err = ax_resize(g->ax, g->slot, c.w, c.h, &rw, &rh); else { rw = (int)g->t.w; rh = (int)g->t.h; }
-			printf("window %u: configure %dx%d -> app has %dx%d (AX error %d, %llu ms)\n", id, c.w, c.h, rw, rh, err, (now_ns() - a) / 1000000); refresh_origin(g); g->cw = rw; g->ch = rh; if (use_sck && !use_display && err == 0) sck_resize(g, rw, rh);
+			if (g->ax) err = ax_resize(g->ax, g->lx, g->ly, c.w, c.h, &rw, &rh); else { rw = (int)g->t.w; rh = (int)g->t.h; }
+			printf("window %u: configure %dx%d -> app has %dx%d (AX error %d, %llu ms)\n", id, c.w, c.h, rw, rh, err, (now_ns() - a) / 1000000); refresh_origin(g); g->cw = rw; g->ch = rh; relayout();
 			struct cw_win_geom ge = { id, rw, rh, 1000 }; send_msg(CW_WIN_GEOM, &ge, sizeof ge, 0, 0);
 		} else printf("host message type %u (%u bytes), ignored\n", hd.type, hd.len);
 	}
@@ -381,7 +455,7 @@ int main(int argc, char **argv) {
 	if (argc < 2) { printf("usage: winstream OWNER|#ID... [fps=5] [host=10.0.2.2] [port=7077] [secs=60]\n"); return 2; }
 	int fps = 5, port = 7077, secs = 60; unsigned char ip[4] = { 10, 0, 2, 2 }; const char *want[MAXW]; int nwant = 0;
 	for (int i = 1; i < argc; i++) {
-		if (!strcmp(argv[i], "sck=1")) use_sck = 1; else if (!strcmp(argv[i], "sck=display")) { use_sck = 1; use_display = 1; } else if (!strcmp(argv[i], "sck=displaycount")) { use_sck = 1; count_only = 1; use_display = 1; } else if (!strcmp(argv[i], "sck=count")) { use_sck = 1; count_only = 1; } else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
+		if (!strcmp(argv[i], "filt=exclude")) { excl_mode = 1; noexcl = 0; } else if (!strcmp(argv[i], "filt=include")) { excl_mode = 0; noexcl = 0; } else if (!memcmp(argv[i], "radius=", 7)) corner_r = atoi(argv[i] + 7); else if (!strcmp(argv[i], "filt=none")) { excl_mode = 1; noexcl = 1; } else if (!strcmp(argv[i], "noshadow=1")) noshadow = 1; else if (!memcmp(argv[i], "sck=", 4)) use_sck = argv[i][4] != '0'; else if (!memcmp(argv[i], "app=", 4)) app_name = argv[i] + 4; else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "secs=", 5)) secs = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "host=", 5)) { const char *s = argv[i] + 5; for (int k = 0; k < 4; k++) { ip[k] = (unsigned char)atoi(s); while (*s && *s != '.') s++; if (*s) s++; } }
 		else if (nwant < MAXW) want[nwant++] = argv[i];
@@ -400,26 +474,26 @@ int main(int argc, char **argv) {
 	if (CGPreflightScreenCaptureAccess && !CGPreflightScreenCaptureAccess()) { printf("screen recording not granted yet: asking (grant it in System Settings, then run again)\n"); if (CGRequestScreenCaptureAccess) CGRequestScreenCaptureAccess(); }
 	int trusted = AXIsProcessTrusted ? AXIsProcessTrusted() : 0;
 	printf("accessibility: %s\n", trusted ? "trusted" : "NOT granted (resize and input will not work)");
+	if (app_name && !nwant) want[nwant++] = app_name;
 	for (int i = 0; i < nwant; i++) {
 		struct gw *g = &gws[ngw]; if (!find_window(want[i], &g->t)) { printf("no window found for \"%s\"\n", want[i]); continue; }
-		g->slot = ngw; if (trusted) g->ax = find_ax_window(g->t.pid, &g->t);
+		g->slot = ngw; if (trusted) g->ax = find_ax_window(g->t.pid, &g->t, 0);
 		printf("window %d (slot %d): pid=%d %dx%d owner=\"%s\" title=\"%s\", accessibility element %s\n", g->t.id, g->slot, g->t.pid, (int)g->t.w, (int)g->t.h, g->t.owner, g->t.name, g->ax ? "found" : "not found");
-		g->cw = (int)g->t.w; g->ch = (int)g->t.h;
-		if (g->ax) { int rw, rh; ax_resize(g->ax, g->slot, (int)g->t.w, (int)g->t.h, &rw, &rh); g->cw = rw; g->ch = rh; refresh_origin(g); } g->added_ok = 1;   /* each in its own screen slot: an occluded window gives no image */
+		g->cw = (int)g->t.w; g->ch = (int)g->t.h; g->added_ok = 1;
 		ngw++;
 	}
 	if (!ngw) return 1;
-	for (int i = ngw; i < MAXW; i++) gws[i].dead = gws[i].is_popup = 1;       /* the rest of the table is for popups, as they appear */
-	int ntop = ngw; ngw = MAXW; (void)ntop;
+	for (int i = ngw; i < MAXW; i++) { gws[i].dead = 1; gws[i].is_popup = i >= MAXTOP; }       /* the rest of the table is for popups, as they appear */
+	int ntop = ngw; ngw = MAXW; for (int i = ntop; i < MAXTOP; i++) gws[i].is_popup = 0; relayout();
 	usleep(300000); g_fps = fps;
-	if (use_sck) { if (!sck_init()) return 1; if (use_display) { if (!sck_start(&gws[0], fps)) return 1; for (int i = 1; i < ntop; i++) gws[i].stream = gws[0].stream; } else for (int i = 0; i < ntop; i++) if (!sck_start(&gws[i], fps)) gws[i].dead = 1; }
+	if (use_sck) { if (!sck_init()) return 1; }
 	fd = socket(2, 1, 0); struct { unsigned char len, fam; unsigned short port; unsigned char ip[4]; char zero[8]; } sa = { 16, 2, (unsigned short)(((port & 255) << 8) | (port >> 8)), { ip[0], ip[1], ip[2], ip[3] }, { 0 } };
 	if (connect(fd, &sa, sizeof sa) != 0) { printf("cannot connect to the host %d.%d.%d.%d:%d: %s\n", ip[0], ip[1], ip[2], ip[3], port, strerror(*__error())); return 1; }
 	struct cw_hello hello = { CW_VERSION, "winstream" }; send_msg(CW_HELLO, &hello, sizeof hello, 0, 0);
 	unsigned long long t0 = now_ns(), last_perf = t0;
 	while ((now_ns() - t0) / 1000000000ull < (unsigned long long)secs) {
 		unsigned long long ts = now_ns(); int alive = 0;
-		scan_windows();
+		scan_windows(); if (use_sck) sck_sync();
 		for (int i = 0; i < ngw; i++) { if (gws[i].dead) continue; if (!gws[i].is_popup) alive++; if (!(use_sck ? stream_sck(&gws[i]) : stream_one(&gws[i]))) goto done; }
 		if (!alive) { printf("every streamed window is gone\n"); break; } if (!handle_host()) break;
 		if (now_ns() - last_perf >= 2000000000ull) { double s = (now_ns() - last_perf) / 1e9; last_perf = now_ns();

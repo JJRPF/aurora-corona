@@ -5,5 +5,5 @@ install-name:    '/usr/lib/libSystem.B.dylib'
 current-version: 1
 exports:
   - targets:         [ arm64-macos ]
-    symbols:         [ _write, _dlopen, _dlsym, _printf, _snprintf, _strcmp, _strlen, _memcpy, _memset, _memcmp, _malloc, _free, _socket, _connect, _read, _exit, _usleep, _getenv, _atoi, _setsockopt, _clock_gettime_nsec_np, _poll, _getpid, ___error, _strerror, _pipe, _fflush ]
+    symbols:         [ _write, _dlopen, _dlsym, _printf, _snprintf, _strcmp, _strlen, _strncpy, _memcpy, _memset, _memcmp, _malloc, _free, _socket, _connect, _read, _exit, _usleep, _getenv, _atoi, _setsockopt, _clock_gettime_nsec_np, _poll, _getpid, ___error, _strerror, _pipe, _fflush ]
 ...
