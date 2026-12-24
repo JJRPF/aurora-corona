@@ -46,7 +46,7 @@ ensure_vm() {
   if ! vm_running; then
     # the other VM first (one macOS VM at a time): its memory counts as used until it is down
     if [ $nocopy = 1 ]; then vm_running macos && stop_vm macos 2222; else vm_running $NCVM && stop_vm $NCVM $NCPORT; fi
-    avail=$(free -g | awk '/^Mem:/{print $7}'); availm=$(free -m | awk '/^Mem:/{print $7}'); [ "${availm:-0}" -ge 11000 ] || { say "not starting: ${availm} MB of memory available, the macOS VM needs about 11000 MB (8 GB for the guest, about 10.7 GB held by the VM process when it runs). Close some apps (browsers, OrcaSlicer ...) and try again; nothing was started or changed."; exit 1; }
+    avail=$(free -g | awk '/^Mem:/{print $7}'); availm=$(free -m | awk '/^Mem:/{print $7}'); [ "${availm:-0}" -ge ${CORONA_MIN_MB:-11000} ] || { say "not starting: ${availm} MB of memory available, the macOS VM needs about 11000 MB (8 GB for the guest, about 10.7 GB held by the VM process when it runs). Close some apps (browsers, OrcaSlicer ...) and try again; nothing was started or changed."; exit 1; }
     if [ $nocopy = 1 ]; then
       nocopy_qemu; hide_reims; rm -f $NCSOCK      # Reims makes the socket when it starts
       say "starting the VM $VM with the changed Reims (8 GB, 4 CPUs, no-copy)"

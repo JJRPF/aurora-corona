@@ -16,7 +16,7 @@
 #include "linux-dmabuf-client-protocol.h"
 #include "syncobj-client-protocol.h"
 #include "../nocopy/plane-proto.h"
-#define NCB 8
+#define NCB 64     /* slots a peer buffer id maps to (id % NCB): Reims numbers its ring slots on, a ring made again (another size) gets new ids */
 static struct zwp_linux_dmabuf_v1 *dmabuf; static struct wp_linux_drm_syncobj_manager_v1 *smgr;
 static const char *nc_path; static int nc_fd = -1, nc_on_env, drmfd = -1, nc_have_tl; static uint64_t nc_last_try;
 static unsigned dev_major, dev_minor; static struct zwp_linux_dmabuf_feedback_v1 *fback;
@@ -79,8 +79,15 @@ static void nc_drop(const char *why) {
 static int nc_source(struct win *w, int buf, int *sx, int *sy, int *sw, int *sh) {
 	int q = w->sc > 0 ? w->sc : 1, tw = w->pend_w > 0 ? w->pend_w : w->nc_w / q, th = w->pend_h > 0 ? w->pend_h : w->nc_h / q;
 	int cw = fit_scale ? w->nc_w : (tw * q < w->nc_w ? tw * q : w->nc_w), ch = fit_scale ? w->nc_h : (th * q < w->nc_h ? th * q : w->nc_h);
-	if (w->nc_x < 0 || w->nc_y < 0 || cw <= 0 || ch <= 0 || (uint32_t)(w->nc_x + cw) > nbsz[buf].w || (uint32_t)(w->nc_y + ch) > nbsz[buf].h) return 0;
-	*sx = w->nc_x; *sy = w->nc_y; *sw = cw; *sh = ch; return 1;
+	if (w->nc_x < 0 || w->nc_y < 0 || cw <= 0 || ch <= 0 || w->nc_dw <= 0 || w->nc_dh <= 0 || w->nc_x + cw > w->nc_dw || w->nc_y + ch > w->nc_dh) return 0;
+	/* the rectangle is in the guest screen's pixels; the ring may be another size (Reims scales the screen to its window: a 4K screen at scale 1.5), so the same part, in the ring's pixels */
+	int bw = (int)nbsz[buf].w, bh = (int)nbsz[buf].h;
+	int x0 = (int)(((int64_t)w->nc_x * bw + w->nc_dw / 2) / w->nc_dw), y0 = (int)(((int64_t)w->nc_y * bh + w->nc_dh / 2) / w->nc_dh);
+	int x1 = (int)(((int64_t)(w->nc_x + cw) * bw + w->nc_dw / 2) / w->nc_dw), y1 = (int)(((int64_t)(w->nc_y + ch) * bh + w->nc_dh / 2) / w->nc_dh);
+	if (x1 > bw) { x1 = bw; }
+	if (y1 > bh) { y1 = bh; }
+	if (x1 <= x0 || y1 <= y0) return 0;
+	*sx = x0; *sy = y0; *sw = x1 - x0; *sh = y1 - y0; w->nc_gw = cw; w->nc_gh = ch; return 1;
 }
 static int nc_attach(struct win *w, int buf, uint64_t acq, uint64_t *pt) {
 	int sx, sy, sw, sh; if (!w->configured || !w->vp || !nbuf[buf] || !nc_source(w, buf, &sx, &sy, &sw, &sh)) return 0;
@@ -95,7 +102,7 @@ static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
 	uint32_t tag; if (n < 4) goto out; memcpy(&tag, m, 4);
 	if (tag == PL_TIMELINE && nfds == 1) { if (acq_tl) wp_linux_drm_syncobj_timeline_v1_destroy(acq_tl); acq_tl = wp_linux_drm_syncobj_manager_v1_import_timeline(smgr, fds[0]); nc_have_tl = 1; }
 	else if (tag == PL_BUFFER && nfds == 2 && n >= (ssize_t)sizeof(struct pl_buffer)) {
-		struct pl_buffer b; memcpy(&b, m, sizeof b); if (b.id >= NCB) goto out;
+		struct pl_buffer b; memcpy(&b, m, sizeof b); b.id %= NCB;
 		struct zwp_linux_buffer_params_v1 *p = zwp_linux_dmabuf_v1_create_params(dmabuf);
 		zwp_linux_buffer_params_v1_add(p, fds[0], 0, b.parts[0], b.parts[1], b.modifier >> 32, (uint32_t)b.modifier);
 		if (nbuf[b.id]) wl_buffer_destroy(nbuf[b.id]);
@@ -104,7 +111,7 @@ static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
 		if (probe_on) { void *mp = mmap(0, (size_t)b.parts[1] * b.height + b.parts[0], PROT_READ, MAP_SHARED, fds[0], 0); pmap[b.id] = mp == MAP_FAILED ? 0 : (volatile uint8_t *)mp + b.parts[0]; pstride[b.id] = b.parts[1]; }
 		fprintf(stderr, "corona-win: no-copy: buffer %u %ux%u modifier 0x%llx\n", b.id, b.width, b.height, (unsigned long long)b.modifier);
 	} else if (tag == PL_SHOW && n >= (ssize_t)sizeof(struct pl_show) && nc_have_tl) {
-		struct pl_show s; memcpy(&s, m, sizeof s); if (s.id >= NCB) goto out;
+		struct pl_show s; memcpy(&s, m, sizeof s); s.id %= NCB;
 		struct npend *pp = 0; for (int i = 0; i < 16; i++) if (!npend[i].active) { pp = &npend[i]; break; }
 		if (!pp) { nc_give_back(s.id, s.release_point); goto out; }          /* too many outstanding: give it back, never hold Reims */
 		memset(pp, 0, sizeof *pp); pp->buf = (int)s.id; pp->release_point = s.release_point; pp->t = now_ns();
@@ -113,7 +120,7 @@ static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
 		if (!pp->n) { nc_give_back(s.id, s.release_point); goto out; }
 		pp->active = 1; nc_shows++; nc_ready();
 	} else if (tag == PL_DETACH) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on) { nc_tell_off(&wins[i], 1); nc_leave(&wins[i]); } }
-	else if (tag == PL_FORGET && n >= (ssize_t)sizeof(struct pl_forget)) { struct pl_forget f; memcpy(&f, m, sizeof f); if (f.id < NCB && nbuf[f.id]) { wl_buffer_destroy(nbuf[f.id]); nbuf[f.id] = 0; } }
+	else if (tag == PL_FORGET && n >= (ssize_t)sizeof(struct pl_forget)) { struct pl_forget f; memcpy(&f, m, sizeof f); f.id %= NCB; if (nbuf[f.id]) { wl_buffer_destroy(nbuf[f.id]); nbuf[f.id] = 0; } }
 out:
 	for (int i = 0; i < nfds; i++) close(fds[i]);
 }
@@ -143,14 +150,15 @@ static void nc_tick(void) {        /* connect (again) to Reims; the hello lists 
 			nc_send(&hm, __builtin_offsetof(__typeof__(hm), f) + xr24_n * sizeof(struct pl_format)); fprintf(stderr, "corona-win: no-copy: connected to Reims\n"); } }
 	nc_ready();
 }
+static int nc_anybuf(void) { for (int i = 0; i < NCB; i++) if (nbuf[i]) return i; return -1; }
 /* the guest agent's rectangle for a window (or none) */
 static void nc_rect(const uint8_t *b, size_t n) {
 	struct cw_nc_rect r; if (n < sizeof r) return; memcpy(&r, b, sizeof r); struct win *w = find(r.id); if (!w || w->kind != CW_KIND_TOPLEVEL) return;
 	if (!r.enable) { if (w->nc_on) fprintf(stderr, "corona-win: id=%u back to frames\n", w->id); nc_leave(w); return; }
-	int ok = nc_on_env && !nc_forced_off() && nc_fd >= 0 && nc_have_tl && r.w > 0 && r.h > 0 && r.x >= 0 && r.y >= 0 && nbuf[0] && nbsz[0].w == (uint32_t)r.dispw && nbsz[0].h == (uint32_t)r.disph;
-	if (!ok) { fprintf(stderr, "corona-win: id=%u: no-copy not possible now (route %s, ring %ux%u, guest screen %dx%d)\n", w->id, nc_fd >= 0 ? "up" : "down", nbsz[0].w, nbsz[0].h, r.dispw, r.disph); nc_tell_off(w, nc_fd >= 0 ? 2 : 1); nc_leave(w); return; }
+	int ab = nc_anybuf(); int ok = nc_on_env && !nc_forced_off() && nc_fd >= 0 && nc_have_tl && r.w > 0 && r.h > 0 && r.x >= 0 && r.y >= 0 && ab >= 0 && r.dispw > 0 && r.disph > 0 && llabs((long long)nbsz[ab].w * r.disph - (long long)nbsz[ab].h * r.dispw) <= r.dispw;      /* the ring has the screen's shape (any size) */
+	if (!ok) { fprintf(stderr, "corona-win: id=%u: no-copy not possible now (route %s, ring %ux%u, guest screen %dx%d)\n", w->id, nc_fd >= 0 ? "up" : "down", ab >= 0 ? nbsz[ab].w : 0, ab >= 0 ? nbsz[ab].h : 0, r.dispw, r.disph); nc_tell_off(w, nc_fd >= 0 ? 2 : 1); nc_leave(w); return; }
 	if (!w->nc_on) fprintf(stderr, "corona-win: id=%u takes its pixels from the ring: %d,%d %dx%d of %dx%d\n", w->id, r.x, r.y, r.w, r.h, r.dispw, r.disph);
-	w->nc_x = r.x; w->nc_y = r.y; w->nc_w = r.w; w->nc_h = r.h; w->nc_on = 1;
+	w->nc_x = r.x; w->nc_y = r.y; w->nc_w = r.w; w->nc_h = r.h; w->nc_dw = r.dispw; w->nc_dh = r.disph; w->nc_on = 1;
 }
 static void nc_win_gone(struct win *w) {      /* the window is destroyed: its release points will never be signalled by the compositor, so we do it */
 	int idx = (int)(w - wins); if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; }

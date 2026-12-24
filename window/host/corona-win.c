@@ -48,7 +48,7 @@ struct win {
 	int32_t minw, minh, maxw, maxh;
 	int32_t fw, fh;                 /* content (shadow) size, in pixels */
 	int32_t sc;                     /* pixels per point of the content (2 when the guest runs a HiDPI desktop); the tile and the protocol are in points */
-	int nc_on, nc_live, nc_buf, nc_x, nc_y, nc_w, nc_h, nc_sx, nc_sy, nc_sw, nc_sh;   /* no-copy route (plane-client.inc): the guest rectangle, whether a ring buffer is attached now */
+	int nc_on, nc_live, nc_buf, nc_x, nc_y, nc_w, nc_h, nc_sx, nc_sy, nc_sw, nc_sh, nc_dw, nc_dh, nc_gw, nc_gh;   /* no-copy route (plane-client.inc): the guest rectangle, whether a ring buffer is attached now */
 	struct wp_linux_drm_syncobj_surface_v1 *nc_ss;
 	uint64_t pr_t, pr_hash, pr_shows, pr_changed; uint64_t nc_wd, pr_lastchg; uint32_t pr_gap[512]; int pr_gk; uint32_t pr_s[512]; int pr_k;      /* the probe (CORONA_PROBE=1): input -> first changed picture, same definition on both routes */
 	uint8_t *shadow; struct buf bufs[NBUF]; int dirty; int dx0, dy0, dx1, dy1;
@@ -130,7 +130,7 @@ static void fit(struct win *w) {
 	int sc = w->sc > 0 ? w->sc : 1, lw = w->fw / sc, lh = w->fh / sc;      /* content size in points */
 	int tw = w->pend_w, th = w->pend_h;
 	if (tw <= 0 || th <= 0) { tw = lw; th = lh; }
-	if (w->nc_live) { wp_viewport_set_source(w->vp, wl_fixed_from_int(w->nc_sx), wl_fixed_from_int(w->nc_sy), wl_fixed_from_int(w->nc_sw), wl_fixed_from_int(w->nc_sh)); wp_viewport_set_destination(w->vp, fit_scale ? tw : w->nc_sw / sc, fit_scale ? th : w->nc_sh / sc); return; }
+	if (w->nc_live) { wp_viewport_set_source(w->vp, wl_fixed_from_int(w->nc_sx), wl_fixed_from_int(w->nc_sy), wl_fixed_from_int(w->nc_sw), wl_fixed_from_int(w->nc_sh)); wp_viewport_set_destination(w->vp, fit_scale ? tw : w->nc_gw / sc, fit_scale ? th : w->nc_gh / sc); return; }
 	if (fit_scale) { wp_viewport_set_source(w->vp, wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1)); wp_viewport_set_destination(w->vp, tw, th); return; }
 	int cw = tw < lw ? tw : lw, ch = th < lh ? th : lh;     /* 1:1, cropped to the tile; the source is in buffer pixels, the destination in points, so every buffer pixel lands on a device pixel when the output scale is sc */
 	wp_viewport_set_source(w->vp, 0, 0, wl_fixed_from_int(cw * sc), wl_fixed_from_int(ch * sc)); wp_viewport_set_destination(w->vp, cw, ch);
