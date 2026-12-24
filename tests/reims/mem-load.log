@@ -1,0 +1,14 @@
+== load boot 1 (clean, 180s); host load: 10.29 8.21 5.00; kernel 7.3.0-1-92-ARCH
+load1-before 00:22:03 avail_kB=15042976 shmem_kB=3089248 unevictable_kB=1638672 dmabuf_B=278921216
+load1-load+30s 00:23:24 avail_kB=3787440 shmem_kB=12232400 unevictable_kB=2476032 dmabuf_B=281739264
+load1-load-mid 00:24:26 avail_kB=9392592 shmem_kB=12275808 unevictable_kB=2511360 dmabuf_B=281739264
+load1-load-stopped 00:26:11 avail_kB=9346928 shmem_kB=11819472 unevictable_kB=2054976 dmabuf_B=282591232
+load1-after-stop+10s 00:27:00 avail_kB=17813072 shmem_kB=3085280 unevictable_kB=1637520 dmabuf_B=278921216
+load1-after-stop+30s 00:27:20 avail_kB=18137616 shmem_kB=3086304 unevictable_kB=1638544 dmabuf_B=278921216
+== load boot 2 (clean, 180s); host load: 6.95 8.32 6.34; kernel 7.3.0-1-92-ARCH
+load2-before 00:28:42 avail_kB=18455088 shmem_kB=3086352 unevictable_kB=1638544 dmabuf_B=278921216
+load2-load+30s 00:30:23 avail_kB=9019344 shmem_kB=12824688 unevictable_kB=2994528 dmabuf_B=287227904
+load2-load-mid 00:31:25 avail_kB=9110432 shmem_kB=12783520 unevictable_kB=2864480 dmabuf_B=286081024
+load2-load-stopped 00:33:10 avail_kB=9579968 shmem_kB=12044208 unevictable_kB=2125152 dmabuf_B=285802496
+load2-after-stop+10s 00:34:00 avail_kB=18660016 shmem_kB=3230912 unevictable_kB=1638544 dmabuf_B=278921216
+load2-after-stop+30s 00:34:20 avail_kB=18359936 shmem_kB=3244096 unevictable_kB=1651632 dmabuf_B=278921216

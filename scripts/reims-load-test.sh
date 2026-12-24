@@ -19,9 +19,16 @@ pkill -f reims-report-server.py; rep=$out/evidence/web-report-load$N.log; : > $r
 (nohup python3 -I "$here/reims-report-server.py" $rep "$out/web" >/dev/null 2>&1 &)
 log "load$N-before"; "$CTL" start $VM --headless 2>&1 | tail -1
 for i in $(seq 1 60); do g true 2>/dev/null && break; sleep 3; done
-python3 -I "$here/vmin.py" $QMP click 960 940; python3 -I "$here/vmin.py" $QMP type "@$PW"; python3 -I "$here/vmin.py" $QMP key ret; sleep 30
+sleep 20
+for i in 1 2 3 4 5 6; do
+  [ "$(g 'stat -f %Su /dev/console')" = "$USERNAME" ] && break
+  python3 -I "$here/vmin.py" $QMP click 960 940; python3 -I "$here/vmin.py" $QMP type "@$PW"; python3 -I "$here/vmin.py" $QMP key ret; sleep 20
+done
+echo "console user: $(g 'stat -f %Su /dev/console')"; sleep 10
 g 'cat > /tmp/mps-load.js' < "$out/guest/mps-load.js"
-g "nohup osascript -l JavaScript /tmp/mps-load.js $SECS 6144 > /tmp/mps.out 2>&1 &" ; g 'open -a Safari "http://10.0.2.2:8099/gl.html"'
+g "nohup osascript -l JavaScript /tmp/mps-load.js $SECS 6144 > /tmp/mps.out 2>&1 &" ; # Safari restores the tabs it had at its last quit and a background tab gets no animation frames: close them first
+g 'open -a Safari'; sleep 10; for i in 1 2 3 4 5 6; do python3 -I "$here/vmin.py" $QMP key meta_l+w; sleep 1; done
+g 'open -a Safari "http://10.0.2.2:8099/gl.html"'
 sleep 30; log "load$N-load+30s"; python3 -I "$here/vmin.py" $QMP shot $ev/load$N-30s.png
 sleep $((SECS / 2 - 30)); log "load$N-load-mid"
 if [ "$MODE" = kill ]; then
