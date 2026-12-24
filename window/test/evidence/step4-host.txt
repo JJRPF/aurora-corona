@@ -1,0 +1,33 @@
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: popup id=221 app=TextEdit title="" 369x420
+corona-win: popup placed at 359,157 369x420
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: popup id=221 app=TextEdit title="" 369x420
+corona-win: popup placed at 359,157 369x420
+corona-win: removed id=221
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: popup id=230 app=TextEdit title="" 219x270
+corona-win: popup placed at 434,232 219x270
+corona-win: popup id=232 app=TextEdit title="" 196x259
+corona-win: popup placed at 214,118 196x259
+corona-win: popup dismissed by compositor id=230
+corona-win: popup dismissed by compositor id=232
+corona-win: popup id=235 app=TextEdit title="" 219x270
+corona-win: popup placed at 434,232 219x270
+corona-win: removed id=235
+corona-win: close requested by compositor id=203
+corona-win: removed id=203
+corona-win: guest connection 0 gone (0 bytes of a partial message dropped)
+corona-win: removed id=242
