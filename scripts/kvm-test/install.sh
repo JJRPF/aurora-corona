@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install the test kernel beside the current one. Run as root: install.sh all | stage | esp | check
-#   stage  modules in /usr/lib/modules/7.3.0-1-92-gh5 and the unified image in STATE (nothing on the ESP)
+#   stage  modules in STATE and /usr/lib/modules (see modules.sh) and the unified image in STATE (nothing on the ESP)
 #   esp    back up the boot files, add EFI/gh5/linux.efi and two Limine entries (test, rehearsal) at the END of limine.conf
 #   check  every boot file that existed before is byte-identical; limine.conf is the old file plus our entries
 # It does not use pacman: a kernel package would run the hooks that rebuild the current kernel's boot files.
@@ -23,18 +23,20 @@ sums() { (cd / && find boot -xdev -type f -print0; cd / && find boot/efi -xdev -
 
 stage() {
   [[ $(<"$top/build/version") == "$rel" ]] || die 'the build is not finished'
-  [[ ! -e /usr/lib/modules/$rel ]] || die "/usr/lib/modules/$rel exists: run undo.sh first"
+  [[ ! -e /usr/lib/modules/$rel && ! -e $STATE/modules ]] || die "/usr/lib/modules/$rel or $STATE/modules exists: run undo.sh first"
   make -s -C "$top/linux" ARCH=arm64 LLVM=1 LOCALVERSION= O="$top/build" INSTALL_MOD_PATH=$STATE/root/usr \
     INSTALL_MOD_STRIP=1 -j4 modules_install
   local m=$STATE/root/usr/lib/modules/$rel
   rm -f "$m/build" "$m/source"
-  install -m644 "$top/build/arch/arm64/boot/Image" "$m/vmlinuz"
   install -m644 "$top/build/.config" "$m/config"
-  # No pkgbase file and no dtbs: the boot-file tools skip a kernel without them.
-  chown -R root:root "$m"; mv "$m" /usr/lib/modules/$rel; rm -r $STATE/root
+  # No vmlinuz, pkgbase file or dtbs: the boot-file tools (update-aura among them) skip a kernel without them.
+  chown -R root:root "$m"; mkdir $STATE/modules; mv "$m" $STATE/modules/; rm -r $STATE/root
+  cp -a --reflink=auto $STATE/modules/$rel /usr/lib/modules/
+  install -m644 "$top/build/certs/signing_key.x509" $STATE/; find "$top/build" -name '*.ko' | wc -l > $STATE/modules.count
+  lsmod | awk 'NR>1 {print $1}' | sort > $STATE/modules.used
   local cmd; cmd=$(sed -n 's/^  cmdline: //p' $conf | head -1); [[ $cmd == root=UUID=* ]] || die 'no default command line'
   printf '%s %s\n' "$cmd" "$extra" > $STATE/cmdline
-  /usr/bin/mkinitcpio --kernel $rel --cmdline $STATE/cmdline --uki $STATE/linux.efi
+  /usr/bin/mkinitcpio --kernel $rel --kernelimage "$top/build/arch/arm64/boot/Image" --cmdline $STATE/cmdline --uki $STATE/linux.efi
 }
 
 esp() {
@@ -75,6 +77,9 @@ check() {
   local got; got=$(tail -c +"$((size + 1))" $conf | sed -n 's/.*gh5\/linux\.efi#//p')
   [[ $got == "$(b2sum < $ESP/EFI/gh5/linux.efi | cut -d' ' -f1)" ]] || die 'the test image does not match its hash'
   echo 'check: the test image matches its hash'
+  "$here/modules.sh" verify $STATE/modules/$rel
+  if [[ -e /usr/lib/modules/$rel ]]; then "$here/modules.sh" verify
+  else echo "check: /usr/lib/modules/$rel is missing, as after every boot of the normal kernel; arm-once.sh arm puts it back"; fi
   echo "check: one-shot entry: '$(/usr/lib/aurora/aurora-ubootvar oneshot get)' (empty = a reboot starts the current kernel)"
 }
 case ${1:-} in stage) stage ;; esp) esp; check ;; check) check ;; all) stage; esp; check ;; *) die 'usage: install.sh all|stage|esp|check' ;; esac

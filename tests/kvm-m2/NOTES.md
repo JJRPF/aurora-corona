@@ -78,3 +78,19 @@ end in `-ARCH`.
 - `boot-guest.sh copy` makes a reflink copy of the VM; `boot-guest.sh run VARIANT` boots a fresh reflink of that copy.
   Variants: the released QEMU as control, and the new QEMU with Ambrosia, with and without the boot bundle and the GPU.
   Nobody has shown yet that Ambrosia starts under the new QEMU. Apple's boot ROM is not on this machine and is not fetched.
+
+## Finding: a hand-installed kernel loses its modules at the next normal boot
+- `linux-modules-cleanup.service` runs at every boot and removes each folder in `/usr/lib/modules` that is neither the
+  running kernel's nor a pacman package's; it first copies it to `/usr/lib/modules/.old`. The rehearsal boot removed the
+  test kernel's folder this way, and `install.sh check` did not notice. The test boot itself keeps the folder.
+- What the test kernel would do without them, worked out from the files, NOT tried: the disk, display, keyboard and Btrfs
+  modules are in the initramfs, so it should still unlock and mount the disk, and KVM is built in (`CONFIG_KVM=y`), so the
+  selftests could still run. Not in the initramfs, so missing: Wi-Fi (`brcmfmac`), Bluetooth, the GPU (`aurora`), sound,
+  CPU frequency control (`apple_soc_cpufreq`), `macsmc_reboot`, `tun`, `zram` and the netfilter modules. The desktop would
+  have no GPU or network, units would fail, and those failures would have been blamed on the kernel changes.
+- Now `modules.sh` keeps a copy in `/var/lib/gh5-kvm-test/modules`; `arm-once.sh arm` puts it back and refuses to arm unless
+  the module count, `modules.dep`, the vermagic, every signature (by the certificate inside the image on the ESP) and all
+  164 modules this Mac uses are right. It rejected four damaged copies: a missing Wi-Fi module, one changed byte, a
+  `vmlinuz` file, an empty `modules.dep`. The cleanup service is unchanged.
+- The folder has no `vmlinuz`: update-aura takes every `*/vmlinuz` for an installed kernel. No pacman transaction may run
+  until `undo.sh` has run.

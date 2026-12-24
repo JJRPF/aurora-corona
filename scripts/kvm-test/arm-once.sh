@@ -2,7 +2,7 @@
 # Choose what the NEXT boot, and only that one, starts. Run as root, right before the reboot.
 #   arm-once.sh rehearse         the current kernel, with gh5.rehearsal=1 on its command line as the marker
 #   arm-once.sh check-rehearsal  after that reboot: the request was used, and U-Boot and Limine deleted it
-#   arm-once.sh arm              the test kernel (refused until the rehearsal has passed)
+#   arm-once.sh arm              the test kernel (refused until the rehearsal has passed and its modules are complete)
 #   arm-once.sh clear | show
 set -euo pipefail
 tool=/usr/lib/aurora/aurora-ubootvar; conf=/boot/efi/limine.conf; STATE=/var/lib/gh5-kvm-test
@@ -22,7 +22,9 @@ case ${1:-} in
     (( ok )) && touch $STATE/rehearsal.ok || exit 1 ;;
   arm)
     [[ -e $STATE/rehearsal.ok ]] || { echo 'run the rehearsal first' >&2; exit 1; }
-    "$(dirname "$(readlink -f "$0")")/install.sh" check
+    here=$(dirname "$(readlink -f "$0")")
+    "$here/modules.sh" restore    # the last boot of the normal kernel removed them; refuses unless they are complete
+    "$here/install.sh" check
     request GH5-test-kernel ;;
   clear) $tool oneshot clear ;;
   show) ;;

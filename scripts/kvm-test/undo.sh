@@ -20,7 +20,10 @@ sync -f $ESP
 systemctl disable gh5-boot-test.service gh5-deadman.timer 2>/dev/null || true
 rm -f /etc/systemd/system/gh5-boot-test.service /etc/systemd/system/gh5-deadman.{service,timer}
 systemctl daemon-reload
-[[ ! -d /usr/lib/modules/7.3.0-1-92-gh5 ]] || rm -r /usr/lib/modules/7.3.0-1-92-gh5
+# The installed tree is usually gone already: linux-modules-cleanup.service moves it to .old at every normal boot.
+for d in /usr/lib/modules/7.3.0-1-92-gh5 /usr/lib/modules/.old/7.3.0-1-92-gh5 /var/lib/gh5-kvm-test/modules/7.3.0-1-92-gh5; do
+  if [[ -d $d ]]; then rm -r "$d"; echo "undo: removed $d"; else echo "undo: $d was already gone"; fi
+done
 if cmp -s $STATE/backup/limine.conf $conf; then echo 'undo: limine.conf is byte-identical to the backup'
 else echo 'undo: limine.conf has other later changes; only our entry was removed'; diff $STATE/backup/limine.conf $conf || true; fi
 old_ok() { (cd / && grep ' boot/efi/limine\.conf\.old$' $STATE/before.sha256 | sha256sum --status -c) ||
