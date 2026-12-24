@@ -389,6 +389,11 @@ static int sheet_id[8], nsheet;
 /* when the set of windows we show changed (a window or a popup came or went), tell both streams */
 static void sck_sync(void) {
 	if (noexcl) {           /* default: one plain display stream (any window filter halves the frame rate, measured) */
+		if (nocopy_on) {       /* every window on the no-copy route: nothing is captured, and the capture costs the guest a copy per frame (measured in the guest log: 20 to 50 ms each); the stream comes back when a window needs frames */
+			static unsigned long long idle_since; int need = 0, any = 0;
+			for (int i = 0; i < MAXW; i++) { struct gw *g = &gws[i]; if (g->dead) continue; any = 1; if (!g->nc_en) need = 1; }
+			if (any && !need) { if (!idle_since) idle_since = now_ns(); if (top_stream && now_ns() - idle_since > 3000000000ull) { stop_stream(&top_stream); sig_applied[0] = 0; printf("sck: every window is on the no-copy route: display stream stopped\n"); } return; }
+			idle_since = 0; }
 		if (!top_stream && now_ns() >= next_try[0]) { int dummy = 0; unsigned long long a = now_ns(); if (apply_filter(&top_stream, &dummy, 1)) printf("sck: display stream started (%llu ms)\n", (now_ns() - a) / 1000000); else next_try[0] = now_ns() + 1000000000ull; }
 		return; }
 	int tid[MAXTOP + 8], nt = 0, pid[MAXW], np = 0;
@@ -666,7 +671,7 @@ static int display_setup(const char *want, int list) {
 	CFTypeRef opt = 0; { CFTypeRef *k = dlsym(cg, "kCGDisplayShowDuplicateLowResolutionModes"), *t = dlsym(cf, "kCFBooleanTrue"); void *kc = dlsym(cf, "kCFTypeDictionaryKeyCallBacks"), *vc = dlsym(cf, "kCFTypeDictionaryValueCallBacks");
 		CFTypeRef (*mk)(void *, const void **, const void **, CFIndex, const void *, const void *) = dlsym(cf, "CFDictionaryCreate"); if (k && t && mk) { const void *ks[1] = { *k }, *vs[1] = { *t }; opt = mk(0, ks, vs, 1, kc, vc); } }
 	CFTypeRef all = CopyAll(id, opt); CFIndex n = all ? CFArrayGetCount(all) : 0;
-	if (list) for (CFIndex i = 0; i < n; i++) { CFTypeRef m = CFArrayGetValueAtIndex(all, i); printf("mode: %lux%lu points, %lux%lu pixels\n", mw(m), mh(m), pw(m), ph(m)); }
+	if (list) for (CFIndex i = 0; i < n; i++) { CFTypeRef m = CFArrayGetValueAtIndex(all, i); { double (*rr)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetRefreshRate"); printf("mode: %lux%lu points, %lux%lu pixels, %.1f Hz\n", mw(m), mh(m), pw(m), ph(m), rr ? rr(m) : -1.0); } }
 	int W = 0, H = 0, S = 0; if (want) { const char *q = want; W = atoi(q); while (*q && *q != 'x') q++; if (*q) H = atoi(++q); while (*q && *q != '@') q++; if (*q) S = atoi(q + 1); }
 	if (W > 0 && H > 0 && S >= 1) {
 		CFTypeRef best = 0; long bd = 1L << 40; for (CFIndex i = 0; i < n; i++) { CFTypeRef m = CFArrayGetValueAtIndex(all, i); if ((int)(pw(m) / mw(m)) != S) continue;
@@ -678,7 +683,7 @@ static int display_setup(const char *want, int list) {
 			printf("display: mode %lux%lu points at %dx -> %s (error %d)\n", mw(best), mh(best), S, e ? "FAILED" : "set", e); usleep(1500000); }
 		else if (!best) printf("display: no mode with %d pixels per point\n", S);
 	}
-	CFTypeRef cur = CopyCur(id); if (cur && mw(cur) > 0) { sc = (int)((pw(cur) + mw(cur) / 2) / mw(cur)); if (sc < 1) sc = 1; if (sc > 3) sc = 3; printf("display: %lux%lu points, %lux%lu pixels, scale %d\n", mw(cur), mh(cur), pw(cur), ph(cur), sc); }
+	CFTypeRef cur = CopyCur(id); if (cur && mw(cur) > 0) { sc = (int)((pw(cur) + mw(cur) / 2) / mw(cur)); if (sc < 1) sc = 1; if (sc > 3) sc = 3; { double (*rr)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetRefreshRate"); printf("display: %lux%lu points, %lux%lu pixels, scale %d, refresh %.1f Hz\n", mw(cur), mh(cur), pw(cur), ph(cur), sc, rr ? rr(cur) : -1.0); } }
 	return 1;
 }
 int main(int argc, char **argv) {

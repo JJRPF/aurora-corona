@@ -49,7 +49,7 @@ struct win {
 	int32_t sc;                     /* pixels per point of the content (2 when the guest runs a HiDPI desktop); the tile and the protocol are in points */
 	int nc_on, nc_live, nc_buf, nc_x, nc_y, nc_w, nc_h, nc_sx, nc_sy, nc_sw, nc_sh;   /* no-copy route (plane-client.inc): the guest rectangle, whether a ring buffer is attached now */
 	struct wp_linux_drm_syncobj_surface_v1 *nc_ss;
-	uint64_t pr_t, pr_hash, pr_shows, pr_changed; uint32_t pr_s[512]; int pr_k;      /* the probe (CORONA_PROBE=1): input -> first changed picture, same definition on both routes */
+	uint64_t pr_t, pr_hash, pr_shows, pr_changed; uint64_t pr_lastchg; uint32_t pr_gap[512]; int pr_gk; uint32_t pr_s[512]; int pr_k;      /* the probe (CORONA_PROBE=1): input -> first changed picture, same definition on both routes */
 	uint8_t *shadow; struct buf bufs[NBUF]; int dirty; int dx0, dy0, dx1, dy1;
 	int focused;
 	int fs;                         /* the compositor has this tile full screen (from the configure states, so a Hyprland full-screen key counts too) */
@@ -449,7 +449,8 @@ static int cmp_u32(const void *a, const void *b) { uint32_t x = *(const uint32_t
 static void print_stats(double secs) {
 	for (int i = 0; i < MAXWIN; i++) if (wins[i].used && (wins[i].pr_k || wins[i].pr_shows)) {
 		struct win *w = &wins[i];
-		if (w->pr_shows) { fprintf(stderr, "corona-win: probe id=%u ring shows %.1f/s, of them with a different picture %.1f/s\n", w->id, w->pr_shows / secs, w->pr_changed / secs); w->pr_shows = w->pr_changed = 0; }
+		if (w->pr_shows) { static uint64_t last_shows, last_back; if (w->pr_gk) { qsort(w->pr_gap, (size_t)w->pr_gk, 4, cmp_u32); fprintf(stderr, "corona-win: probe id=%u gaps between different pictures: p50 %.1f ms p95 %.1f ms longest %.1f ms (n=%d)\n", w->id, w->pr_gap[w->pr_gk / 2] / 1000.0, w->pr_gap[(w->pr_gk * 95) / 100] / 1000.0, w->pr_gap[w->pr_gk - 1] / 1000.0, w->pr_gk); w->pr_gk = 0; }
+			fprintf(stderr, "corona-win: probe id=%u ring shows %.1f/s, of them with a different picture %.1f/s (Reims sent %.1f/s, given back %.1f/s)\n", w->id, w->pr_shows / secs, w->pr_changed / secs, (nc_shows - last_shows) / secs, (nc_gaveback - last_back) / secs); last_shows = nc_shows; last_back = nc_gaveback; w->pr_shows = w->pr_changed = 0; }
 		w->pr_k = 0;
 	}
 	for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].frames) {

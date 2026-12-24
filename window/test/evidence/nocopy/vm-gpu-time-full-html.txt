@@ -1,0 +1,17 @@
+GH-11: where the guest's GPU time goes while full.html runs (parked: early test version first)
+Setup: macos-nocopy VM, Reims ring12 build (d857bd19f + 9fed1afdc), no-copy route on, scale 2, guest display 2976x1916 @ 120 Hz mode, nested headless Hyprland.
+
+Pacing line (Reims' own, asked twice 10 s apart over QMP qom-set of the display device's x-write-counts, as `reims-ctl report` does):
+  full.html, tile full size : presents 14-18/s, interval p50 54-68 ms; gpu per frame p50 34-42 ms; gpu busy 59-61%; vCPU 107-111% of 4 (busiest 35-37%); our threads 17-18%
+  full.html, tile ~1/5 area : presents 21/s, interval p50 42 ms;            gpu per frame p50 29 ms;   gpu busy 63%
+  small.html (300x300 square): presents 55/s, interval p50 16.8 ms p99 58 ms; gpu per frame p50 2.1 ms;  gpu busy 12%
+  The ring copy is about 2 ms of a frame (window-ring-gpu histogram: p50 1.5-2 ms, p95 2-3 ms), so it is not what limits full.html.
+  The guest display offers 120 Hz (agent: "refresh 120.0 Hz"); Safari's requestAnimationFrame runs at 60.
+  A native Chromium on the same page in the same nested Hyprland reports page fps 58-60.
+
+Trace (REIMS_VGPU_TRACE, 15.8 s of full.html, 2305 command buffers completed, GPU time = cbdone gpu_end - gpu_start):
+  GPU time added up: 11.3 s in 15.8 s (72%).
+  1230 command buffers of 3 ms or more hold 93% of it (10.5 s; mean 8.5 ms, 31 of 20 ms or more, longest 31.5 ms); 747 are under 0.5 ms.
+  So a frame is a few heavy command buffers (about 78 a second of 3 ms or more), not many small ones, and they run one after another.
+  Not yet known (parked): which guest process each heavy buffer belongs to (Safari's canvas/compositing, WindowServer, or Reims' own texture takes); the guest's cbguest lines and rt's cbdone lines are numbered differently and need joining by commit time.
+  The trace window (xz, 16 s) is kept outside the repo: ~/.local/share/corona-reims-nocopy/traces/full-html-16s-ring12.trace.xz

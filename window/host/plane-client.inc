@@ -57,11 +57,13 @@ static void nc_send(const void *m, size_t n) { if (nc_fd >= 0) send(nc_fd, m, n,
 static void nc_leave(struct win *w) { w->nc_on = w->nc_live = 0; if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; } w->dirty = w->shadow != NULL; w->dx0 = w->dy0 = 0; w->dx1 = w->fw; w->dy1 = w->fh; }
 static void nc_tell_off(struct win *w, uint32_t why) { use(w); struct cw_nc_off o = { w->id, why }; send_msg(CW_NC_OFF, &o, sizeof o); }
 static void nc_give_back(int buf, uint64_t pt) { drmSyncobjTimelineSignal(drmfd, &bufrel_h[buf], &pt, 1); nc_gaveback++; }
+/* a buffer a window still shows is the compositor's until the next one replaces it: a still picture holds it for as long as it stays still */
+static int nc_shown_now(int buf) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on && wins[i].nc_buf == buf) return 1; return 0; }
 static void nc_ready(void) {        /* give buffers back whose windows have all let go */
 	uint64_t t = now_ns();
 	for (int i = 0; i < 16; i++) { struct npend *p = &npend[i]; if (!p->active) continue; int all = 1;
 		for (int k = 0; k < p->n; k++) { uint64_t v = 0; if (drmSyncobjQuery(drmfd, &wrel_h[p->idx[k]], &v, 1) || v < p->point[k]) { all = 0; break; } }
-		if (!all && t - p->t > 2000000000ull) { all = 1; nc_forced++; fprintf(stderr, "corona-win: no-copy: a buffer was not released in 2 s, given back\n"); }   /* never keep Reims waiting for a window that is gone or stuck */
+		if (!all && t - p->t > 2000000000ull && !nc_shown_now(p->buf)) { all = 1; nc_forced++; fprintf(stderr, "corona-win: no-copy: a buffer was not released in 2 s, given back\n"); }   /* never keep Reims waiting for a window that is gone or stuck */
 		if (all) { nc_give_back(p->buf, p->release_point); p->active = 0; } }
 }
 static int nc_pending(void) { for (int i = 0; i < 16; i++) if (npend[i].active) return 1; return 0; }
@@ -107,7 +109,7 @@ static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
 		if (!pp) { nc_give_back(s.id, s.release_point); goto out; }          /* too many outstanding: give it back, never hold Reims */
 		memset(pp, 0, sizeof *pp); pp->buf = (int)s.id; pp->release_point = s.release_point; pp->t = now_ns();
 		for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on && wins[i].kind == CW_KIND_TOPLEVEL) { uint64_t pt; if (nc_attach(&wins[i], (int)s.id, s.acquire_point, &pt)) { pp->idx[pp->n] = i; pp->point[pp->n++] = pt;
-			if (probe_on) { uint64_t hh = nc_crop_hash(&wins[i]); wins[i].pr_shows++; if (hh != wins[i].pr_hash) { wins[i].pr_hash = hh; wins[i].pr_changed++; probe_hit(&wins[i]); } } } }
+			if (probe_on) { uint64_t hh = nc_crop_hash(&wins[i]); wins[i].pr_shows++; if (hh != wins[i].pr_hash) { wins[i].pr_hash = hh; wins[i].pr_changed++; { uint64_t tn = now_ns(); if (wins[i].pr_lastchg && wins[i].pr_gk < 512) { uint64_t g = (tn - wins[i].pr_lastchg) / 1000; wins[i].pr_gap[wins[i].pr_gk++] = g > 0xffffffffu ? 0xffffffffu : (uint32_t)g; } wins[i].pr_lastchg = tn; } probe_hit(&wins[i]); } } } }
 		if (!pp->n) { nc_give_back(s.id, s.release_point); goto out; }
 		pp->active = 1; nc_shows++; nc_ready();
 	} else if (tag == PL_DETACH) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on) { nc_tell_off(&wins[i], 1); nc_leave(&wins[i]); } }
