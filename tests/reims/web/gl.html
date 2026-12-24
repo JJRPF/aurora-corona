@@ -1,0 +1,40 @@
+<!doctype html><meta charset=utf-8><title>reims gl load</title>
+<style>html,body{margin:0;background:#000;overflow:hidden}canvas{width:100vw;height:100vh;display:block}</style>
+<canvas id=c></canvas>
+<script>
+// WebGL2 load of our own: SIZE x SIZE RGBA8 render targets (NTEX of them, ~64 MB each at 4096), a fragment shader
+// with a long ALU loop, ping-pong between targets, plus a deterministic pass whose pixels are checked on the CPU.
+const q = new URLSearchParams(location.search), SIZE = +(q.get('size')||4096), NTEX = +(q.get('ntex')||6), LOOP = +(q.get('loop')||12);
+const c = document.getElementById('c'); c.width = innerWidth; c.height = innerHeight;
+const gl = c.getContext('webgl2', {antialias:false, powerPreference:'high-performance'});
+function report(o){ o.t = Date.now(); fetch('/report', {method:'POST', body: JSON.stringify(o)}).catch(()=>{}); }
+if (!gl) { report({error:'no webgl2'}); throw 0; }
+const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+report({start:true, renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : '?', vendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : '?', version: gl.getParameter(gl.VERSION), maxTex: gl.getParameter(gl.MAX_TEXTURE_SIZE), size:SIZE, ntex:NTEX});
+function sh(t, s){ const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) { report({error:'shader '+gl.getShaderInfoLog(o)}); throw 0; } return o; }
+function prog(fs){ const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, '#version 300 es\nvoid main(){vec2 v=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(v*2.0-1.0,0,1);}')); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p); return p; }
+const heavy = prog(`#version 300 es
+precision highp float; uniform sampler2D src; uniform float t; out vec4 o;
+void main(){ vec2 uv = gl_FragCoord.xy / ${SIZE}.0; vec4 a = texture(src, uv); float x = a.r + uv.x, y = a.g + uv.y;
+ for (int i = 0; i < ${LOOP}; i++) { x = sin(y * 3.1 + t) * 0.5 + 0.5 * cos(x * 2.3); y = sin(x * 1.7 - t) * 0.5 + 0.5 * cos(y * 4.1); }
+ o = vec4(fract(x), fract(y), fract(x * y), 1.0); }`);
+const det = prog(`#version 300 es
+precision highp float; out vec4 o;
+void main(){ ivec2 p = ivec2(gl_FragCoord.xy); o = vec4(float(p.x & 255) / 255.0, float(p.y & 255) / 255.0, float((p.x + p.y) & 255) / 255.0, 1.0); }`);
+const tex = [], fbo = [];
+for (let i = 0; i < NTEX; i++) { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, SIZE, SIZE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); tex.push(t); fbo.push(f); }
+gl.bindVertexArray(gl.createVertexArray());
+function pass(p, from, to, t){ gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[to]); gl.viewport(0, 0, SIZE, SIZE); gl.useProgram(p);
+  if (from >= 0) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex[from]); gl.uniform1i(gl.getUniformLocation(p, 'src'), 0); }
+  gl.uniform1f(gl.getUniformLocation(p, 't'), t); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+function fin(){ gl.finish(); }
+function check(){ pass(det, -1, 0, 0); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo[0]); let bad = 0, n = 0; const px = new Uint8Array(4);
+  for (const [x, y] of [[0,0],[1,0],[255,3],[256,300],[SIZE-1,SIZE-1],[1234 % SIZE,2345 % SIZE],[SIZE>>1,SIZE>>2]]) { gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); n++;
+    const w = [x & 255, y & 255, (x + y) & 255, 255]; if (px.some((v, i) => Math.abs(v - w[i]) > 1)) { if (!check.shown) { check.shown = 1; report({firstMismatch: [x, y], got: Array.from(px), want: w}); } bad++; } } return [n, bad]; }
+let frames = 0, last = performance.now(), lastN = 0, chk = [0, 0], i = 0; c.addEventListener('webglcontextlost', () => report({error:'context lost'}));
+function frame(now){ const t = now / 1000; for (let k = 0; k < 2; k++) { pass(heavy, i % NTEX, (i + 1) % NTEX, t); i++; } fin(); frames++;
+  if (now - last > 5000) { const r = check(); chk[0] += r[0]; chk[1] += r[1]; gl.finish(); report({fps: +((frames - lastN) * 1000 / (now - last)).toFixed(2), frames, glError: gl.getError(), checked: chk[0], mismatches: chk[1]}); last = now; lastN = frames; }
+  requestAnimationFrame(frame); }
+requestAnimationFrame(frame);
+</script>
