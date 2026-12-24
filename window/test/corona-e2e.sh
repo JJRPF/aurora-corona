@@ -1,0 +1,51 @@
+#!/bin/bash
+# corona-e2e.sh cold|warm APP [second] OUTFILE
+#   Runs `scripts/corona open APP` in a nested headless Hyprland and checks, with times:
+#   the app appears as a TILED window (floating False) within the limit; optionally a second window (Cmd+N) gives a second tile;
+#   SIGINT (what Ctrl-C sends) leaves nothing behind: no tiles, no host client on the port, no tunnel, no helper in the guest.
+#   cold = the VM is shut down first (corona has to start it, log in, install the helper); warm = it is already running.
+#   Needs the guest password file and 10 GB free memory for a cold start. Appends one result line to OUTFILE; exit 0 = pass.
+mode=$1; app=$2; second=$3; out=${4:-/dev/stdout}; [ "$second" = second ] || { out=${3:-$out}; second=; }
+here=$(cd "$(dirname "$0")" && pwd); root=$here/../..; HL=$here/hl.sh; INJ=$root/window/host/inject
+REIMS=$(ls $HOME/.local/opt/reims/pkg/*/bin/reims-ctl | tail -1); G=$root/scripts/guest.sh
+PORT=${CORONA_PORT:-7077}; LIMIT_TILE=$([ "$mode" = cold ] && echo 300 || echo 60); fail=; t0=
+log() { echo "[$(date +%T)] $*" >&2; }
+vm_up() { "$REIMS" list | grep -q "^macos .*running"; }
+if [ "$mode" = cold ] && vm_up; then
+  log "shutting the VM down for a cold start"; "$G" ssh 'sudo -S shutdown -h now' < $HOME/.local/opt/reims/secret/guest-password >/dev/null 2>&1; sleep 25
+  XDG_RUNTIME_DIR=/run/user/$(id -u) "$REIMS" stop macos >/dev/null 2>&1
+fi
+if [ "$mode" = warm ] && ! vm_up; then log "warm run needs the VM running"; exit 2; fi
+"$HL" stop >/dev/null 2>&1; PORT=7099 "$HL" start >/dev/null 2>&1; eval "$("$HL" env)"
+tiles() { hyprctl clients -j | python3 -c "import json,sys;print(' '.join(('F' if w['floating'] else 'T')+w['class'] for w in json.load(sys.stdin)))"; }
+cl=$(mktemp); t0=$(date +%s.%N)
+python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' "$root/scripts/corona" open "$app" >$cl 2>&1 &
+cpid=$!
+t_tile=; t_second=
+for i in $(seq $((LIMIT_TILE * 2))); do
+  t=$(tiles); case "$t" in *"T$app"*|*"T${app// /}"*) t_tile=$(echo "$(date +%s.%N) - $t0" | bc); break;; esac
+  kill -0 $cpid 2>/dev/null || break; sleep 0.5
+done
+[ -n "$t_tile" ] || fail="no tiled window of $app within ${LIMIT_TILE}s (tiles: $(tiles)); corona said: $(tail -n 3 $cl | tr '\n' '|')"
+if [ -z "$fail" ] && [ -n "$second" ]; then
+  sleep 4; "$INJ" move 900 600 >/dev/null 2>&1; "$INJ" click 900 600 >/dev/null 2>&1; sleep 1; t1=$(date +%s.%N); "$INJ" key +125 49 -125 >/dev/null 2>&1
+  for i in $(seq 40); do n=$(tiles | wc -w); [ "$n" -ge 2 ] && { t_second=$(echo "$(date +%s.%N) - $t1" | bc); break; }; sleep 0.5; done
+  [ -n "$t_second" ] || fail="no second tile after Cmd+N (tiles: $(tiles))"
+fi
+sleep 3; t2=$(date +%s.%N); kill -INT $cpid 2>/dev/null
+gone=
+for i in $(seq 40); do
+  left=
+  kill -0 $cpid 2>/dev/null && left="$left corona"
+  [ -n "$(tiles)" ] && left="$left tiles"
+  ss -ltn | grep -q ":$PORT " && left="$left host-client-port"
+  pgrep -f "guest.sh tunnel $PORT" >/dev/null && left="$left tunnel"
+  [ -z "$left" ] && { gone=$(echo "$(date +%s.%N) - $t2" | bc); break; }; sleep 0.5
+done
+[ -n "$gone" ] || fail="$fail; left behind after Ctrl-C:$left"
+helper=$("$G" ssh 'launchctl print gui/$(id -u)/corona.agent 2>/dev/null | grep -c "state = running"' 2>/dev/null)
+[ "$helper" = 0 ] || fail="$fail; the guest helper is still running"
+"$HL" stop >/dev/null 2>&1
+res=PASS; [ -n "$fail" ] && res="FAIL $fail"
+printf '%s %s %s: tile %ss, second tile %ss, all gone %ss after Ctrl-C: %s\n' "$(date +%F\ %T)" "$mode" "$app" "${t_tile:--}" "${t_second:--}" "${gone:--}" "$res" | tee -a "$out"
+rm -f $cl; [ -z "$fail" ]

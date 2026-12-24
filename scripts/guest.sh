@@ -4,6 +4,7 @@
 #        guest.sh ssh CMD...   |   guest.sh scp SRC... DEST   (DEST like :path means in the guest)
 PW=${REIMS_PW_FILE:-$HOME/.local/opt/reims/secret/guest-password}; U=testtesttest
 d=$(mktemp -d); printf '#!/bin/sh\ncat %s\n' "$PW" > $d/ap; chmod 700 $d/ap
+trap 'rm -rf $d' EXIT INT TERM
 export SSH_ASKPASS=$d/ap SSH_ASKPASS_REQUIRE=force
 O="-o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 m=$1; shift

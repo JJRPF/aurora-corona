@@ -353,10 +353,14 @@ static int ax_is_sheet(double cx, double cy) {
 /* Is the window fixed in size (Calculator)? Try to make it bigger; if it stays, the host is told min = max in the add message, so the
  * compositor floats the tile at that size instead of tiling a mostly black rectangle. The size is put back if it did change. */
 static void probe_fixed(struct gw *g) {
-	if (!g->ax) return; int x = (int)g->t.x, y = (int)g->t.y, w = (int)g->t.w, h = (int)g->t.h, rw = 0, rh = 0;
+	if (!g->ax) return; int x = (int)g->t.x, y = (int)g->t.y, w = (int)g->t.w, h = (int)g->t.h, rw = 0, rh = 0, r2, r3;
+	/* fixed = it refuses to grow AND refuses to shrink. A window that only stops growing at the screen edge (Safari at full size) is not fixed. */
 	ax_resize(g->ax, x, y, w + 80, h + 80, &rw, &rh);
-	if (rw > 0 && rw < w + 40 && rh < h + 40) { g->fixw = rw; g->fixh = rh; printf("window %d is fixed size %dx%d: the host will float it\n", (int)g->t.id, rw, rh); }
-	else { int r2, r3; ax_resize(g->ax, x, y, w, h, &r2, &r3); }
+	int grew = rw >= w + 40 || rh >= h + 40; int shrank = 0;
+	if (!grew) { ax_resize(g->ax, x, y, w - 80, h - 80, &r2, &r3); shrank = (r2 > 0 && r2 <= w - 40) || (r3 > 0 && r3 <= h - 40); }
+	if (!grew && !shrank && rw > 0) { g->fixw = rw < r2 ? rw : r2; g->fixh = rh < r3 ? rh : r3; if (!g->fixw) g->fixw = rw; if (!g->fixh) g->fixh = rh;
+		printf("window %d is fixed size %dx%d: the host will float it\n", (int)g->t.id, g->fixw, g->fixh); }
+	ax_resize(g->ax, x, y, w, h, &r2, &r3);
 }
 static int add_toplevel(int id, int pid, const char *owner, const char *name, double x, double y, double w, double h) {
 	for (int i = 0; i < MAXTOP; i++) if (gws[i].dead && !gws[i].is_popup) { struct gw *g = &gws[i]; free(g->cur); free(g->prev); free(g->sbuf); free(g->mbuf); memset(g, 0, sizeof *g);
@@ -401,16 +405,37 @@ static struct gw *new_popup(void) {
 	return 0;
 }
 static unsigned long long last_scan;
+/* macOS draws banners (for example "winstream can run in the background") over whatever is on the display, and the display stream
+ * captures them. A filter that leaves them out costs half the speed, so press the banner stack's own Clear All / Close button instead. */
+static int has(const char *h, const char *n) { size_t m = strlen(n); for (; *h; h++) if (!memcmp(h, n, m)) return 1; return 0; }
+static int press_clear(AXRef el, int depth, int *seen_any) {
+	if (!el || depth > 9) return 0; CFTypeRef kr = CFStringCreateWithCString(0, "AXRole", 0x08000100), kt = CFStringCreateWithCString(0, "AXTitle", 0x08000100),
+		kd = CFStringCreateWithCString(0, "AXDescription", 0x08000100), kc = CFStringCreateWithCString(0, "AXChildren", 0x08000100), kp = CFStringCreateWithCString(0, "AXPress", 0x08000100);
+	CFTypeRef v = 0; char role[64] = "", tt[128] = "", dd[128] = "";
+	if (AXUIElementCopyAttributeValue(el, kr, &v) == 0 && v) CFStringGetCString(v, role, sizeof role, 0x08000100);
+	v = 0; if (AXUIElementCopyAttributeValue(el, kt, &v) == 0 && v) CFStringGetCString(v, tt, sizeof tt, 0x08000100);
+	v = 0; if (AXUIElementCopyAttributeValue(el, kd, &v) == 0 && v) CFStringGetCString(v, dd, sizeof dd, 0x08000100);
+	if (!strcmp(role, "AXButton") && (has(tt, "Clear") || has(dd, "Clear"))) { *seen_any = 1; return AXUIElementPerformAction(el, kp) == 0; }
+	CFTypeRef ch = 0; if (AXUIElementCopyAttributeValue(el, kc, &ch) != 0 || !ch) return 0;
+	CFIndex n = CFArrayGetCount(ch); for (CFIndex i = 0; i < n; i++) if (press_clear((AXRef)CFArrayGetValueAtIndex(ch, i), depth + 1, seen_any)) return 1;
+	return 0;
+}
+static unsigned long long last_clear; static int cleared_total;
+static void clear_banners(int pid) {
+	unsigned long long t = now_ns(); if (t - last_clear < 700000000ull) return; last_clear = t;
+	int any = 0; if (press_clear(AXUIElementCreateApplication(pid), 0, &any)) { if (++cleared_total <= 3) printf("notification banners cleared\n"); }
+}
 static void scan_windows(void) {
 	if (now_ns() - last_scan < 150000000ull) return; last_scan = now_ns();
 	CFTypeRef kNum = key("kCGWindowNumber"), kOwner = key("kCGWindowOwnerName"), kName = key("kCGWindowName"), kPid = key("kCGWindowOwnerPID"), kLayer = key("kCGWindowLayer"), kBounds = key("kCGWindowBounds");
 	CFTypeRef list = CGWindowListCopyWindowInfo(1 | 16, 0); if (!list) return; CFIndex n = CFArrayGetCount(list);
 	CFTypeRef kx = CFStringCreateWithCString(0, "X", 0x08000100), ky = CFStringCreateWithCString(0, "Y", 0x08000100), kw = CFStringCreateWithCString(0, "Width", 0x08000100), kh = CFStringCreateWithCString(0, "Height", 0x08000100);
-	char seen[MAXW] = { 0 }, sheet_seen[8] = { 0 };
+	char seen[MAXW] = { 0 }, sheet_seen[8] = { 0 }; int nc_pid = 0;
 	for (CFIndex i = 0; i < n; i++) {
 		CFTypeRef d = CFArrayGetValueAtIndex(list, i); double id = 0, pid = 0, layer = 0, x = 0, y = 0, w = 0, h = 0; char owner[96], name[160];
 		num(d, kNum, &id); num(d, kPid, &pid); num(d, kLayer, &layer); str(d, kOwner, owner, sizeof owner); str(d, kName, name, sizeof name);
 		CFTypeRef b = CFDictionaryGetValue(d, kBounds); if (b) { num(b, kx, &x); num(b, ky, &y); num(b, kw, &w); num(b, kh, &h); }
+		if (layer > 0 && !strcmp(owner, "NotificationCenter")) nc_pid = (int)pid;
 		int is_sh = 0; for (int q = 0; q < nsheet; q++) if (sheet_id[q] == (int)id) { sheet_seen[q] = 1; is_sh = 1; } if (is_sh) continue;
 		struct gw *known = 0; for (int k = 0; k < ngw; k++) if (!gws[k].dead && gws[k].t.id == (int)id) known = &gws[k];
 		if (known) { seen[known - gws] = 1; if (!known->is_popup && strcmp(name, known->t.name)) { strncpy(known->t.name, name, sizeof known->t.name - 1); if (known->added) { struct cw_win_title tt = { (unsigned)known->t.id, (uint16_t)strlen(name), 0 }; send_msg(CW_WIN_TITLE, &tt, sizeof tt, name, tt.titlelen); } }
@@ -431,7 +456,7 @@ static void scan_windows(void) {
 		printf("popup %d appeared: layer %d, window %dx%d at (%d,%d), inside window %d at (%d,%d)\n", (int)id, (int)layer, (int)w, (int)h, (int)x, (int)y, g->parent, g->px, g->py);
 		seen[g - gws] = 1; g->added_ok = 1;
 	}
-	CFRelease(list);
+	CFRelease(list); if (nc_pid) clear_banners(nc_pid);
 	for (int q = 0; q < nsheet; ) if (!sheet_seen[q]) { printf("sheet %d went away\n", sheet_id[q]); for (int r = q; r < nsheet - 1; r++) sheet_id[r] = sheet_id[r + 1]; nsheet--; for (int r = q; r < nsheet; r++) sheet_seen[r] = sheet_seen[r + 1]; } else q++;
 	for (int k = 0; k < ngw; k++) if (!gws[k].dead && !seen[k] && gws[k].added_ok) remove_win(&gws[k], gws[k].is_popup ? "it went away" : "the window closed or the app quit");
 }
