@@ -41,7 +41,7 @@ struct win {
 	int32_t pend_w, pend_h;         /* last size the compositor asked for (0 = no preference) */
 	int32_t sent_w, sent_h;         /* last size sent to the guest */
 	int inflight;
-	int32_t minw, minh;
+	int32_t minw, minh, maxw, maxh;
 	int32_t fw, fh;                 /* content (shadow) size */
 	uint8_t *shadow; struct buf bufs[NBUF]; int dirty; int dx0, dy0, dx1, dy1;
 	int focused;
@@ -275,6 +275,16 @@ static void on_geom(const uint8_t *b, size_t n) {
 		if (g.h > w->sent_h && g.h > w->minh) w->minh = g.h;
 		xdg_toplevel_set_min_size(w->tl, w->minw, w->minh); wl_surface_commit(w->surf);
 		fprintf(stderr, "corona-win: id=%u learned min size %dx%d\n", g.id, w->minw, w->minh);
+	}
+	/* the app took LESS than we asked for (Calculator and the like): that is its maximum. With min == max the compositor floats the
+	 * tile at the app's own size instead of tiling it as a mostly black rectangle. */
+	if (w->tl && (g.w + 8 <= w->sent_w || g.h + 8 <= w->sent_h)) {
+		if (g.w + 8 <= w->sent_w) w->maxw = g.w;
+		if (g.h + 8 <= w->sent_h) w->maxh = g.h;
+		if (w->maxw > 0 && w->maxh > 0 && w->maxw == g.w && w->maxh == g.h) {
+			xdg_toplevel_set_min_size(w->tl, g.w, g.h); xdg_toplevel_set_max_size(w->tl, g.w, g.h); wl_surface_commit(w->surf);
+			fprintf(stderr, "corona-win: id=%u is fixed size %dx%d: min = max, so the compositor can float it\n", g.id, g.w, g.h);
+		} else if (w->maxw > 0 || w->maxh > 0) { xdg_toplevel_set_max_size(w->tl, w->maxw, w->maxh); wl_surface_commit(w->surf); }
 	}
 	if (w->tl && w->pend_w > 0 && w->pend_h > 0 && (w->pend_w != w->sent_w || w->pend_h != w->sent_h) && (w->pend_w != g.w || w->pend_h != g.h))
 		send_configure(w, w->pend_w, w->pend_h);

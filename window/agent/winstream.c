@@ -89,7 +89,7 @@ static int ax_resize(AXRef win, int lx, int ly, int w, int h, int *rw, int *rh) 
 #define MAXW 16
 static int corner_r = 16;
 #define MAXTOP 8
-struct gw { int lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
+struct gw { int lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
 static unsigned long long acc_cap, acc_copy, acc_send, acc_caps, acc_sent;   /* ns spent per stage, for the perf line */
 static struct gw gws[MAXW]; static int ngw;
 static struct CGRect nullrect = { __builtin_inf(), __builtin_inf(), 0, 0 };
@@ -108,7 +108,7 @@ static int emit(struct gw *g, const unsigned char *src, int w, int h, int bpr, u
 				int xs[2] = { cx, w - 1 - cx }, ys[2] = { cy, h - 1 - cy };
 				for (int q = 0; q < 4; q++) { uint8_t *p = cur + ((size_t)ys[q >> 1] * w + xs[q & 1]) * 4; for (int c = 0; c < 4; c++) p[c] = (uint8_t)(p[c] * a); } } }
 		if (!g->added) {
-			struct cw_win_add a = { (unsigned)t->id, g->is_popup ? CW_KIND_POPUP : CW_KIND_TOPLEVEL, (unsigned)g->parent, w, h, 1000, 0, 0, 0, 0, g->px, g->py, (uint16_t)strlen(t->owner), (uint16_t)strlen(t->name) };
+			struct cw_win_add a = { (unsigned)t->id, g->is_popup ? CW_KIND_POPUP : CW_KIND_TOPLEVEL, (unsigned)g->parent, w, h, 1000, g->fixw, g->fixh, g->fixw, g->fixh, g->px, g->py, (uint16_t)strlen(t->owner), (uint16_t)strlen(t->name) };
 			char x[256]; memcpy(x, t->owner, a.applen); memcpy(x + a.applen, t->name, a.titlelen); send_msg(CW_WIN_ADD, &a, sizeof a, x, a.applen + a.titlelen); g->added = 1;
 		}
 		struct cw_rect r = { 0, 0, w, h }; int send = 1;
@@ -350,10 +350,19 @@ static int ax_is_sheet(double cx, double cy) {
 		if (!strcmp(rs, "AXSheet")) return 1; CFTypeRef par = 0; if (AXUIElementCopyAttributeValue(el, kpar, &par) != 0) break; el = par; }
 	return 0;
 }
+/* Is the window fixed in size (Calculator)? Try to make it bigger; if it stays, the host is told min = max in the add message, so the
+ * compositor floats the tile at that size instead of tiling a mostly black rectangle. The size is put back if it did change. */
+static void probe_fixed(struct gw *g) {
+	if (!g->ax) return; int x = (int)g->t.x, y = (int)g->t.y, w = (int)g->t.w, h = (int)g->t.h, rw = 0, rh = 0;
+	ax_resize(g->ax, x, y, w + 80, h + 80, &rw, &rh);
+	if (rw > 0 && rw < w + 40 && rh < h + 40) { g->fixw = rw; g->fixh = rh; printf("window %d is fixed size %dx%d: the host will float it\n", (int)g->t.id, rw, rh); }
+	else { int r2, r3; ax_resize(g->ax, x, y, w, h, &r2, &r3); }
+}
 static int add_toplevel(int id, int pid, const char *owner, const char *name, double x, double y, double w, double h) {
 	for (int i = 0; i < MAXTOP; i++) if (gws[i].dead && !gws[i].is_popup) { struct gw *g = &gws[i]; free(g->cur); free(g->prev); free(g->sbuf); free(g->mbuf); memset(g, 0, sizeof *g);
 		g->t.id = id; g->t.pid = pid; g->t.x = x; g->t.y = y; g->t.w = w; g->t.h = h; strncpy(g->t.owner, owner, sizeof g->t.owner - 1); strncpy(g->t.name, name, sizeof g->t.name - 1);
 		g->ax = find_ax_window(pid, &g->t, 1); if (!g->ax) { g->dead = 1; return 0; }
+		probe_fixed(g);
 		g->slot = i; g->cw = (int)w; g->ch = (int)h; g->ox = (int)x; g->oy = (int)y; g->added_ok = 1;
 		printf("window %d appeared: %s %dx%d, it gets its own tile\n", id, owner, (int)w, (int)h); relayout(); return 1; }
 	return 0;
@@ -486,7 +495,7 @@ int main(int argc, char **argv) {
 		if (!g->t.id) { printf("no window found for \"%s\"\n", want[i]); continue; }
 		g->slot = ngw; if (trusted) g->ax = find_ax_window(g->t.pid, &g->t, 0);
 		printf("window %d (slot %d): pid=%d %dx%d owner=\"%s\" title=\"%s\", accessibility element %s\n", g->t.id, g->slot, g->t.pid, (int)g->t.w, (int)g->t.h, g->t.owner, g->t.name, g->ax ? "found" : "not found");
-		g->cw = (int)g->t.w; g->ch = (int)g->t.h; g->added_ok = 1;
+		probe_fixed(g); g->cw = (int)g->t.w; g->ch = (int)g->t.h; g->added_ok = 1;
 		ngw++;
 	}
 	if (!ngw) { printf("no window to show\n"); return 1; }
