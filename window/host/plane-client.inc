@@ -127,9 +127,9 @@ static void nc_read(void) {
 /* CORONA_NOCOPY_OFFFILE: while this file exists the route is off (Reims is disconnected, every window gets frames); delete it and the route comes back.
  * For comparing the two routes in one session without restarting anything. */
 static int nc_forced_off(void) { const char *f = getenv("CORONA_NOCOPY_OFFFILE"); return f && *f && access(f, F_OK) == 0; }
-/* the watchdog: input went to a window on the ring and no picture came in 1.5 s: the route may have stopped (or the picture is still): that window goes back to frames at once, which are never stale */
-static void nc_arm(struct win *w) { if (w && w->nc_on && !w->nc_wd) w->nc_wd = now_ns() + 1500000000ull; }
-static void nc_watchdog(void) { uint64_t t = now_ns(); for (int i = 0; i < MAXWIN; i++) { struct win *w = &wins[i]; if (w->used && w->nc_on && w->nc_wd && t > w->nc_wd) { w->nc_wd = 0; fprintf(stderr, "corona-win: id=%u: no picture from the ring 1.5 s after input: back to frames\n", w->id); nc_tell_off(w, 3); nc_leave(w); } } }
+/* the watchdog: input went to a window on the ring and no picture came in 3 s: the route may have stopped (or the picture is still): that window goes back to frames at once, which are never stale */
+static void nc_arm(struct win *w) { if (w && w->nc_on && !w->nc_wd) w->nc_wd = now_ns() + 3000000000ull; }
+static void nc_watchdog(void) { uint64_t t = now_ns(); for (int i = 0; i < MAXWIN; i++) { struct win *w = &wins[i]; if (w->used && w->nc_on && w->nc_wd && t > w->nc_wd) { w->nc_wd = 0; fprintf(stderr, "corona-win: id=%u: no picture from the ring 3 s after input: back to frames\n", w->id); nc_tell_off(w, 3); nc_leave(w); } } }
 static void nc_tick(void) {        /* connect (again) to Reims; the hello lists the formats this compositor takes */
 	if (!nc_on_env) return;
 	if (nc_forced_off()) { if (nc_fd >= 0) nc_drop("route switched off"); return; }

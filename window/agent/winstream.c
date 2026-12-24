@@ -392,7 +392,7 @@ static void sck_sync(void) {
 		if (nocopy_on) {       /* every window on the no-copy route: nothing is captured, and the capture costs the guest a copy per frame (measured in the guest log: 20 to 50 ms each); the stream comes back when a window needs frames */
 			static unsigned long long idle_since; int need = 0, any = 0;
 			for (int i = 0; i < MAXW; i++) { struct gw *g = &gws[i]; if (g->dead) continue; any = 1; if (!g->nc_en) need = 1; }
-			if (any && !need) { if (!idle_since) idle_since = now_ns(); if (top_stream && now_ns() - idle_since > 3000000000ull) { stop_stream(&top_stream); sig_applied[0] = 0; printf("sck: every window is on the no-copy route: display stream stopped\n"); } return; }
+			if (any && !need) { if (!idle_since) idle_since = now_ns(); /* the capture stream is left running: stopping it saved nothing measurable and starting it again cost about 2 s on the first input after a fall back */ (void)idle_since; return; }
 			idle_since = 0; }
 		if (!top_stream && now_ns() >= next_try[0]) { int dummy = 0; unsigned long long a = now_ns(); if (apply_filter(&top_stream, &dummy, 1)) printf("sck: display stream started (%llu ms)\n", (now_ns() - a) / 1000000); else next_try[0] = now_ns() + 1000000000ull; }
 		return; }

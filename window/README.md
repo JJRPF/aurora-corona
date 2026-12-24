@@ -1,3 +1,38 @@
+# GH-11 early test: macOS windows without copying frames (opt in)
+
+**Run this** in a terminal inside your Hyprland session, from this checkout (Safari shown as an example, any app works):
+
+    scripts/corona open Safari nocopy=on
+
+What is different: the pixels of the macOS windows reach your screen as a GPU image (dma-buf) that Hyprland shows directly, one Linux window per Mac window,
+instead of copied frames. In the measurements (nested Hyprland, scale 2, 3024x1964@120, see `window/test/evidence/nocopy/vm-measure.txt`) typing and scrolling are
+about 2 to 3 times faster than on the copy route and a window where a part changes (a spinner, a small video, typing) shows about 60 different pictures per second.
+A page where every pixel changes (the full-window test page) still shows only 15 to 20 pictures per second: the guest's GPU needs 30 to 40 ms per such frame (measured, `window/test/evidence/nocopy/vm-gpu-time-full-html.txt`).
+
+Which VM and disk: `nocopy=on` uses the VM **`macos-nocopy`**, a copy (reflink) of the `macos` disk, run with the changed Reims build that lives *beside* the installed one
+(`~/.local/share/corona-reims-nocopy/built-qemu-path.txt`, or set `CORONA_NOCOPY_QEMU`). Safari data (tabs, logins, history) in `macos-nocopy` is separate from `macos`; what you
+change in one is not in the other. The installed Reims and the `macos` disk are never touched. Only one macOS VM runs at a time: `nocopy=on` shuts `macos` down first,
+and a plain `scripts/corona open Safari` shuts `macos-nocopy` down and starts `macos` again. The Reims window of the changed build is moved to a hidden special
+workspace (a runtime window rule, gone when Hyprland reloads its config) and never takes focus.
+
+**The way back:** `scripts/corona stop` (stops the VM too), then plain `scripts/corona open Safari` as before. To drop only the new route while it runs (the windows
+keep working with copied frames): `touch ~/.cache/corona/nocopy.off` (and `rm` it to switch it on again). Ctrl-C in the terminal stops the helper; the VM keeps running until `scripts/corona stop`.
+
+Times (measured, this host): VM off to window about 50 to 75 s, VM already running about 5 s.
+
+**Known problems** (what to expect, none loses input):
+- A window that another Mac window of ours overlaps (a popup, a menu, a second window on top) goes back to copied frames while it overlaps (the log says "back to frames"); so do menus and the Safari address-bar suggestions. It returns to the new route by itself after a short wait.
+- Windows of other Mac apps over ours are not detected: the part under them is shown as the Mac drew it.
+- If Hyprland makes the tile larger than the Mac screen allows (a fullscreen tile bigger than the guest screen minus its menu bar) the Mac window stays smaller than the tile.
+- Dragging by the title with a synthetic pointer did not move the window in the nested test (`xdg_toplevel_move` is requested; not verified with a real mouse).
+- Every-pixel animations stay at 15 to 20 pictures per second (above); the cause is the guest's GPU time, not the copy (about 2 ms) or the route.
+- Safari's WebGL page: the canvas clear colour shows, the page's own triangle strip did not draw in the VM on either route (test page problem or guest, not found).
+- If the route ever stops (Reims says "detach", the connection drops, or no picture arrives 3 s after input) the window goes back to copied frames by itself.
+
+Details and the measurements: `window/NOCOPY.md`. Everything below is the GH-7 text.
+
+---
+
 # GH-7: one macOS window as one Wayland window
 
 ## Try it (on your real screen)

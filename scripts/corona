@@ -157,6 +157,6 @@ cmd_open() {
 case $1 in
   open) shift; cmd_open "$@";;
   status) vm_running macos && echo "VM: running (macos, installed Reims)" || { vm_running macos-nocopy && echo "VM: running (macos-nocopy, changed Reims)" || echo "VM: stopped"; }; pgrep -F $S/tunnel.pid >/dev/null 2>&1 && echo "tunnel: up" || echo "tunnel: down";;
-  stop) if vm_running macos; then stop_vm macos 2222; fi; if vm_running $NCVM; then stop_vm $NCVM $NCPORT; fi;;
+  stop) if vm_running macos; then stop_vm macos 2222; fi; if vm_running $NCVM; then stop_vm $NCVM $NCPORT; fi; vm_running $NCVM || rm -f $NCSOCK;;
   *) echo "usage: corona open APP [fps=N] [nocopy=on] | status | stop"; exit 2;;
 esac
