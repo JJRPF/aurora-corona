@@ -1,0 +1,72 @@
+#!/bin/bash
+# corona: run a macOS app from the guest VM as tiles in the current Wayland session.
+#   corona open APP [fps=N]   start what is needed (VM, helper, tunnel, host client), open APP, show its windows as tiles;
+#                             returns when the last window of APP is closed (or on Ctrl-C). New windows of APP become new tiles.
+#   corona status | corona stop     (stop = shut the VM down cleanly)
+# The helper lives at /private/tmp/winstream because the Screen Recording and Accessibility grants of the test VM are for that path.
+# What it starts it also stops (by pid). The VM is left running unless `corona stop`.
+here=$(cd "$(dirname "$0")" && pwd); root=$here/..; G=$here/guest.sh; V="python3 -I $here/vmin.py"
+PORT=${CORONA_PORT:-7077}; S=$HOME/.cache/corona; mkdir -p $S
+REIMS=${REIMS_CTL:-$(ls $HOME/.local/opt/reims/pkg/*/bin/reims-ctl 2>/dev/null | tail -1)}
+QMP=${CORONA_QMP:-$HOME/.local/share/reims-ctl/vms/macos/qmp.sock}
+PWF=${REIMS_PW_FILE:-$HOME/.local/opt/reims/secret/guest-password}
+GH=/Users/testtesttest; D=.corona        # guest home and the helper's directory (relative to it)
+say() { echo "corona: $*" >&2; }
+vm_running() { "$REIMS" list 2>/dev/null | grep -q "^macos .*running"; }
+guest_up() { $G ssh true 2>/dev/null; }
+
+ensure_vm() {
+  if ! vm_running; then
+    avail=$(free -g | awk '/^Mem:/{print $7}'); [ "${avail:-0}" -ge 10 ] || { say "only ${avail}G memory available, the VM needs 10G: not starting"; exit 1; }
+    say "starting the VM (8 GB, 4 CPUs)"; "$REIMS" start macos --headless >/dev/null || exit 1; started_vm=1
+  fi
+  for i in $(seq 60); do guest_up && break; [ $i = 60 ] && { say "the guest does not answer on ssh"; exit 1; }; sleep 5; done
+  if ! $G ssh 'who | grep -q console'; then
+    say "logging in at the guest's login window"; sleep 3; $V "$QMP" click 960 980; sleep 1; $V "$QMP" type "@$PWF"; $V "$QMP" key ret
+    for i in $(seq 40); do $G ssh 'who | grep -q console' && break; sleep 3; done
+  fi
+  $G ssh 'pgrep -q caffeinate || (nohup caffeinate -d -i -u -t 28800 >/dev/null 2>&1 &); defaults write com.apple.dock autohide -bool true; true' >/dev/null
+}
+
+ensure_helper() {
+  bin=$root/window/agent/out/winstream; [ -x $bin ] || (cd $root/window/agent && ./build.sh winstream >/dev/null) || { say "cannot build the helper"; exit 1; }
+  want=$(md5sum < $bin | cut -d' ' -f1); have=$($G ssh "[ -x /private/tmp/winstream ] && cat ~/$D/build.md5 2>/dev/null" 2>/dev/null)
+  if [ "$want" != "$have" ]; then
+    say "installing the helper in the guest"
+    $G ssh "mkdir -p ~/$D" && $G scp $bin :/private/tmp/winstream >/dev/null || { say "cannot copy the helper"; exit 1; }
+    $G ssh "cd /private/tmp && security unlock-keychain -p corona corona-dev.keychain; H=\$(security find-identity corona-dev.keychain | awk '/corona-dev/{print \$2; exit}'); codesign -f -s \$H -i corona.winstream --keychain ~/Library/Keychains/corona-dev.keychain-db winstream && echo $want > ~/$D/build.md5" >/dev/null 2>&1 || { say "cannot sign the helper (run window/agent/make-signing-identity.sh once)"; exit 1; }
+  fi
+  # the LaunchAgent is installed once with fixed arguments (a file); installing a new one every time makes macOS show a notification each time
+  $G ssh "L=corona.agent; P=\$HOME/Library/LaunchAgents/\$L.plist; if ! launchctl print gui/\$(id -u)/\$L >/dev/null 2>&1; then mkdir -p \$HOME/Library/LaunchAgents; cat > \$P <<PL
+<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\"><dict><key>Label</key><string>\$L</string><key>ProgramArguments</key><array><string>/private/tmp/winstream</string><string>@$GH/$D/args</string></array>
+<key>StandardOutPath</key><string>$GH/$D/agent.log</string><key>StandardErrorPath</key><string>$GH/$D/agent.log</string></dict></plist>
+PL
+launchctl bootstrap gui/\$(id -u) \$P; fi"
+}
+
+cmd_open() {
+  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [fps=N]"; exit 2; }
+  [ -n "$WAYLAND_DISPLAY" ] || { say "no WAYLAND_DISPLAY: run it inside the Wayland session whose tiles you want"; exit 1; }
+  started_vm=0; ensure_vm; ensure_helper
+  if ! ss -ltn 2>/dev/null | grep -q ":$PORT "; then
+    [ -x $root/window/host/corona-win ] || make -C $root/window/host >/dev/null || exit 1
+    "$root/window/host/corona-win" $PORT >$S/win.log 2>&1 & echo $! > $S/win.pid; win_pid=$!; sleep 0.5
+  fi
+  if ! pgrep -F $S/tunnel.pid >/dev/null 2>&1; then $G tunnel $PORT >$S/tunnel.log 2>&1 & echo $! > $S/tunnel.pid; tun_pid=$!; sleep 2; fi
+  cleanup() { $G ssh "launchctl kill TERM gui/\$(id -u)/corona.agent" >/dev/null 2>&1; [ -n "$win_pid" ] && kill $win_pid 2>/dev/null; [ -n "$tun_pid" ] && kill $tun_pid 2>/dev/null; rm -f $S/win.pid; [ -n "$tun_pid" ] && rm -f $S/tunnel.pid; }
+  trap 'cleanup; exit 130' INT TERM
+  fps=60; for a in "$@"; do case $a in fps=*) fps=${a#fps=};; esac; done
+  say "opening $app"
+  $G ssh "echo 'app=$app fps=$fps host=127.0.0.1 port=$PORT secs=86400' > ~/$D/args; open -a '$app'; launchctl kickstart -k gui/\$(id -u)/corona.agent" >/dev/null || { cleanup; exit 1; }
+  sleep 3
+  while $G ssh "launchctl print gui/\$(id -u)/corona.agent 2>/dev/null | grep -q 'state = running'" 2>/dev/null; do sleep 2; done
+  say "the last window of $app is closed"; $G ssh "tail -n 5 ~/$D/agent.log" 2>/dev/null | sed 's/^/  helper: /'
+  cleanup
+}
+case $1 in
+  open) shift; cmd_open "$@";;
+  status) vm_running && echo "VM: running" || echo "VM: stopped"; pgrep -F $S/tunnel.pid >/dev/null 2>&1 && echo "tunnel: up" || echo "tunnel: down";;
+  stop) if vm_running; then $G ssh "sudo -S shutdown -h now" < $PWF >/dev/null 2>&1; sleep 25; "$REIMS" stop macos; fi;;
+  *) echo "usage: corona open APP [fps=N] | status | stop"; exit 2;;
+esac

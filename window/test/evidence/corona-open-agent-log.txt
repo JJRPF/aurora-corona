@@ -1,0 +1,27 @@
+accessibility: trusted
+window 49 (slot 0): pid=441 1896x1050 owner="Safari" title="corona full-window change", accessibility element found
+sck: display stream started (218 ms)
+window 49: configure 1920x1080 -> app has 1920x1050 (AX error 0, 113 ms)
+window 49: keyboard focus, raising
+window 49: configure 1896x1056 -> app has 1896x1050 (AX error 0, 192 ms)
+window 49 (the window closed or the app quit): removed
+every streamed window is gone
+window 49: sent 1656 frames (15 unchanged skipped), 5089686 kB
+accessibility: trusted
+window 38 (slot 0): pid=438 603x505 owner="TextEdit" title="Untitled", accessibility element found
+sck: display stream started (254 ms)
+window 38: configure 1920x1080 -> app has 1920x1050 (AX error 0, 152 ms)
+window 38: keyboard focus, raising
+window 38: configure 1896x1056 -> app has 1896x1050 (AX error 0, 102 ms)
+window 41 appeared: TextEdit 941x1050, it gets its own tile
+window 41 (941x1050): no free space on the guest screen, it overlaps another window
+window 41: configure 950x1060 -> app has 950x1050 (AX error 0, 161 ms)
+window 41 (950x1050): no free space on the guest screen, it overlaps another window
+window 41: keyboard focus, raising
+window 38: configure 941x1056 -> app has 941x1050 (AX error 0, 110 ms)
+window 41: configure 941x1056 -> app has 941x1050 (AX error 0, 117 ms)
+sheet 90 appeared (390x318): drawn inside its window
+sheet 90 went away
+window 41 (the window closed or the app quit): removed
+window 38: keyboard focus, raising
+window 38: configure 1896x1056 -> app has 1896x1050 (AX error 0, 156 ms)

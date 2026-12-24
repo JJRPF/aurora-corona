@@ -451,7 +451,13 @@ static int handle_host(void) {
 	return 1;
 }
 
+int open(const char *, int, ...);
+static char argbuf[2048], *argvv[64];
 int main(int argc, char **argv) {
+	if (argc == 2 && argv[1][0] == '@') {      /* arguments from a file, one line: lets a fixed LaunchAgent plist run with changing arguments */
+		int f = open(argv[1] + 1, 0); long n = f >= 0 ? read(f, argbuf, sizeof argbuf - 1) : 0; if (n < 0) n = 0; argbuf[n] = 0; argc = 1; argvv[0] = argv[0];
+		for (char *p = argbuf; *p && argc < 63; ) { while (*p == ' ' || *p == '\n') *p++ = 0; if (!*p) break; argvv[argc++] = p; while (*p && *p != ' ' && *p != '\n') p++; }
+		argv = argvv; }
 	if (argc < 2) { printf("usage: winstream OWNER|#ID... [fps=5] [host=10.0.2.2] [port=7077] [secs=60]\n"); return 2; }
 	int fps = 5, port = 7077, secs = 60; unsigned char ip[4] = { 10, 0, 2, 2 }; const char *want[MAXW]; int nwant = 0;
 	for (int i = 1; i < argc; i++) {
@@ -476,13 +482,14 @@ int main(int argc, char **argv) {
 	printf("accessibility: %s\n", trusted ? "trusted" : "NOT granted (resize and input will not work)");
 	if (app_name && !nwant) want[nwant++] = app_name;
 	for (int i = 0; i < nwant; i++) {
-		struct gw *g = &gws[ngw]; if (!find_window(want[i], &g->t)) { printf("no window found for \"%s\"\n", want[i]); continue; }
+		struct gw *g = &gws[ngw]; int tries = 0; while (!find_window(want[i], &g->t) && app_name && tries++ < 120) usleep(500000);
+		if (!g->t.id) { printf("no window found for \"%s\"\n", want[i]); continue; }
 		g->slot = ngw; if (trusted) g->ax = find_ax_window(g->t.pid, &g->t, 0);
 		printf("window %d (slot %d): pid=%d %dx%d owner=\"%s\" title=\"%s\", accessibility element %s\n", g->t.id, g->slot, g->t.pid, (int)g->t.w, (int)g->t.h, g->t.owner, g->t.name, g->ax ? "found" : "not found");
 		g->cw = (int)g->t.w; g->ch = (int)g->t.h; g->added_ok = 1;
 		ngw++;
 	}
-	if (!ngw) return 1;
+	if (!ngw) { printf("no window to show\n"); return 1; }
 	for (int i = ngw; i < MAXW; i++) { gws[i].dead = 1; gws[i].is_popup = i >= MAXTOP; }       /* the rest of the table is for popups, as they appear */
 	int ntop = ngw; ngw = MAXW; for (int i = ntop; i < MAXTOP; i++) gws[i].is_popup = 0; relayout();
 	usleep(300000); g_fps = fps;
