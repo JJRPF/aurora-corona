@@ -25,3 +25,11 @@ elsewhere without Apple SDK files; check what is possible first.
 
 Open items from GH-4 worth a look when there is time: WebGL page starves beside a compute job (NOTES.md round 2).
 Do not merge anything. Nothing is posted in other people's repositories.
+
+## Update after the host side (2026-12-24, no VM used)
+- window/DESIGN.md: the design. window/agent/build.sh: guest binary built on Linux with no SDK (hello builds; whether
+  macOS runs it is the FIRST thing to test once the VM may start again: copy window/agent/out/hello to the guest by scp, run it).
+- window/host/{corona-win,fake-guest}.c + window/proto.h, window/test/run-headless.sh: works in a headless Hyprland with
+  the Omarchy tiling; results and known gaps in window/test/README.md.
+- Next, in order: (1) run hello in the guest; (2) JXA window list + screencapture -l (rung 0); (3) C agent with
+  SCStream and AX; (4) popups on the host; (5) input.
