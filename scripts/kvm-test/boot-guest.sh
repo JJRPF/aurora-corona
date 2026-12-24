@@ -38,6 +38,7 @@ run)
   fi
   case $v in control|new) ;; new-plain) loader=() ;; new-nogpu) machine+=,gfx-device=none ;; *) die "unknown variant $v" ;; esac
   "$q" --version | head -1 > "$out/qemu-version.txt"
+  export REIMS_VGPU_WINDOW=0
   dmesg_mark=$(date '+%F %T')
   "$q" -name gh5 -accel kvm -machine "$machine" -m 8192M -smp 4 \
     -object memory-backend-memfd,id=ram,size=8192M,share=on -bios "$(echo "$share"/ambrosia/ambrosia-*.bin)" \
@@ -55,6 +56,12 @@ run)
   while kill -0 $pid 2>/dev/null && (( SECONDS - t0 < limit )); do
     if gssh 'sw_vers; uname -m; sysctl -n kern.bootargs hw.ncpu' > "$out/guest.txt" 2>&1; then ssh_t=$((SECONDS - t0)); break; fi; sleep 2; done
   if kill -0 $pid 2>/dev/null; then
+    if [[ $ssh_t == never ]]; then      # where did it stop: CPU state three times, and what the guest did with its devices
+      for i in 1 2 3; do for q in 'info registers -a' 'info blockstats' 'info usernet' 'info kvm'; do
+        python3 -I "$here/qmp.py" "$run/qmp.sock" human-monitor-command "{\"command-line\":\"$q\"}" | sed 's/\\r\\n/\n/g'; done > "$out/state$i.txt" 2>&1; sleep 1; done
+      timeout 20 python3 -I "$here/guest-stuck.py" "$run/qmp.sock" > "$out/stuck.txt" 2>&1
+      python3 -I "$here/qmp.py" "$run/qmp.sock" human-monitor-command '{"command-line":"info qtree"}' | sed 's/\\r\\n/\n/g' > "$out/qtree.txt" 2>&1
+    fi
     python3 -I "$here/qmp.py" "$run/qmp.sock" query-status > "$out/status.json" 2>&1
     python3 -I "$here/qmp.py" "$run/qmp.sock" screendump "{\"filename\":\"$run/screen.ppm\"}" > /dev/null 2>&1 && magick "$run/screen.ppm" "$out/screen.png" 2>/dev/null
     [[ $ssh_t == never ]] || gssh 'sudo -S shutdown -h now' < "$PW" > /dev/null 2>&1

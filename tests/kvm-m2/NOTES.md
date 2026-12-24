@@ -98,3 +98,12 @@ end in `-ARCH`.
   `vmlinuz` file, an empty `modules.dep`. The cleanup service is unchanged.
 - The folder has no `vmlinuz`: update-aura takes every `*/vmlinuz` for an installed kernel. No pacman transaction may run
   until `undo.sh` has run.
+
+## Test boot (2026-12-24, 01:19)
+- One one-time boot; the boot test finished 12 s after the kernel started. Results and wording: `REPORT-649.md` (draft).
+- Guest boots with the new QEMU: 8, none reached SSH. Sampled 7: CPU 0 stays at one address, the others are off. Fault
+  address read in 5: the kernel's virtual base + 0x6010000 (2) or + 0x8010000 (3), so it moves with the random offset. `guest-stuck.py` reads this from a silent guest; its output holds
+  guest code and stays out of the repo, like the serial logs, which hold the VM's identity.
+- `QEMU_VMAPPLE_KVM_HVC` does not turn the capabilities off for the vmapple machine; it only turns them on for others. So
+  there is no boot of this QEMU without them to compare with.
+- Next lever: the same guest with AVPBooter, or Ambrosia's author's view of what is mapped there.
