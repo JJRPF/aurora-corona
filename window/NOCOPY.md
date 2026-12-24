@@ -181,3 +181,46 @@ a decision by its author on where the copy belongs. Not started.
 `corona open Safari` works cold (tile 1896x1056), but warm after an earlier Safari launch with no usable window it said "no window found" four times until `killall Safari` in the guest:
 that is wFH's known "first small window without accessibility element" case (RESUME), not caused by this work; TextEdit worked at once. The copy `macos-nocopy` is kept (reflink,
 registered, stopped, shares nothing running with the original; delete with `reims-ctl delete macos-nocopy` when not wanted). `vms.toml` backup: `~/.config/reims-ctl/vms.toml.before-nocopy`.
+
+## 11. Option 2 (dma-buf of the guest's own pages, no GPU copy): what the facts allow (2026-12-24, read and measured on the running host; the build for it follows)
+
+**Why it can work here.** On this host (Apple GPU under Linux, unified memory: rt's `has_unified_memory`, so `shapes_in_place`) a guest surface's device-cache shape is a *linear image in place over the
+guest's own pages* (`graphics/decode/surface_pages.rs`, `surface_cache` "In place"); the guest's GPU work writes the pixels there, and `rt-imports-pages-view 286` / `rt-imports-dma-buf 287` in the counts
+show the pages are imported as dma-bufs today. So the pixels a window would show are in guest RAM, in the form a compositor can read (BGRA, linear), and Reims already makes udmabuf dma-bufs of exactly such pages.
+Where a surface is *not* in place (a copy, a tiled image, a CPU-written surface) the route stays off, as it did before.
+
+**Seals (measured, `fcntl(F_GET_SEALS)` on the running QEMU's fds):** guest RAM is `memfd:memory-backend-memfd`, 8 GiB, seals `F_SEAL_SEAL|F_SEAL_SHRINK|F_SEAL_GROW` (7), no write seal; the device region
+`memfd:reims-vgpu` 1 GiB, seals SHRINK|GROW (6). udmabuf needs `F_SEAL_SHRINK` on the memfd and refuses `F_SEAL_WRITE`: both are met, which the 287 dma-bufs already made prove. `/dev/udmabuf` is `root:kvm 0660` plus an ACL
+that lets this user open it. No kernel change.
+
+**Layout.** A udmabuf holds whole pages of the memfd in order; the surface's own byte 0 is at `address % page` (host page 16 KiB here). The surface is linear, rows `bytes_per_row` apart, BGRA: that is a one-plane
+`XRGB8888`/`LINEAR` dma-buf with offset and stride, which Hyprland's list here contains (modifier 0). The offset is not required to be 0.
+
+**The one hard limit: udmabuf's `list_limit` (1,024 runs, `/sys/module/udmabuf/parameters/list_limit`, root-writable only).** One dma-buf holds at most that many runs of file pages; the guest's pages for a surface are
+"nearly each a run of their own" (Reims' own measured note; 8 MiB in about 1,970 one-page runs on x86), here 16 KiB pages: a full 3024x2024 BGRA surface (24.5 MB) is up to ~1,500 runs. A compositor needs *one* dma-buf, so
+a surface past the limit is refused (logged once with the counts). Raising it is `echo 8192 > .../list_limit` as root (runtime, not a reboot; persistent through `modprobe.d`); that is a sudo, so it is asked for at the test,
+not done. `size_limit_mb` is 2,147,483,647 (no limit in practice). Whether the real surfaces fit the stock limit is **unmeasured**: the test counts it.
+
+**What is not covered:** no fence is needed for the guest's writes (the present completes them before the route sees the frame, as for any surface); the guest reusing a buffer the compositor still reads is
+Reims' own `DisplayHold` job (a present is answered only after the compositor releases); coherency of CPU-written pages is not an issue because the route refuses CPU-written surfaces (`window-direct-path-cpu-written`).
+
+## 12. Option 2 run in the VM: it does not work on this stack; the pixels are not in the guest's pages (measured 2026-12-24)
+
+Built (`corona-reims`, branch `nocopy-plane`, `f0ec8455f`: `RtTexture::plane_source`, `RtPlatform::exported_plane/exported_file`, gated by `REIMS_VGPU_WINDOW_EXPORT`; compiles, nothing else changes) and run in the
+reflinked copy, same nested setup as section 10. Reims' counts line: **`window-export-no-pages 1139` against `rt-presents 1137`**: for every presented surface `plane_source()` was `None`, so the route again had no candidate and the peer got nothing.
+
+**Why, from the same counts line and the source:** `RtPlatform::SURFACE_VIEWS = false`, "rt keeps no view of an IOSurface's pages: a surface is a device image whose bytes the device cache's copies move at the guest's events".
+Measured: `rt-shape-in-place 1` (one 1 MiB shape in place) against `rt-shape-in-place-refused-no-pages 20`; `rt-over-copies-pitch 1292` / 7.9 GB: the textures over guest buffers are **copied into images of the runtime's own** because the guest's
+row pitch is not one the driver takes in place. The frame a guest shows therefore lives in an rt-owned device image (the driver's own tiling), not in guest RAM, so no udmabuf of guest pages holds it, whatever the seals, runs or `list_limit`
+(section 11's facts are true but moot here). Option 2 would need the surfaces to be in place over linear pages, which is a different design of Reims' surface cache (the `SURFACE_VIEWS` and in-place machinery its own notes describe for other platforms), not a small change.
+
+**Therefore option 1** (a GPU copy of the shown texture into a small ring of exported linear dma-buf images, then the socket plane as built) is the way. It is not started; the design as far as read:
+- the exportable image: `GpuDevice::new_exported_surface` (rt's exported surface, `rt_platform/surface.rs`; used for host video pictures today) gives a linear plane texture and a dma-buf fd per make; a ring of 3, made only when a peer is connected;
+- the copy: in `ScanoutDraw` (`graphics/sink.rs`), where the window's own pass already encodes the shown texture on the GPU, one blit of the shown texture into the ring's next free image on the display's queue;
+- "a frame is finished": the copy is the only reader of the guest's surface, and it is committed after the surface's writers (`SurfacePresent.writers`, which the present already waits for); the peer is told of a slot only when
+  the copy's command buffer has completed (so the acquire point is real, not assumed), and the guest's present is answered when the copy has completed, not when the compositor releases: the compositor reads the ring, never the guest's buffer, so a guest frame cannot change under it;
+  the ring slot is reused only after the compositor's release point; if none is free the frame is skipped (the guest is never blocked);
+- tearing then can only come from the ring slot being rewritten while shown, which the release point forbids; the check is a frame counter written into the copied image's corner by the producer rig, compared in the screenshot.
+Honest estimate: a few hundred lines in the graphics core plus two or three build and VM cycles.
+
+**State:** copy stopped, `macos-nocopy` kept; the original `macos` is started again below.
