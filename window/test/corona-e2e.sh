@@ -43,6 +43,13 @@ if [ -z "$fail" ] && [ "$app" = Safari ]; then
   n1=$("$G" ssh 'grep -a -c "not a real window" ~/.corona/agent.log' 2>/dev/null | head -1); [ "${n1:-0}" -gt "$n0" ] || fail="$fail; the guest never saw a helper window (the check did not test anything)"
   "$INJ" key +125 17 -125 >/dev/null 2>&1; sleep 1
 fi
+if [ -z "$fail" ] && [ "$app" = TextEdit ]; then
+  # a real floating panel (Fonts, Cmd+T) must become a tile of its own, and go away again with the key
+  sleep 3; "$INJ" move 400 400 >/dev/null 2>&1; "$INJ" click 400 400 >/dev/null 2>&1; sleep 1; "$INJ" key +125 20 -125 >/dev/null 2>&1
+  for i in $(seq 20); do [ "$(tiles | wc -w)" -ge 2 ] && break; sleep 0.5; done
+  [ "$(tiles | wc -w)" -ge 2 ] || fail="the Fonts panel did not become a tile (tiles: $(tiles))"
+  "$INJ" key +125 20 -125 >/dev/null 2>&1; sleep 2
+fi
 if [ -z "$fail" ] && [ -n "$second" ]; then
   sleep 4; "$INJ" move 900 600 >/dev/null 2>&1; "$INJ" click 900 600 >/dev/null 2>&1; sleep 1; t1=$(date +%s.%N); "$INJ" key +125 49 -125 >/dev/null 2>&1
   for i in $(seq 40); do n=$(tiles | wc -w); [ "$n" -ge 2 ] && { t_second=$(echo "$(date +%s.%N) - $t1" | bc); break; }; sleep 0.5; done

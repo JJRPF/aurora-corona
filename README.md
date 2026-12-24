@@ -49,10 +49,8 @@ macOS takes about 40 seconds to start. After that, an app opens in about 10.
   (the tile is moved by the compositor, the macOS window goes back to its slot). Not tested: tearing a tab off.
 - **The green full-screen button** traps the window in full screen. Ctrl+Cmd+F inside macOS gets it out. Fixed in #8, tested in a nested
   Hyprland with Safari: the tile goes full screen on Linux, macOS stays put, and Hyprland can leave full screen and close it.
-  The tile is then 30 points taller than the macOS window (the guest's menu bar), so a strip of the guest desktop shows.
-- **Helper windows.** Only real windows (standard window, dialog, panel) become tiles now; Safari's tab preview and the address bar's
-  suggestions are checked in the end-to-end test. Not checked yet: downloads and share popovers, a page's drop-down list, tooltips,
-  TextEdit's font and colour panels.
+  The guest display is made 30 points taller than the host screen (room for its menu bar), so the window fills the tile.
+- **Helper windows.** Only real windows (standard window, dialog, panel) become tiles; checked in the end-to-end test: Safari's tab preview, the address bar's suggestions and TextEdit's Fonts panel (its own tile). Checked by hand: a page's drop-down list and Safari's share popover (popups in the right place). Not seen: tooltips (none appeared in the test, so nothing is known), downloads popover, TextEdit's colour panel.
 - **WebGL** goes black while something else uses the GPU heavily.
 - **Not there yet:** drag and drop, tooltips, images or files on the clipboard, microphone and camera, the Neural Engine.
 - **Not tested:** audible sound, sleep while macOS runs, any other Mac.

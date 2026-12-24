@@ -548,7 +548,7 @@ static void scan_windows(void) {
 		if (known) { seen[known - gws] = 1; if (!known->is_popup && strcmp(name, known->t.name)) { strncpy(known->t.name, name, sizeof known->t.name - 1); if (known->added) { struct cw_win_title tt = { (unsigned)known->t.id, (uint16_t)strlen(name), 0 }; send_msg(CW_WIN_TITLE, &tt, sizeof tt, name, tt.titlelen); } }
 			if (known->is_popup) { known->ox = (int)x + known->ix; known->oy = (int)y + known->iy; if (!known->trimmed) { known->cw = (int)w; known->ch = (int)h; } known->px = known->ox - gws[known->parent_slot].ox; known->py = known->oy - gws[known->parent_slot].oy; } continue; }
 		int helper_pop = 0;
-		if (layer == 0 && w > 100 && h > 100) {          /* another window of an app we show: a sheet (drawn inside its window) or a window of its own (a new tile) */
+		if ((layer == 0 || layer == 3) && w > 100 && h > 100) {          /* (layer 3 is the floating level of font and colour panels) another window of an app we show: a sheet (drawn inside its window) or a window of its own (a new tile) */
 			struct gw *pw = 0; for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead && gws[k].t.pid == (int)pid) pw = &gws[k];
 			if (pw && pw->added) { if (ax_is_sheet(x + w / 2, y + h / 2)) { if (nsheet < 8) { sheet_id[nsheet] = (int)id; sheet_seen[nsheet++] = 1; printf("sheet %d appeared (%dx%d): drawn inside its window\n", (int)id, (int)w, (int)h); } }
 				else {

@@ -71,7 +71,7 @@ import json, sys, math
 ms = json.load(sys.stdin); m = next((x for x in ms if x.get("focused")), ms[0] if ms else None)
 if m:
     s = float(m["scale"]); o = "'"$scale"'"; k = int(o) if o else max(1, int(math.ceil(s - 1e-6)))
-    print("%dx%d@%d" % (round(m["width"] / s), round(m["height"] / s), k))' 2>/dev/null)
+    print("%dx%d@%d" % (round(m["width"] / s), round(m["height"] / s) + 30, k))      # +30: the guest menu bar takes the top 30 points, so a window as tall as the tile fits' 2>/dev/null)
   fi
 }
 cmd_open() {
