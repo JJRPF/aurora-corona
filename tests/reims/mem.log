@@ -1,0 +1,2 @@
+boot1-running 23:59:15 avail_kB=10141264 shmem_kB=11182576 unevictable_kB=2366048 dmabuf_B=287490048
+boot1-after-stop 23:59:29 avail_kB=20015120 shmem_kB=2108192 unevictable_kB=1625312 dmabuf_B=278921216
