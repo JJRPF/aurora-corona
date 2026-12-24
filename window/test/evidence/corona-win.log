@@ -1,0 +1,33 @@
+corona-win: viewporter yes
+corona-win: listening on 127.0.0.1:7077
+corona-win: guest connected
+corona-win: guest hello
+corona-win: window id=1 app=corona.fake title="Fake window one" 640x400
+corona-win: window id=2 app=corona.fake title="Fake window two (min 400x300)" 640x400
+corona-win: configure id=1 1920x1080 -> guest
+corona-win: configure id=2 1920x1080 -> guest
+corona-win: geom id=1 guest has 1920x1080 (wanted 1920x1080)
+corona-win: geom id=2 guest has 1920x1080 (wanted 1920x1080)
+corona-win: frame id=1 #1 1920x1080
+corona-win: configure id=1 1896x1056 -> guest
+corona-win: frame id=2 #1 1920x1080
+corona-win: configure id=2 941x1056 -> guest
+corona-win: geom id=1 guest has 1896x1056 (wanted 1896x1056)
+corona-win: configure id=1 941x1056 -> guest
+corona-win: geom id=2 guest has 941x1056 (wanted 941x1056)
+corona-win: geom id=1 guest has 941x1056 (wanted 941x1056)
+corona-win: configure id=1 1141x1056 -> guest
+corona-win: configure id=2 741x1056 -> guest
+corona-win: geom id=1 guest has 1141x1056 (wanted 1141x1056)
+corona-win: geom id=2 guest has 741x1056 (wanted 741x1056)
+corona-win: configure id=1 1796x1056 -> guest
+corona-win: configure id=2 86x1056 -> guest
+corona-win: geom id=1 guest has 1796x1056 (wanted 1796x1056)
+corona-win: geom id=2 guest has 400x1056 (wanted 86x1056)
+corona-win: id=2 learned min size 400x300
+corona-win: removed id=2
+corona-win: configure id=1 1896x1056 -> guest
+corona-win: geom id=1 guest has 1896x1056 (wanted 1896x1056)
+corona-win: frame id=1 #300 1896x1056
+corona-win: removed id=1
+corona-win: guest gone

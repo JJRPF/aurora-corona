@@ -33,6 +33,7 @@ struct win {
 	int inflight;                   /* a CONFIGURE was sent and no GEOM has come back yet */
 	int32_t geom_w, geom_h;         /* size the app really has */
 	int32_t frame_w, frame_h;
+	int32_t minw, minh;             /* announced or learned minimum size */
 	uint64_t frames;
 };
 static struct win wins[MAXWIN];
@@ -102,6 +103,7 @@ static void on_add(const uint8_t *b, size_t n) {
 	w->xs = xdg_wm_base_get_xdg_surface(wm, w->surf); xdg_surface_add_listener(w->xs, &xs_l, w);
 	w->tl = xdg_surface_get_toplevel(w->xs); xdg_toplevel_add_listener(w->tl, &tl_l, w);
 	xdg_toplevel_set_title(w->tl, title); xdg_toplevel_set_app_id(w->tl, app);
+	w->minw = a.minw; w->minh = a.minh;
 	if (a.minw > 0 || a.minh > 0) xdg_toplevel_set_min_size(w->tl, a.minw, a.minh);
 	if (a.maxw > 0 || a.maxh > 0) xdg_toplevel_set_max_size(w->tl, a.maxw, a.maxh);
 	wl_surface_commit(w->surf);
@@ -111,6 +113,14 @@ static void on_geom(const uint8_t *b, size_t n) {
 	struct cw_win_geom g; if (n < sizeof g) return; memcpy(&g, b, sizeof g); struct win *w = find(g.id); if (!w) return;
 	w->geom_w = g.w; w->geom_h = g.h; w->inflight = 0;
 	fprintf(stderr, "corona-win: geom id=%u guest has %dx%d (wanted %dx%d)\n", g.id, g.w, g.h, w->sent_w, w->sent_h);
+	/* the app took MORE than we asked for: that is its minimum. Tell the compositor (public xdg_toplevel hint), so it
+	 * stops asking for less (Hyprland tiles below an unannounced minimum). The AX API has no min-size attribute. */
+	if ((g.w > w->sent_w || g.h > w->sent_h) && w->sent_w > 0) {
+		if (g.w > w->minw && g.w > w->sent_w) w->minw = g.w;
+		if (g.h > w->minh && g.h > w->sent_h) w->minh = g.h;
+		xdg_toplevel_set_min_size(w->tl, w->minw, w->minh); wl_surface_commit(w->surf);
+		fprintf(stderr, "corona-win: id=%u learned min size %dx%d\n", g.id, w->minw, w->minh);
+	}
 	/* a newer compositor size arrived while waiting: send it now */
 	if (w->pend_w > 0 && w->pend_h > 0 && (w->pend_w != w->sent_w || w->pend_h != w->sent_h) && (w->pend_w != g.w || w->pend_h != g.h))
 		send_configure(w, w->pend_w, w->pend_h);
