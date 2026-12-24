@@ -22,4 +22,4 @@ syncobj-client-protocol.h: ; wayland-scanner client-header $(PROTO)/staging/linu
 PROTOS = linux-dmabuf-protocol.c xdg-shell-protocol.c viewporter-protocol.c syncobj-protocol.c
 all: nocopy-win
 nocopy-win: nocopy-win.c nocopy-proto.h $(PROTOS) xdg-shell-client-protocol.h viewporter-client-protocol.h syncobj-client-protocol.h linux-dmabuf-client-protocol.h
-	$(CC) $(CFLAGS) -o $@ nocopy-win.c $(PROTOS) $(shell pkg-config --cflags --libs wayland-client)
+	$(CC) $(CFLAGS) -o $@ nocopy-win.c $(PROTOS) $(shell pkg-config --cflags --libs wayland-client libdrm)

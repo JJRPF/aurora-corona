@@ -23,6 +23,7 @@
 #include <vulkan/vulkan.h>
 #include <xf86drm.h>
 #include "nocopy-proto.h"
+#include "plane-proto.h"
 
 #define DRM_FORMAT_XRGB8888 0x34325258u
 #define CHK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "%s:%d %s = %d\n", __FILE__, __LINE__, #x, r_); exit(2); } } while (0)
@@ -31,6 +32,7 @@ static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,
 
 // ---- options
 static int W = 3024, H = 1964, NWIN = 4, FPS = 60, SECONDS = 10, ANIMATE, CHURN, STALL_MS = 500;
+static int PLANE;   // --plane: speak Reims' socket_plane protocol (plane-proto.h): whole buffers, the peer crops
 static const char *SOCK = "/tmp/nocopy.sock";
 static int WW = 700, WH = 500;
 
@@ -126,13 +128,16 @@ static void buf_render(struct buf *b) {
 
 // ---- drm syncobj timelines
 static int drmfd; static uint32_t acq_h, rel_h[NC_MAX_SLOTS]; static int acq_fd, rel_fd[NC_MAX_SLOTS]; static uint64_t rel_next[NC_MAX_SLOTS];
+static uint32_t brel_h[NC_MAX_BUFS]; static int brel_fd[NC_MAX_BUFS]; static uint64_t bpoint[NC_MAX_BUFS]; static int hello_done;
 static void sync_init(void) {
   drmfd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC); if (drmfd < 0) { perror("renderD128"); exit(2); }
   if (drmSyncobjCreate(drmfd, 0, &acq_h) || drmSyncobjHandleToFD(drmfd, acq_h, &acq_fd)) { perror("syncobj"); exit(2); }
   for (int i = 0; i < NC_MAX_SLOTS; i++) if (drmSyncobjCreate(drmfd, 0, &rel_h[i]) || drmSyncobjHandleToFD(drmfd, rel_h[i], &rel_fd[i])) { perror("syncobj"); exit(2); }
+  for (int i = 0; i < NC_MAX_BUFS; i++) if (drmSyncobjCreate(drmfd, 0, &brel_h[i]) || drmSyncobjHandleToFD(drmfd, brel_h[i], &brel_fd[i])) { perror("syncobj"); exit(2); }
 }
-static uint64_t rel_value(int slot) { uint64_t v = 0; if (drmSyncobjQuery(drmfd, &rel_h[slot], &v, 1)) return 0; return v; }
-static void rel_force(int slot, uint64_t point) { if (rel_value(slot) < point) drmSyncobjTimelineSignal(drmfd, &rel_h[slot], &point, 1); }
+static uint32_t *relh(int slot) { return PLANE ? &brel_h[slot] : &rel_h[slot]; }   // in plane mode a slot is a buffer
+static uint64_t rel_value(int slot) { uint64_t v = 0; if (drmSyncobjQuery(drmfd, relh(slot), &v, 1)) return 0; return v; }
+static void rel_force(int slot, uint64_t point) { if (rel_value(slot) < point) drmSyncobjTimelineSignal(drmfd, relh(slot), &point, 1); }
 
 // ---- socket
 static int lfd = -1, cfd = -1;
@@ -187,13 +192,24 @@ static void accept_consumer(void) {
   int c = accept4(lfd, 0, 0, SOCK_NONBLOCK | SOCK_CLOEXEC); if (c < 0) return;
   if (cfd >= 0) { close(c); return; }   // one consumer at a time
   cfd = c; n_conn++;
+  if (PLANE) { hello_done = 0; fprintf(stderr, "peer connected, waiting for its hello\n"); return; }
   struct nc_hello h = {NC_HELLO, NC_VERSION, NBUFS, NC_MAX_SLOTS}; int fds[NC_MAX_SLOTS + 1]; fds[0] = acq_fd; for (int i = 0; i < NC_MAX_SLOTS; i++) fds[1 + i] = rel_fd[i];
   if (send_msg(&h, sizeof h, fds, NC_MAX_SLOTS + 1)) { drop_consumer("hello"); return; }
   for (int i = 0; i < NBUFS; i++) { struct nc_buffer m = {NC_BUFFER, i, DRM_FORMAT_XRGB8888, W, H, bufs[i].offset, bufs[i].stride, 0, bufs[i].modifier};
     if (send_msg(&m, sizeof m, &bufs[i].fd, 1)) { drop_consumer("buffer"); return; } }
   fprintf(stderr, "consumer connected\n");
 }
+static void plane_hello(void) {   // the peer's hello arrived: the acquire timeline, then every buffer with its release timeline
+  struct { uint32_t tag; } t = {PL_TIMELINE};
+  if (send_msg(&t, sizeof t, &acq_fd, 1)) { drop_consumer("timeline"); return; }
+  for (int i = 0; i < NBUFS; i++) { struct pl_buffer m = {PL_BUFFER, i, DRM_FORMAT_XRGB8888, 1, W, H, 0, bufs[i].modifier, {bufs[i].offset, bufs[i].stride, 0, 0, 0, 0, 0, 0}};
+    int fds[2] = {bufs[i].fd, brel_fd[i]}; if (send_msg(&m, sizeof m, fds, 2)) { drop_consumer("buffer"); return; } }
+  hello_done = 1; fprintf(stderr, "peer hello: timeline and %d buffers sent\n", NBUFS);
+}
 static void read_consumer(void) {
+  if (PLANE) { for (;;) { char m[512]; ssize_t n = recv(cfd, m, sizeof m, MSG_DONTWAIT); if (n == 0) { drop_consumer("closed"); return; }
+      if (n < 0) { if (errno != EAGAIN) drop_consumer("recv"); return; }
+      uint32_t tag; memcpy(&tag, m, 4); if (tag == PL_HELLO && !hello_done) { struct pl_hello_hdr h; memcpy(&h, m, sizeof h); fprintf(stderr, "hello: device %u:%u, %u formats\n", h.major, h.minor, h.n); plane_hello(); if (cfd < 0) return; } } }
   for (;;) { char m[64]; ssize_t n = recv(cfd, m, sizeof m, MSG_DONTWAIT); if (n == 0) { drop_consumer("closed"); return; }
     if (n < 0) { if (errno != EAGAIN) drop_consumer("recv"); return; }
     uint32_t type; memcpy(&type, m, 4);
@@ -215,12 +231,14 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--win") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &WW, &WH); else if (!strcmp(a, "--windows") && i + 1 < argc) NWIN = atoi(argv[++i]);
     else if (!strcmp(a, "--fps") && i + 1 < argc) FPS = atoi(argv[++i]); else if (!strcmp(a, "--seconds") && i + 1 < argc) SECONDS = atoi(argv[++i]);
     else if (!strcmp(a, "--bufs") && i + 1 < argc) NBUFS = atoi(argv[++i]); else if (!strcmp(a, "--stall-ms") && i + 1 < argc) STALL_MS = atoi(argv[++i]);
-    else if (!strcmp(a, "--animate")) ANIMATE = 1; else if (!strcmp(a, "--churn")) CHURN = 1;
+    else if (!strcmp(a, "--plane")) PLANE = 1; else if (!strcmp(a, "--animate")) ANIMATE = 1; else if (!strcmp(a, "--churn")) CHURN = 1;
     else { fprintf(stderr, "usage: %s [--sock P] [--size WxH] [--win WxH] [--windows N] [--fps N] [--seconds N] [--bufs 2..4] [--stall-ms N] [--animate] [--churn]\n", argv[0]); return 1; } }
   if (NWIN > NC_MAX_SLOTS) NWIN = NC_MAX_SLOTS; if (NBUFS < 2) NBUFS = 2; if (NBUFS > NC_MAX_BUFS) NBUFS = NC_MAX_BUFS;
   signal(SIGINT, onsig); signal(SIGTERM, onsig); signal(SIGPIPE, SIG_IGN);
   vk_init(); sync_init(); for (int i = 0; i < NBUFS; i++) buf_make(&bufs[i]);
-  windows_init(); relayout(0);
+  windows_init();
+  if (PLANE) { int cw = (W - 45) / 2, ch = (H - 45) / 2; for (int i = 0; i < NWIN && i < 4; i++) { wins[i].w = cw; wins[i].h = ch; wins[i].x = 15 + (i % 2) * (cw + 15); wins[i].y = 15 + (i / 2) * (ch + 15); wins[i].vis = 1; }
+    paint_rect(0, 0, W, H, 0xff101010); for (int i = 0; i < NWIN; i++) draw_window(i, 0, 1); } else relayout(0);
   unlink(SOCK); lfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   struct sockaddr_un sa = {.sun_family = AF_UNIX}; strncpy(sa.sun_path, SOCK, sizeof sa.sun_path - 1);
   if (bind(lfd, (void *)&sa, sizeof sa) || listen(lfd, 1)) { perror("bind"); return 1; }
@@ -233,7 +251,7 @@ int main(int argc, char **argv) {
     if (cfd >= 0) poll_releases(t);
     if (t < next) { usleep(next - t > 1500000 ? 1000 : (next - t) / 1000 + 1); continue; }
     next += 1000000000ull / FPS; if (next < t) next = t;
-    if (cfd < 0) continue;                                      // nobody to show to: draw nothing
+    if (cfd < 0 || (PLANE && !hello_done)) continue;            // nobody to show to: draw nothing
     struct buf *b = 0; for (int i = 0; i < NBUFS; i++) if (!bufs[i].busy) { b = &bufs[i]; break; }
     if (!b) { n_noBuf++; continue; }                            // never wait: skip the frame
     seq++;
@@ -242,6 +260,11 @@ int main(int argc, char **argv) {
     if (CHURN && NWIN > 1) { int on = (seq / (FPS * 2)) % 2 == 0; if (on != wins[NWIN - 1].on) { wins[NWIN - 1].on = on; relayout(seq); } }
     for (int i = 0; i < NWIN; i++) draw_window(i, seq, 0);
     buf_render(b);
+    if (PLANE) { uint64_t ap = seq; drmSyncobjTimelineSignal(drmfd, &acq_h, &ap, 1);
+      struct pl_show sh = {PL_SHOW, (uint32_t)(b - bufs), (uint32_t)W, (uint32_t)H, 0, ap, ++bpoint[b - bufs]};
+      b->ninuse = 1; b->use_slot[0] = b - bufs; b->use_point[0] = sh.release_point;
+      if (send_msg(&sh, sizeof sh, 0, 0)) { n_dropped++; if (errno != EAGAIN) drop_consumer("send"); else { rel_force(b - bufs, sh.release_point); b->ninuse = 0; } continue; }
+      b->busy = 1; b->t_show = now_ns(); n_shown++; continue; }
     struct nc_show s; memset(&s, 0, sizeof s); s.type = NC_SHOW; s.buf = b - bufs; s.seq = seq; s.acq_point = seq;
     drmSyncobjTimelineSignal(drmfd, &acq_h, &s.acq_point, 1);
     b->ninuse = 0;

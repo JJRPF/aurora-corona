@@ -108,3 +108,40 @@ conditions on the compositor side are met here: syncobj present, format listed, 
   The producer must only send valid crops, and relies on the later points of the same timeline (they are monotonic) or its own cut-off.
   Hyprland first configures every new toplevel at the full monitor size; a guest that makes such a window as big as that overlaps the others
   (the test producer clamps windows to a quarter of the screen).
+
+## 9. The Reims change, built (2026-12-24)
+
+**Revision of section 3.** The crops do not belong in Reims: Reims does not know where the guest's windows are, our guest agent does. So
+Reims exports whole buffers, as its direct route already shows them, and the peer (`nocopy-win --plane`) crops. The v1 rig (crops in the
+producer, `nocopy-proto.h`) stays as the first test of the compositor side; the protocol that matters is `plane-proto.h`.
+
+**The patch** (`window/nocopy/reims-socket-plane.patch`, one commit on top of Reims `6f5b0c81`, about 520 lines of which 100 are a test and docs):
+`native/linux/socket_plane.rs`, a `DirectPlane` whose "compositor" is a peer on a `SOCK_SEQPACKET` unix socket, chosen by
+`REIMS_VGPU_WINDOW_EXPORT=/path` in place of the Wayland plane (a 5-line hook in `sdl_thread/render.rs`, one `features.md` entry).
+It reuses the plane's own `Timeline` (drm syncobj), so acquire/release semantics are exactly the Wayland plane's, and the route's logic (late
+release, forced release, fallback to the window's own draw) is untouched. No peer, or a peer that goes or stops reading: `ready` is `Pending` /
+`show` returns `None`, and the window draws by itself as before. It listens; the peer connects, says hello with the compositor's device and the
+XRGB8888 modifiers it takes (that is the plane's feedback), then gets the acquire timeline and every buffer again (reconnect works).
+Built beside the installed release in `~/.local/share/corona-reims-work` (nightly-2026-11-03 in `~/.local/share/corona-rust`, `-j6`); nothing under
+`~/.local/opt/reims` was touched. **Tested:** the crate's 252 unit tests pass, including a new one with a fake peer (hello, timeline, buffer, show,
+release, peer gone). **Not built or run:** the full QEMU/`reims-ctl` package, and never run against a guest.
+
+**Peer, crops in the consumer** (`nocopy-win --plane`): imports the buffers, one `xdg_toplevel` per window with its crop (here a model of the agent
+in 4 fixed cells), its own release timeline per window, and signals the buffer's release point in Reims' timeline once every window that shows it
+has been released by the compositor (polled each millisecond while something is pending). A buffer never waits on a window that was not configured.
+`nocopy-producer --plane` plays Reims' side of the protocol from C (a protocol check, not the Rust code).
+
+**Measured** (same nested Hyprland, evidence `plane*.txt`): crops right, resize by tiling, consumer killed and stalled, as in section 8, all pass; one
+cold-start run of six had a 500 ms cut that did not repeat. 60 fps asked: 59.9 delivered, give-back p50 17.3 ms; 120 fps: 119.4, p50 9.4 ms, p95 12.1 ms;
+consumer CPU 0.9 / 1.4 %. The consumer's extra hop (compositor release, then Reims' point) is inside those numbers.
+
+**Found and fixed in the rig:** after a reconnect the consumer had destroyed timelines it owns; and a buffer must never be attached without its
+acquire and release points (a protocol error that kills the client).
+
+**What still stands between this and a macOS window (needs the VM, so not started):**
+1. The direct route only takes a frame when the window's drawable equals the frame and the host window is drawn (visible, no cursor or overlay).
+   A Reims window that stays visible but out of the way (a workspace of its own) and sized to the guest's screen has to be checked; a hidden window stops drawing.
+2. Reims' route needs the surface on exported memory and not CPU-written (`window-direct-path-*` counts say which); unknown for macOS' compositor until run.
+3. The guest agent must send window rectangles (it already has them) and the host side must turn them into crops, and stay in step with the picture;
+   the viewing of stacking order (the overlap question) is the launcher's note: mirror Hyprland's workspace in the guest.
+4. The build of the whole package beside the release, and a boot of the VM with `REIMS_VGPU_WINDOW_EXPORT` set.
