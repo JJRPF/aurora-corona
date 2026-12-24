@@ -1,0 +1,4 @@
+streaming window id=42 pid=470 1042x762 owner="Safari" title="corona animation test" at 15 fps
+first image 1042x762, 32 bits per pixel, bytes per row 4224, bitmap info 0x2002 (alpha 2, byte order 0x2000)
+host message type 100 (12 bytes)
+sent 126 frames (0 unchanged skipped), 156489 kB

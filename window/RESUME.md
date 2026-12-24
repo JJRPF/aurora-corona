@@ -48,3 +48,12 @@ hl.dsp.window.close(), mode=die then reconnect, clip vs scale screenshots, stats
 via dlsym, C API only) and winstream.c (ScreenCaptureKit through the objc runtime and hand-built blocks), built with
 agent/build.sh; cannot be run until the VM may start.
 The old window/test/run-headless.sh and README results describe the OLD protocol and will not work with the new binaries.
+
+## Update after the VM session (2026-12-24)
+Done in the VM: hello runs; winlist works; winstream streamed a real Safari window to corona-win in the headless Hyprland (evidence in
+window/test/evidence/, notes in window/agent/README.md including the three macOS privacy traps: responsible process, grant tied to cdhash,
+Local Network blocking 10.0.2.2 from a LaunchAgent -> use `scripts/guest.sh tunnel 7077`).
+How to repeat: window/test/hl.sh start; scripts/guest.sh tunnel 7077 (background); copy window/agent/out/winstream to the guest /tmp (grant it Screen
+Recording again if rebuilt); window/agent/run-agent.sh winstream Safari fps=15 secs=20 host=127.0.0.1.
+Still untested: the v2 host features against the fake guest (run-headless.sh is for the old protocol), input, resize, popups.
+The guest is logged in at the desktop; Settings windows are open there. VM was shut down at the end of this session.

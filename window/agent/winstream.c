@@ -11,7 +11,7 @@ extern void *memcpy(void *, const void *, size_t); extern int memcmp(const void 
 extern void *malloc(size_t); extern void free(void *); extern int atoi(const char *);
 extern void *dlopen(const char *, int); extern void *dlsym(void *, const char *);
 extern int socket(int, int, int); extern int connect(int, const void *, unsigned); extern ssize_t write(int, const void *, size_t);
-extern ssize_t read(int, void *, size_t); extern int usleep(unsigned); extern unsigned long long clock_gettime_nsec_np(int);
+extern ssize_t read(int, void *, size_t); extern int usleep(unsigned); extern int *__error(void); extern char *strerror(int); extern unsigned long long clock_gettime_nsec_np(int);
 struct pollfd { int fd; short events, revents; }; extern int poll(struct pollfd *, unsigned long, int);
 struct CGRect { double x, y, w, h; };
 static void *cf, *cg;
@@ -66,7 +66,7 @@ int main(int argc, char **argv) {
 	struct target t = { 0 }; if (!find_window(argv[1], &t)) { printf("no window found for \"%s\"\n", argv[1]); return 1; }
 	printf("streaming window id=%d pid=%d %dx%d owner=\"%s\" title=\"%s\" at %d fps\n", t.id, t.pid, (int)t.w, (int)t.h, t.owner, t.name, fps);
 	fd = socket(2, 1, 0); struct { unsigned char len, fam; unsigned short port; unsigned char ip[4]; char zero[8]; } sa = { 16, 2, (unsigned short)(((port & 255) << 8) | (port >> 8)), { ip[0], ip[1], ip[2], ip[3] }, { 0 } };
-	if (connect(fd, &sa, sizeof sa) != 0) { printf("cannot connect to the host %d.%d.%d.%d:%d\n", ip[0], ip[1], ip[2], ip[3], port); return 1; }
+	if (connect(fd, &sa, sizeof sa) != 0) { printf("cannot connect to the host %d.%d.%d.%d:%d: %s\n", ip[0], ip[1], ip[2], ip[3], port, strerror(*__error())); return 1; }
 	struct cw_hello hello = { CW_VERSION, "winstream" }; send_msg(CW_HELLO, &hello, sizeof hello, 0, 0);
 	struct CGRect null = { __builtin_inf(), __builtin_inf(), 0, 0 };
 	uint8_t *prev = 0, *cur = 0; int pw = 0, ph = 0, added = 0; unsigned long long t0 = now_ns(), frames = 0, bytes = 0, skipped = 0;

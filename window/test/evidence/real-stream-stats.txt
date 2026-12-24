@@ -1,0 +1,4 @@
+corona-win: stats id=42 5.1 fps 6289 kB/s | delivery avg 61881.60 ms max 61895.55 ms (n=11) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=42 5.0 fps 6104 kB/s | delivery avg 61882.06 ms max 61887.45 ms (n=10) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=42 5.1 fps 6257 kB/s | delivery avg 61880.46 ms max 61886.99 ms (n=11) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=42 4.9 fps 6057 kB/s | delivery avg 61883.98 ms max 61890.75 ms (n=10) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
