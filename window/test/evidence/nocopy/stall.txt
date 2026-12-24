@@ -1,0 +1,11 @@
+window 0: at 12,12 size 941x1056 patch (32, 96, 192) ok, interior 5/5 ok
+window 1: at 967,12 size 941x521 patch (192, 64, 32) ok, interior 5/5 ok
+window 2: at 967,547 size 941x521 patch (32, 160, 80) ok, interior 5/5 ok
+consumer stopped (SIGSTOP)
+window 0: at 12,12 size 941x1056 patch (32, 96, 192) ok, interior 5/5 ok
+window 1: at 967,12 size 941x521 patch (192, 64, 32) ok, interior 5/5 ok
+window 2: at 967,547 size 941x521 patch (32, 160, 80) ok, interior 5/5 ok
+consumer gone: closed
+RESULT shown=570 (40.7/s) released=565 skipped=28 dropped=0 cuts=1 connections=2 producer_cpu=3.6% show_to_release_ms p50=17.9 p95=21.0 max=43.5
+buffer 2: 3024x1964 fourcc 34325258 modifier 0x0 imported
+RESULT consumer frames=570 (47.5/s) connections=2 cpu=0.4%

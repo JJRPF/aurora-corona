@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+// GH-11 consumer: a Wayland client that shows crops of one shared dma-buf as one xdg_toplevel per window, with no copy.
+// Per window: a wl_surface whose buffer is the producer's dma-buf (zwp_linux_dmabuf_v1), wp_viewport.set_source = the crop,
+// set_destination = the toplevel's size, and explicit sync (wp_linux_drm_syncobj_v1: acquire point from the producer, release point
+// for the window's slot). The producer is never waited for; it can die or come back (reconnect). See nocopy-proto.h.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include "linux-dmabuf-client-protocol.h"
+#include "xdg-shell-client-protocol.h"
+#include "viewporter-client-protocol.h"
+#include "syncobj-client-protocol.h"
+#include "nocopy-proto.h"
+
+static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
+static struct wl_display *dpy; static struct wl_compositor *comp; static struct xdg_wm_base *wm; static struct wp_viewporter *vpr;
+static struct zwp_linux_dmabuf_v1 *dmabuf; static struct wp_linux_drm_syncobj_manager_v1 *smgr;
+
+struct win { int used, id; struct wl_surface *s; struct xdg_surface *xs; struct xdg_toplevel *tl; struct wp_viewport *vp; struct wp_linux_drm_syncobj_surface_v1 *ss;
+             int configured, cw, ch, shown; struct nc_crop crop; uint32_t buf; uint64_t acq; };
+static struct win wins[NC_MAX_SLOTS];
+static const char *SOCK = "/tmp/nocopy.sock"; static int sfd = -1;
+static struct wl_buffer *wlbuf[NC_MAX_BUFS]; static struct wp_linux_drm_syncobj_timeline_v1 *acq_tl, *rel_tl[NC_MAX_SLOTS]; static int have_hello, nbufs_got;
+static uint64_t n_frames, n_reconn; static int running = 1;
+
+static void xdg_ping(void *d, struct xdg_wm_base *w, uint32_t s) { (void)d; xdg_wm_base_pong(w, s); }
+static const struct xdg_wm_base_listener wml = {xdg_ping};
+static void reg(void *d, struct wl_registry *r, uint32_t n, const char *i, uint32_t v) { (void)d; (void)v;
+  if (!strcmp(i, "wl_compositor")) comp = wl_registry_bind(r, n, &wl_compositor_interface, 4);
+  else if (!strcmp(i, "xdg_wm_base")) { wm = wl_registry_bind(r, n, &xdg_wm_base_interface, 2); xdg_wm_base_add_listener(wm, &wml, 0); }
+  else if (!strcmp(i, "wp_viewporter")) vpr = wl_registry_bind(r, n, &wp_viewporter_interface, 1);
+  else if (!strcmp(i, "zwp_linux_dmabuf_v1")) dmabuf = wl_registry_bind(r, n, &zwp_linux_dmabuf_v1_interface, v < 3 ? v : 3);
+  else if (!strcmp(i, "wp_linux_drm_syncobj_manager_v1")) smgr = wl_registry_bind(r, n, &wp_linux_drm_syncobj_manager_v1_interface, 1); }
+static void rmv(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
+static const struct wl_registry_listener rl = {reg, rmv};
+
+static void send_small(const void *m, size_t n) { if (sfd >= 0) send(sfd, m, n, MSG_DONTWAIT | MSG_NOSIGNAL); }
+static void commit_win(struct win *w);
+static void xs_conf(void *d, struct xdg_surface *xs, uint32_t serial) { struct win *w = d; xdg_surface_ack_configure(xs, serial); w->configured = 1; commit_win(w); }
+static const struct xdg_surface_listener xsl = {xs_conf};
+static void tl_conf(void *d, struct xdg_toplevel *t, int32_t cw, int32_t ch, struct wl_array *st) { (void)t; (void)st; struct win *w = d;
+  if (cw > 0 && ch > 0 && (cw != w->cw || ch != w->ch)) { w->cw = cw; w->ch = ch; struct nc_size m = {NC_SIZE, w->id, cw, ch}; send_small(&m, sizeof m); } }
+static void tl_close(void *d, struct xdg_toplevel *t) { (void)t; struct win *w = d; struct nc_closed m = {NC_CLOSED, w->id}; send_small(&m, sizeof m); }
+static const struct xdg_toplevel_listener tll = {tl_conf, tl_close, 0, 0};
+
+
+static struct { uint32_t w, h; } bsz[NC_MAX_BUFS];
+static void win_open(int id) {
+  struct win *w = &wins[id]; if (w->used) return; memset(w, 0, sizeof *w); w->used = 1; w->id = id;
+  w->s = wl_compositor_create_surface(comp); w->vp = wp_viewporter_get_viewport(vpr, w->s);
+  if (smgr) w->ss = wp_linux_drm_syncobj_manager_v1_get_surface(smgr, w->s);
+  w->xs = xdg_wm_base_get_xdg_surface(wm, w->s); xdg_surface_add_listener(w->xs, &xsl, w);
+  w->tl = xdg_surface_get_toplevel(w->xs); xdg_toplevel_add_listener(w->tl, &tll, w);
+  char t[32]; snprintf(t, sizeof t, "nocopy %d", id); xdg_toplevel_set_title(w->tl, t); xdg_toplevel_set_app_id(w->tl, "corona.nocopy");
+  wl_surface_commit(w->s);
+}
+static void win_close(struct win *w) {
+  if (!w->used) return;
+  if (w->ss) wp_linux_drm_syncobj_surface_v1_destroy(w->ss);
+  wp_viewport_destroy(w->vp); xdg_toplevel_destroy(w->tl); xdg_surface_destroy(w->xs); wl_surface_destroy(w->s); w->used = 0;
+}
+// newframe: attach the buffer with its acquire and release points; otherwise only the destination size changed
+static void commit_win_(struct win *w, int newframe) {
+  if (!w->configured || !w->shown) return;
+  struct nc_crop *c = &w->crop;
+  if (c->sx < 0 || c->sy < 0 || c->sw <= 0 || c->sh <= 0 || w->buf >= NC_MAX_BUFS || !wlbuf[w->buf] || (uint32_t)(c->sx + c->sw) > bsz[w->buf].w || (uint32_t)(c->sy + c->sh) > bsz[w->buf].h) return;
+  wp_viewport_set_source(w->vp, wl_fixed_from_int(c->sx), wl_fixed_from_int(c->sy), wl_fixed_from_int(c->sw), wl_fixed_from_int(c->sh));
+  wp_viewport_set_destination(w->vp, w->cw > 0 ? w->cw : c->sw, w->ch > 0 ? w->ch : c->sh);
+  if (newframe) {
+    wl_surface_attach(w->s, wlbuf[w->buf], 0, 0); wl_surface_damage_buffer(w->s, 0, 0, INT32_MAX, INT32_MAX);
+    if (w->ss && acq_tl && c->slot < NC_MAX_SLOTS && rel_tl[c->slot]) {
+      wp_linux_drm_syncobj_surface_v1_set_acquire_point(w->ss, acq_tl, w->acq >> 32, (uint32_t)w->acq);
+      wp_linux_drm_syncobj_surface_v1_set_release_point(w->ss, rel_tl[c->slot], c->rel_point >> 32, (uint32_t)c->rel_point); }
+  }
+  wl_surface_commit(w->s);
+}
+static void commit_win(struct win *w) { commit_win_(w, 0); }
+// (the configure handler asks for a commit of the last frame's crop at the new size; the first configure shows the pending frame)
+static void unmap_all(void) { for (int i = 0; i < NC_MAX_SLOTS; i++) if (wins[i].used) { win_close(&wins[i]); } }
+static void drop_producer(const char *why) {
+  if (sfd < 0) return;
+  fprintf(stderr, "producer gone: %s\n", why); close(sfd); sfd = -1; have_hello = 0; nbufs_got = 0;
+  unmap_all();
+  for (int i = 0; i < NC_MAX_BUFS; i++) if (wlbuf[i]) { wl_buffer_destroy(wlbuf[i]); wlbuf[i] = 0; }
+  if (acq_tl) { wp_linux_drm_syncobj_timeline_v1_destroy(acq_tl); acq_tl = 0; }
+  for (int i = 0; i < NC_MAX_SLOTS; i++) if (rel_tl[i]) { wp_linux_drm_syncobj_timeline_v1_destroy(rel_tl[i]); rel_tl[i] = 0; }
+  wl_display_flush(dpy);
+}
+static void on_msg(char *m, ssize_t n, int *fds, int nfds) {
+  uint32_t type; if (n < 4) return; memcpy(&type, m, 4);
+  if (type == NC_HELLO && nfds >= 2 && smgr) {
+    acq_tl = wp_linux_drm_syncobj_manager_v1_import_timeline(smgr, fds[0]);
+    for (int i = 0; i < nfds - 1 && i < NC_MAX_SLOTS; i++) rel_tl[i] = wp_linux_drm_syncobj_manager_v1_import_timeline(smgr, fds[1 + i]);
+    have_hello = 1; fprintf(stderr, "hello: %d release timelines\n", nfds - 1);
+  } else if (type == NC_BUFFER && nfds == 1 && n >= (ssize_t)sizeof(struct nc_buffer)) {
+    struct nc_buffer b; memcpy(&b, m, sizeof b); if (b.id >= NC_MAX_BUFS) return;
+    struct zwp_linux_buffer_params_v1 *p = zwp_linux_dmabuf_v1_create_params(dmabuf);
+    zwp_linux_buffer_params_v1_add(p, fds[0], 0, b.offset, b.stride, b.modifier >> 32, (uint32_t)b.modifier);
+    wlbuf[b.id] = zwp_linux_buffer_params_v1_create_immed(p, b.width, b.height, b.fourcc, 0); zwp_linux_buffer_params_v1_destroy(p);
+    bsz[b.id].w = b.width; bsz[b.id].h = b.height; nbufs_got++;
+    fprintf(stderr, "buffer %u: %ux%u fourcc %08x modifier 0x%llx imported\n", b.id, b.width, b.height, b.fourcc, (unsigned long long)b.modifier);
+  } else if (type == NC_SHOW && n >= (ssize_t)offsetof(struct nc_show, crops)) {
+    struct nc_show s; memset(&s, 0, sizeof s); memcpy(&s, m, (size_t)n < sizeof s ? (size_t)n : sizeof s);
+    if (!have_hello || s.ncrops > NC_MAX_SLOTS || s.buf >= NC_MAX_BUFS || !wlbuf[s.buf]) return;
+    int seen[NC_MAX_SLOTS] = {0};
+    for (uint32_t i = 0; i < s.ncrops; i++) { struct nc_crop *c = &s.crops[i]; if (c->win >= NC_MAX_SLOTS) continue; seen[c->win] = 1;
+      struct win *w = &wins[c->win]; if (!w->used) win_open(c->win);
+      w->crop = *c; w->buf = s.buf; w->acq = s.acq_point; w->shown = 1; commit_win_(w, 1); }
+    for (int i = 0; i < NC_MAX_SLOTS; i++) if (!seen[i] && wins[i].used) win_close(&wins[i]);
+    n_frames++;
+  }
+  for (int i = 0; i < nfds; i++) close(fds[i]);
+}
+static void read_producer(void) {
+  for (;;) { char m[sizeof(struct nc_show) + 16]; char cb[CMSG_SPACE(sizeof(int) * (NC_MAX_SLOTS + 1))];
+    struct iovec iov = {m, sizeof m}; struct msghdr mh = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb, .msg_controllen = sizeof cb};
+    ssize_t n = recvmsg(sfd, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC); if (n == 0) { drop_producer("closed"); return; }
+    if (n < 0) { if (errno != EAGAIN) drop_producer("recv"); return; }
+    int fds[NC_MAX_SLOTS + 1], nf = 0; for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+      nf = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int); if (nf > NC_MAX_SLOTS + 1) nf = NC_MAX_SLOTS + 1; memcpy(fds, CMSG_DATA(c), nf * sizeof(int)); }
+    on_msg(m, n, fds, nf); wl_display_flush(dpy); }
+}
+static int connect_producer(void) {
+  int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0); struct sockaddr_un sa = {.sun_family = AF_UNIX}; strncpy(sa.sun_path, SOCK, sizeof sa.sun_path - 1);
+  if (connect(fd, (void *)&sa, sizeof sa)) { close(fd); return -1; } return fd;
+}
+static void onsig(int s) { (void)s; running = 0; }
+int main(int argc, char **argv) {
+  int seconds = 0;
+  for (int i = 1; i < argc; i++) { if (!strcmp(argv[i], "--sock") && i + 1 < argc) SOCK = argv[++i]; else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atoi(argv[++i]);
+    else { fprintf(stderr, "usage: %s [--sock PATH] [--seconds N]\n", argv[0]); return 1; } }
+  signal(SIGINT, onsig); signal(SIGTERM, onsig); signal(SIGPIPE, SIG_IGN);
+  dpy = wl_display_connect(NULL); if (!dpy) { fprintf(stderr, "no wayland display\n"); return 1; }
+  wl_registry_add_listener(wl_display_get_registry(dpy), &rl, 0); wl_display_roundtrip(dpy);
+  if (!comp || !wm || !vpr || !dmabuf) { fprintf(stderr, "compositor lacks wl_compositor / xdg_wm_base / wp_viewporter / zwp_linux_dmabuf_v1\n"); return 1; }
+  if (!smgr) fprintf(stderr, "warning: no wp_linux_drm_syncobj_manager_v1: no explicit sync (the producer's releases will not come)\n");
+  uint64_t t0 = now_ns(), last_try = 0; struct rusage r0; getrusage(RUSAGE_SELF, &r0);
+  while (running && (!seconds || now_ns() < t0 + (uint64_t)seconds * 1000000000ull)) {
+    if (sfd < 0 && now_ns() - last_try > 200000000ull) { last_try = now_ns(); sfd = connect_producer(); if (sfd >= 0) { n_reconn++; fprintf(stderr, "connected\n"); } }
+    while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
+    wl_display_flush(dpy);
+    struct pollfd p[2] = {{wl_display_get_fd(dpy), POLLIN, 0}, {sfd, POLLIN, 0}};
+    poll(p, sfd >= 0 ? 2 : 1, 100);
+    if (p[0].revents & POLLIN) wl_display_read_events(dpy); else wl_display_cancel_read(dpy);
+    if (wl_display_dispatch_pending(dpy) < 0) { fprintf(stderr, "wayland error %d\n", wl_display_get_error(dpy)); break; }
+    if (sfd >= 0 && (p[1].revents & (POLLIN | POLLHUP))) read_producer();
+    wl_display_flush(dpy);
+  }
+  struct rusage r1; getrusage(RUSAGE_SELF, &r1); double el = (now_ns() - t0) / 1e9;
+  double cpu = (r1.ru_utime.tv_sec - r0.ru_utime.tv_sec + r1.ru_stime.tv_sec - r0.ru_stime.tv_sec) + (r1.ru_utime.tv_usec - r0.ru_utime.tv_usec + r1.ru_stime.tv_usec - r0.ru_stime.tv_usec) / 1e6;
+  printf("RESULT consumer frames=%llu (%.1f/s) connections=%llu cpu=%.1f%%\n", (unsigned long long)n_frames, n_frames / el, (unsigned long long)n_reconn, 100 * cpu / el);
+  return 0;
+}
