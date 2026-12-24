@@ -1,0 +1,60 @@
+# GH-5: the macOS VM kernel changes on an M2 Pro (J414s, T6020)
+
+Phase 1 (prepare, no reboot). Results are added after the test boot.
+
+## What is tested
+| | |
+|---|---|
+| omacom/linux-aurora#647 | head `85e02692b66c41ea04c5c6cd0088d42e343e7273` (6 commits) |
+| omacom/linux-aurora#649 | head `06d9f471f17e2bbcd259fb28b8493ebf2292d0fb` (the same 6, plus 4) |
+| Base | aurora-silicon/linux `ecade607cd56e743f4e6bb733fad46c7d9b37754`, the source of this Mac's 7.3.0-1-92 (alarm-aurora `ec46049`, pkgrel 92) |
+| Test kernel | `7.3.0-1-92-gh5`: that base plus the ten commits of #649. No conflicts; `git range-diff` shows all ten unchanged (`=`) |
+| Configuration | the installed kernel's `config`; only the release suffix and the Rust version strings differ |
+| Compilers | clang/lld 23.1.7, rustc 1.100.1, bindgen 0.73.2: the versions the installed kernel was built with |
+| omacom/omarchy-pkgs#5445 | head `b853a7ac0f38761166681af74bdae1bcb1e4cb14`. Not used: it builds Aurora 14 (`508e6329`) with older revisions of both PRs (`ad496cc2`, `a10bb954`) and #648 |
+| QEMU | the sources and patches of omacom/omarchy-pkgs#5442 (head `6abab4a9`): qemu-reims-vgpu `1b41f5f5`, reims-vgpu `1fe0acb6`, metal2vulkan `219f0136`, omvm patches `93d34a06` |
+
+Not in the test kernel: #648 (Secure Enclave attestation, not part of this test) and the package's `apfs.ko`.
+
+## One boot only: how it returns to the current kernel
+`arm-once.sh` writes `LoaderEntryOneShot` into U-Boot's variable store (`ubootefi.var` on the ESP) with Aurora's own
+`aurora-ubootvar`. Read from the source of the versions running here (Limine 12.12.0; U-Boot `e03891d1`, the version string
+in the installed `boot.bin`):
+1. U-Boot loads the store at start (`efi_var_from_storage`).
+2. Limine's `bli_get_oneshot_entry` (`common/lib/bli.c`) reads the variable and at once deletes it, before the menu is
+   drawn and before the kernel image is loaded.
+3. U-Boot's `efi_set_variable_int` writes the store back to the ESP on that delete (`efi_var_to_storage`), and again when
+   Limine saves `LimineLastBootedEntry`, still before the kernel starts.
+4. With no one-shot variable Limine uses `default_entry: 2`, the current kernel. `remember_last_entry` is not set, and the
+   test entry is appended after the default one, so index 2 does not move.
+
+So a hang, a panic or a forced power-off in the test kernel is followed by the current kernel. The one thing the source
+can't show is that this Mac's store write succeeds; U-Boot ignores a failed write. Evidence that it does: the store on the
+ESP holds `LimineLastBootedEntry`, which only a boot can have written. `arm-once.sh rehearse` tests it with the current
+kernel: after that reboot `arm-once.sh show` must print an empty entry.
+
+## What resets a hang
+Nothing by default: the Apple watchdog (`apple,t6020-wdt`) is there, but systemd's `RuntimeWatchdogSec` is 0 and
+`kernel.panic` is 0. The test entry adds `systemd.watchdog_sec=60 panic=20` to the default command line:
+- PID 1 feeds the watchdog from the initramfs on (the driver is built in); if it stops for 60 s the Mac resets.
+- A panic restarts after 20 s.
+- `gh5-deadman.timer` restarts the Mac 15 minutes after boot unless the boot test finished.
+- Not covered: a hang before PID 1 starts. Hold the power button; the next boot is the current kernel.
+
+## Scripts (`scripts/kvm-test/`)
+| | |
+|---|---|
+| `build-kernel.sh`, `build-qemu.sh` | the builds, in the home folder |
+| `install.sh` | modules, unified image, backup, one Limine entry; `check` compares every earlier boot file |
+| `install-boot-test.sh`, `boot-test.sh` | the test, run by a unit at boot of a `-gh5` kernel; results in `~/.local/share/gh5-results` |
+| `arm-once.sh` | arm, rehearse, show, clear |
+| `undo.sh` | removes all of it |
+
+No pacman package: installing a kernel package runs the hooks that rebuild the current kernel's image and the Limine
+configuration. For the same reason the modules directory has no `pkgbase` file and no device trees, and its name does not
+end in `-ARCH`.
+
+## Control: the selftests on the current kernel (7.3.0-1-92-ARCH)
+- `apple_pauth_regs`: 3 of 3 (capability not supported, registers hidden, enabling refused).
+- `mmio_nisv_wb`: 4 of 6, then it aborts in the vCPU reset case (PC is 4, not 0): MMIO pending at a reset is completed
+  afterwards. That is the bug #647's "Discard pending MMIO on vCPU reset" fixes, so the test does catch it.
