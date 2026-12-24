@@ -1,0 +1,7 @@
+window 0: at 12,12 size 941x1056 patch (32, 96, 192) ok, interior 5/5 ok
+window 1: at 967,12 size 941x521 patch (192, 64, 32) ok, interior 5/5 ok
+window 2: at 967,547 size 941x521 patch (32, 160, 80) ok, interior 5/5 ok
+consumer gone: closed
+RESULT shown=720 (51.4/s) released=719 skipped=0 dropped=0 cuts=0 connections=1 producer_cpu=3.9% show_to_release_ms p50=17.8 p95=19.0 max=27.5
+RESULT consumer frames=720 (60.0/s) connections=1 cpu=1.0%
+plane mode: buffers given back=719, show to give-back ms p50=17.0 p95=18.4 max=26.5

@@ -1,0 +1,1 @@
+2026-12-24 18:51:47 cold Safari [host 1920x1080 scale 1, guest 2016x1348 points, 2016x1348 pixels, scale 1, refresh 60.0 Hz]: tile 97.215165656s, second tile .602861295s, all gone .621138829s after Ctrl-C: PASS

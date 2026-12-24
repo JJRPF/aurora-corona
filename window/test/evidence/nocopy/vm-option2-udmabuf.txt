@@ -1,0 +1,26 @@
+# GH-11 VM test, option 2 (udmabuf of the guest's pages), 2026-12-24: changed QEMU nocopy-udmabuf (corona-reims f0ec8455f), REIMS_VGPU_WINDOW_EXPORT set, nocopy-win --plane connected
+## peer: compositor device 226:128, 4 XR24 modifiers connected 
+## counts line of Reims' own log, last one:
+ rt-copied-read-only-commits 1078
+ rt-imports-dma-buf 199
+ rt-imports-pages-view 198
+ rt-imports-pages-view-live-most 99
+ rt-imports-scanout 2
+ rt-imports-scanout-live-most 2
+ rt-over-copies 1292
+ rt-over-copies-imported 84
+ rt-over-copies-pitch 1292
+ rt-over-copy-batches 1275
+ rt-over-copy-bytes 7937144900
+ rt-over-copy-bytes-imported 7932266496
+ rt-over-copy-bytes-pitch 7937144900
+ rt-over-copy-bytes-shared 7937144900
+ rt-presents 1137
+ rt-shape-in-place 1
+ rt-shape-in-place-bytes 1048576
+ rt-shape-in-place-make-ns 33917
+ rt-shape-in-place-make-ns-most 33917
+ rt-shape-in-place-refused-no-pages 20
+ rt-shape-unplaced-zeros 20
+ rt-shape-zero-taken 20
+ window-export-no-pages 1139

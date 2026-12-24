@@ -1,0 +1,10 @@
+Synthetic producer (Vulkan linear XRGB8888 dma-buf, 3024x1964, 3 windows) -> nocopy-win in nested Hyprland 3024x1964@120 scale 2, Apple M2 Pro / Borealis. 10 s runs, 2 s of them before the consumer connects (the producer's own shown/s counts those).
+--- producer asked for 60 fps
+RESULT shown=421 (42.1/s) released=419 skipped=0 dropped=0 cuts=0 connections=1 producer_cpu=3.2% show_to_release_ms p50=17.8 p95=19.7 max=35.7
+RESULT consumer frames=421 (60.0/s) connections=1 cpu=0.5%
+--- producer asked for 120 fps
+RESULT shown=833 (83.3/s) released=831 skipped=2 dropped=0 cuts=0 connections=1 producer_cpu=5.1% show_to_release_ms p50=9.5 p95=11.7 max=43.0
+RESULT consumer frames=833 (119.0/s) connections=1 cpu=0.8%
+--- producer asked for 240 fps
+RESULT shown=1585 (158.5/s) released=1583 skipped=55 dropped=1 cuts=0 connections=1 producer_cpu=8.2% show_to_release_ms p50=5.9 p95=10.3 max=58.4
+RESULT consumer frames=1585 (226.3/s) connections=1 cpu=1.2%

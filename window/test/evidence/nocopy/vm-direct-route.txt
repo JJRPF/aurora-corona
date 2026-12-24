@@ -1,0 +1,17 @@
+# GH-11 VM test 2026-12-24: reflinked copy 'macos-nocopy' of the macos VM, changed QEMU (97156b3ca) beside the release,
+# REIMS_VGPU_WINDOW_EXPORT set, window on a second headless output (3100x2100) of a nested Hyprland, nocopy-win --plane connected.
+## peer log (nocopy-win --plane): no buffer, no show in ~3 minutes with the guest booted and drawing
+compositor device 226:128, 4 XR24 modifiers
+connected
+
+## window and counts lines of Reims' own log (qemu.log)
+2026-12-24T17:16:21.147371Z reims-vgpu: window shown: display 0
+ rt-imports-scanout 2
+ rt-imports-scanout-live-most 2
+ rt-presents 1100
+(no window-direct-path-* count of any reason: the route never had a candidate)
+
+## source, commit 6f5b0c81 and origin/master alike:
+crates/reims-vgpu/src/platform.rs: ApiPlatform::exported_plane / exported_file default to None; 'None ... by default: every texture on the Vulkan platform today'
+uses of exported_plane in platform/rt.rs (RtPlatform): 0
+graphics/sink.rs on_plane: candidate = None unless P::exported_plane(surface) is Some -> no refusal is counted

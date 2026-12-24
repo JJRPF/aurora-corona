@@ -1,0 +1,14 @@
+plane mode, asked 60 fps
+RESULT shown=419 (41.9/s) released=418 skipped=0 dropped=1 cuts=0 connections=1 producer_cpu=3.2% show_to_release_ms p50=18.2 p95=20.7 max=23.6
+buffer 0: 3024x1964 modifier 0x0 imported (plane mode)
+buffer 1: 3024x1964 modifier 0x0 imported (plane mode)
+buffer 2: 3024x1964 modifier 0x0 imported (plane mode)
+RESULT consumer frames=419 (59.9/s) connections=1 cpu=0.9%
+plane mode: buffers given back=418, show to give-back ms p50=17.3 p95=19.9 max=23.2
+plane mode, asked 120 fps
+RESULT shown=836 (83.6/s) released=835 skipped=3 dropped=1 cuts=0 connections=1 producer_cpu=5.8% show_to_release_ms p50=10.2 p95=12.9 max=26.2
+buffer 0: 3024x1964 modifier 0x0 imported (plane mode)
+buffer 1: 3024x1964 modifier 0x0 imported (plane mode)
+buffer 2: 3024x1964 modifier 0x0 imported (plane mode)
+RESULT consumer frames=836 (119.4/s) connections=1 cpu=1.4%
+plane mode: buffers given back=835, show to give-back ms p50=9.4 p95=12.1 max=26.2

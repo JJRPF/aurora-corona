@@ -1,0 +1,284 @@
+# GH-11: showing macOS windows without copying frames (reading and answer)
+
+Status: **read from source, nothing run yet.** Source: reims-vgpu at release commit `6f5b0c81` (the installed release,
+`reims-vgpu-2026-12-22.6f5b0c8`), read-only clone in `~/.local/share/corona-reims-src`. Marked as **read** (seen in the code),
+**measured** (a number from a run; none yet in this file) or **guess**. Nothing of Apple's is used. File names below
+are Reims' (GPL-2.0-or-later OR LGPL-3.0-or-later, the same terms as this repo); anything we take from them is marked as theirs.
+
+## 1. How a frame is presented (read)
+
+- The guest's display ("scanout") lives in guest RAM / the device region. Reims' window (`reims-vgpu-window`, SDL3 on Linux)
+  has a render thread per window. It draws only while the window is at least partly visible, one draw per swapchain image.
+  The normal path (`graphics/rt_window.rs`, `RtScanoutSink`) imports the scanout pages as a no-copy buffer and draws them into
+  the window's **Vulkan swapchain image with a render pass**. The image is the pacing.
+- **There is already a second route, "direct"** (`reims-vgpu/src/graphics/direct.rs`, `reims-vgpu-window/src/direct.rs`,
+  `native/linux/plane.rs`, `syncobj.rs`), on Linux under Wayland. When the surface macOS presented lies on *exported memory*,
+  the window does not draw at all: the surface's own **dma-buf** is imported by the compositor (`zwp_linux_dmabuf_v1`)
+  and attached to a **subsurface** of the window, scaled with `wp_viewport.set_destination`, with **explicit sync**
+  (`wp_linux_drm_syncobj_v1`: an acquire point signalled at the show, a release point the compositor signals when it stops reading).
+- Format: `DRM_FORMAT_XRGB8888` (Metal `BGRA8Unorm`, alpha not shown). Memory is `DRM_FORMAT_MOD_LINEAR` for the exported blocks
+  in `rt_platform/export.rs` (that file says it for the VA-API buffers; I have **not** confirmed the same code makes the scanout surface,
+  so "linear" is a **guess** for it until we print the layout).
+- "Frame is done": the show is made after the GPU work that wrote the surface; the acquire point is signalled at the show.
+  The release is read per surface; a release later than 0.5 refresh counts as late and the route falls back to the draw path
+  (reported measurements in the code: 0.03 to 0.19 refresh on sway, mutter, KWin).
+- When the direct route is refused (each counted as `window-direct-path-<reason>`): compositor lacks a global, is on another GPU,
+  lists the format/modifier in no tranche or only in a scanout tranche, refused the import, frame is not the drawable's size,
+  colour is not identity, the host draws the guest cursor or an overlay, the guest CPU wrote the surface, format is not BGRA8.
+- Keeps up to 8 imported surfaces (a guest compositor uses two or three).
+
+## 2. What can be exported today (read)
+
+- **A dma-buf of the presented surface: yes, already**, but only inside the Reims process, to its own window's subsurface.
+  Nothing hands it to another process. There is no socket, no fd passing.
+- **QEMU `-display dbus` does not help**: the device gives QEMU a console whose surface is a **CPU copy** of the display (the
+  console is filled by `rvg_graphics_device_read_display`, used by screendump and cursor). That is a readback again, the cost we want to remove.
+- Reims runs QEMU with `-display none` and its own window; the window is created by the device itself.
+
+## 3. Smallest change (proposal)
+
+Put a small exporter next to the direct route, in a **fork built beside the release** (never replacing `~/.local/opt/reims/pkg`):
+
+1. A new implementation of `DirectPlane` (the trait is the seam; its calls are `import(fd, layout)`, `show(id, size)`, `released`,
+   `force_release`, `detach`) that does not talk to Wayland but to a Unix socket (path from an env var, as the other
+   `REIMS_VGPU_WINDOW_*` switches). It sends, with `SCM_RIGHTS`: the dma-buf fd, `PlaneLayout` (fourcc, modifier, size, offset, pitch),
+   the release timeline's syncobj fd once, and per show: buffer id, acquire point, release point. The consumer returns nothing
+   per frame except releases (it signals the release point itself on the shared timeline).
+2. `corona-win` (our Wayland client, C) reads that socket, imports each dma-buf once with `zwp_linux_dmabuf_v1`, and for each macOS window
+   makes a `wl_surface` with that same `wl_buffer`, `wp_viewport.set_source(x, y, w, h)` (the crop) and `set_destination(...)`,
+   plus the syncobj acquire/release points. Window positions/sizes still come from our agent over TCP; input too. No pixel goes over TCP.
+3. The window crate must keep the render thread running with no visible window (it stops drawing hidden windows); a headless mode
+   that always "shows" is part of the change. **Guess:** around 400 to 700 lines of Rust plus about 300 lines in `corona-win`.
+
+Rejected: (a) our client code inside the Reims window process (couples Wayland windows to the VM process, hard to restart);
+(b) QEMU dbus (copy, above). Left open: a Wayland client inside Reims' process could also be one subsurface per window directly, but
+then the exporter owns xdg-shell too; the socket variant keeps `corona-win` as is.
+
+## 4. Risks (guess unless marked)
+
+1. **Occlusion.** A crop of the whole macOS screen shows what macOS composited: a window under another shows the one above.
+   The current ScreenCaptureKit path captures each window alone. Possible answers: keep the guest windows non-overlapping (tile them
+   in the guest by position, which our agent already moves), or a hybrid. This is the main design question.
+2. **Size rule.** The direct route needs the frame to equal the drawable size, and the guest screen must be big enough to hold every window at its size
+   (up to 4 displays supported; one large virtual display is the plan).
+3. **Cursor and overlay** must stay off the exported frame (the route refuses when the host draws them): the guest cursor is composited in guest (read: the host window draws it; to be checked).
+4. **Compositor support** (Hyprland: needs linux-drm-syncobj-v1 and the surface tranche listing XRGB8888 + the modifier). Not yet checked on the user's Hyprland.
+5. **Fences/backpressure:** a late release switches off the route; our consumer must signal releases within half a refresh or the exporter falls back for the boot.
+6. **Copy-on-write cases:** CPU-written surfaces (guest CPU drawing) are refused by the route; unknown how often macOS does this.
+7. **Fork upkeep:** 2771 commits sit after the release. Files of the direct route changed by only a few lines
+   (plane.rs +28, direct.rs +26 across the later commits, plus a feedback refactor, "Reach a window's Wayland connection in one place",
+   and new touch handling `fingers.rs`); **no new export of the surface to another process** appears in that range (read from paths only,
+   not the whole log). Building beside the release at `6f5b0c81` avoids the drift.
+
+## 5. Test plan without macOS (not run yet)
+
+A Vulkan producer on the host that allocates a linear XRGB8888 image, exports a dma-buf and a syncobj timeline, and speaks the socket to
+`corona-win` in the nested headless Hyprland (`window/test/hl.sh`), drawing moving crops. This tests import, crop, acquire/release and the release timing without touching the VM.
+The macOS prototype and the numbers (input to picture, fps with every pixel changing, CPU) need the VM, which belongs to wFH and the user: **stop and ask at that point.**
+
+## 6. Baseline to beat (measured, GH-7 evidence)
+
+Typing about 140 ms, scrolling about 130 ms (scale 2); the guest readback is 40 to 70 ms per frame and a full-window change moves 22 MB, about 110 ms.
+
+## 7. Compositor facts (measured, 2026-12-24)
+
+Hyprland 0.57, nested headless and the real session alike (read-only probe `nocopy/dmabuf-probe`): `wp_linux_drm_syncobj_manager_v1` v1,
+`zwp_linux_dmabuf_v1` v5 (feedback), `wp_viewporter`, `wp_presentation`. One tranche, main device `226:128` (renderD128), **no scanout flag**,
+`XR24` and `AR24` with modifiers `0x0` (LINEAR), `0xffffffffffffff` (INVALID) and two vendor ones (`0xc00000000000001`, `...02`).
+The Vulkan driver (Borealis, Apple M2 Pro) offers the same three for `B8G8R8A8_UNORM` (LINEAR among them). So Reims' direct route's
+conditions on the compositor side are met here: syncobj present, format listed, not a scanout tranche, same GPU.
+
+## 8. Prototype without macOS (measured, synthetic, 2026-12-24)
+
+`window/nocopy/` (see its README). A Vulkan producer exports a linear 3024x1964 XRGB8888 dma-buf (3 buffers) and speaks `nocopy-proto.h`;
+`nocopy-win` shows one `xdg_toplevel` per window as a crop of it. Pixel checks on screenshots of the nested Hyprland
+(`window/test/evidence/nocopy/*.txt`):
+- **crops:** 3 windows, each tile shows its own colour in its top-left patch and nothing of a neighbour inside; **resize** by Hyprland
+  (tile 941 to 1141 to 841 px) re-crops and keeps the picture right; a window **appearing and disappearing** (churn) retiles; a crop
+  **changing size every frame** (animate) works. All pass.
+- **explicit sync:** release points come back through the compositor (no message): show to release p50 17.8 ms at 60 Hz, 9.5 ms at 120 Hz.
+- **consumer killed:** the producer keeps going, a new consumer connects and gets the buffers again (connections=2, cuts=0).
+- **consumer stopped (SIGSTOP):** the producer never waits: 28 frames skipped while all 3 buffers were held, then cut off at 500 ms
+  with its points signalled by the producer; after SIGCONT the consumer saw the closed socket and reconnected.
+- **numbers** (`perf.txt`, nested Hyprland 3024x1964@120 scale 2): producer asked for 60/120/240 fps; the consumer committed 60.0, 119.0 and 226
+  frames/s; producer CPU 3.2 / 5.1 / 8.2 %, consumer 0.5 / 0.8 / 1.2 % of one core. Every frame is a whole 24 MB image the compositor reads;
+  nothing is copied by the CPU. **These are not input-to-picture times** (no guest): the 40 to 70 ms readback and the 22 MB/110 ms transfer
+  of GH-7 are absent by construction here. What it does show is that the compositor side keeps up at the screen's rate with several crops.
+- **found on the way:** a crop that lies outside the buffer, or a window the consumer has not configured yet, never gets its release point.
+  The producer must only send valid crops, and relies on the later points of the same timeline (they are monotonic) or its own cut-off.
+  Hyprland first configures every new toplevel at the full monitor size; a guest that makes such a window as big as that overlaps the others
+  (the test producer clamps windows to a quarter of the screen).
+
+## 9. The Reims change, built (2026-12-24)
+
+**Revision of section 3.** The crops do not belong in Reims: Reims does not know where the guest's windows are, our guest agent does. So
+Reims exports whole buffers, as its direct route already shows them, and the peer (`nocopy-win --plane`) crops. The v1 rig (crops in the
+producer, `nocopy-proto.h`) stays as the first test of the compositor side; the protocol that matters is `plane-proto.h`.
+
+**The patch** (`window/nocopy/reims-socket-plane.patch`, one commit on top of Reims `6f5b0c81`, about 520 lines of which 100 are a test and docs):
+`native/linux/socket_plane.rs`, a `DirectPlane` whose "compositor" is a peer on a `SOCK_SEQPACKET` unix socket, chosen by
+`REIMS_VGPU_WINDOW_EXPORT=/path` in place of the Wayland plane (a 5-line hook in `sdl_thread/render.rs`, one `features.md` entry).
+It reuses the plane's own `Timeline` (drm syncobj), so acquire/release semantics are exactly the Wayland plane's, and the route's logic (late
+release, forced release, fallback to the window's own draw) is untouched. No peer, or a peer that goes or stops reading: `ready` is `Pending` /
+`show` returns `None`, and the window draws by itself as before. It listens; the peer connects, says hello with the compositor's device and the
+XRGB8888 modifiers it takes (that is the plane's feedback), then gets the acquire timeline and every buffer again (reconnect works).
+Built beside the installed release in `~/.local/share/corona-reims-work` (nightly-2026-11-03 in `~/.local/share/corona-rust`, `-j6`); nothing under
+`~/.local/opt/reims` was touched. **Tested:** the crate's 252 unit tests pass, including a new one with a fake peer (hello, timeline, buffer, show,
+release, peer gone). **Not built or run:** the full QEMU/`reims-ctl` package, and never run against a guest.
+
+**Peer, crops in the consumer** (`nocopy-win --plane`): imports the buffers, one `xdg_toplevel` per window with its crop (here a model of the agent
+in 4 fixed cells), its own release timeline per window, and signals the buffer's release point in Reims' timeline once every window that shows it
+has been released by the compositor (polled each millisecond while something is pending). A buffer never waits on a window that was not configured.
+`nocopy-producer --plane` plays Reims' side of the protocol from C (a protocol check, not the Rust code).
+
+**Measured** (same nested Hyprland, evidence `plane*.txt`): crops right, resize by tiling, consumer killed and stalled, as in section 8, all pass; one
+cold-start run of six had a 500 ms cut that did not repeat. 60 fps asked: 59.9 delivered, give-back p50 17.3 ms; 120 fps: 119.4, p50 9.4 ms, p95 12.1 ms;
+consumer CPU 0.9 / 1.4 %. The consumer's extra hop (compositor release, then Reims' point) is inside those numbers.
+
+**Found and fixed in the rig:** after a reconnect the consumer had destroyed timelines it owns; and a buffer must never be attached without its
+acquire and release points (a protocol error that kills the client).
+
+**What still stands between this and a macOS window (needs the VM, so not started):**
+1. The direct route only takes a frame when the window's drawable equals the frame and the host window is drawn (visible, no cursor or overlay).
+   A Reims window that stays visible but out of the way (a workspace of its own) and sized to the guest's screen has to be checked; a hidden window stops drawing.
+2. Reims' route needs the surface on exported memory and not CPU-written (`window-direct-path-*` counts say which); unknown for macOS' compositor until run.
+3. The guest agent must send window rectangles (it already has them) and the host side must turn them into crops, and stay in step with the picture;
+   the viewing of stacking order (the overlap question) is the launcher's note: mirror Hyprland's workspace in the guest.
+4. The build of the whole package beside the release, and a boot of the VM with `REIMS_VGPU_WINDOW_EXPORT` set.
+
+## 10. The VM test, 2026-12-24: the direct route is not taken, and why (measured, then read)
+
+**Setup (done as planned):** the `macos` VM was shut down cleanly (`corona stop`), its disk reflink-copied (btrfs) into `macos-nocopy` (own mac and ssh port, registered
+in `vms.toml` next to the original), started with the changed QEMU (`97156b3ca`, beside the release) and `REIMS_VGPU_WINDOW_EXPORT=<sock>`, **with a window**: in my own
+nested Hyprland, on a second headless output (3100x2100), floating, which came up at exactly 3024x2024 and logged `window shown: display 0`. The export socket
+was listening; `nocopy-win --plane` connected and sent its hello (device 226:128, 4 XR24 modifiers). The guest booted and drew (login screen, then the desktop).
+
+**Result: no frame took the route.** The peer received no buffer and no show in minutes; the window drew every frame itself (`rt-presents 1100` at the first minute's counts);
+and Reims' counts line has **no `window-direct-path-*` count of any reason**. So it is not size, cursor, overlay, format or modifier: none of those conditions was ever
+reached. Quoted from Reims' own log: `window shown: display 0`, counts `rt-imports-scanout 2, rt-presents 1100`, nothing named `window-direct*` (`test/evidence/nocopy/vm-direct-route.txt`).
+
+**Why (read in the source, `6f5b0c81` and current `origin/master` alike):**
+- The route decides a frame only if the surface is a *candidate*: `ScanoutDraw::on_plane` (`graphics/sink.rs`) makes one only where `ApiPlatform::exported_plane(surface)` is `Some`.
+  That trait method **defaults to `None`, and the doc says so: "None where it did not, by default: every texture on the Vulkan platform today"**. `RtPlatform` (`platform/rt.rs`),
+  the platform this host runs, does not override it (0 uses); the only other implementation is a test fake. Refusals are counted only for candidates, hence the empty counts.
+  **So Reims' own Wayland direct route, as built, is wired and tested against a stand-in compositor but is never taken on any real host.** My socket plane sits on that
+  same seam, so it inherits the gap. (Section 2's reading, "an exported block, linear, can be attached", was right about the plane; it did not check this producer side.)
+- What the shown frame is: the counts say the display's scanout is `rt-imports-scanout`, "a no-copy buffer over its pages in the region" (docs/degradation-codes.md): the picture
+  the guest composited lies in **guest-RAM pages the host imports** (QEMU's memory backend), and the window's pass draws from them. It is not a host-allocated image that carries
+  an export. The platform's exported surfaces (`rt_platform/surface.rs`, `graphics/decode/surface_cache/exported.rs`) exist for the host's video pictures only.
+
+**What would have to change (not done; unclear and large, so stopped as asked):** an `exported_plane`/`exported_file` for `RtPlatform`, and a scanout the platform can name as a
+dma-buf in a layout a compositor imports. Two ways, neither small: (a) have the presented surface made as an exported (in-place, linear) surface and copy or render the scanout
+into it on the GPU, which is a GPU copy per frame but no readback to the CPU and no CPU copy (it answers this issue's "without a readback"); (b) export the guest-RAM pages themselves
+(the `dma-buf of the pages` machinery that `rt-imports-*` already uses for *importing* them, i.e. the memfd as a udmabuf) when the scanout is linear and its pages are contiguous
+enough, which would be true zero-copy but depends on the guest's layout and on the pages' alignment: **a guess**, not checked. Both touch Reims' graphics core, and (a) needs
+a decision by its author on where the copy belongs. Not started.
+
+**Not measured:** input-to-picture, fps, CPU with the direct route, tearing, WebGL, resizing, double pointer: all need the route, so none was run; the rig's synthetic numbers
+(section 8, 9) are the only ones. The current path's numbers are wFH's (section 1).
+
+**Restored:** copy stopped; the original `macos` VM started again with the **installed release** (sha256 of its QEMU unchanged, process exe in `~/.local/opt/reims/pkg`) and left running.
+`corona open Safari` works cold (tile 1896x1056), but warm after an earlier Safari launch with no usable window it said "no window found" four times until `killall Safari` in the guest:
+that is wFH's known "first small window without accessibility element" case (RESUME), not caused by this work; TextEdit worked at once. The copy `macos-nocopy` is kept (reflink,
+registered, stopped, shares nothing running with the original; delete with `reims-ctl delete macos-nocopy` when not wanted). `vms.toml` backup: `~/.config/reims-ctl/vms.toml.before-nocopy`.
+
+## 11. Option 2 (dma-buf of the guest's own pages, no GPU copy): what the facts allow (2026-12-24, read and measured on the running host; the build for it follows)
+
+**Why it can work here.** On this host (Apple GPU under Linux, unified memory: rt's `has_unified_memory`, so `shapes_in_place`) a guest surface's device-cache shape is a *linear image in place over the
+guest's own pages* (`graphics/decode/surface_pages.rs`, `surface_cache` "In place"); the guest's GPU work writes the pixels there, and `rt-imports-pages-view 286` / `rt-imports-dma-buf 287` in the counts
+show the pages are imported as dma-bufs today. So the pixels a window would show are in guest RAM, in the form a compositor can read (BGRA, linear), and Reims already makes udmabuf dma-bufs of exactly such pages.
+Where a surface is *not* in place (a copy, a tiled image, a CPU-written surface) the route stays off, as it did before.
+
+**Seals (measured, `fcntl(F_GET_SEALS)` on the running QEMU's fds):** guest RAM is `memfd:memory-backend-memfd`, 8 GiB, seals `F_SEAL_SEAL|F_SEAL_SHRINK|F_SEAL_GROW` (7), no write seal; the device region
+`memfd:reims-vgpu` 1 GiB, seals SHRINK|GROW (6). udmabuf needs `F_SEAL_SHRINK` on the memfd and refuses `F_SEAL_WRITE`: both are met, which the 287 dma-bufs already made prove. `/dev/udmabuf` is `root:kvm 0660` plus an ACL
+that lets this user open it. No kernel change.
+
+**Layout.** A udmabuf holds whole pages of the memfd in order; the surface's own byte 0 is at `address % page` (host page 16 KiB here). The surface is linear, rows `bytes_per_row` apart, BGRA: that is a one-plane
+`XRGB8888`/`LINEAR` dma-buf with offset and stride, which Hyprland's list here contains (modifier 0). The offset is not required to be 0.
+
+**The one hard limit: udmabuf's `list_limit` (1,024 runs, `/sys/module/udmabuf/parameters/list_limit`, root-writable only).** One dma-buf holds at most that many runs of file pages; the guest's pages for a surface are
+"nearly each a run of their own" (Reims' own measured note; 8 MiB in about 1,970 one-page runs on x86), here 16 KiB pages: a full 3024x2024 BGRA surface (24.5 MB) is up to ~1,500 runs. A compositor needs *one* dma-buf, so
+a surface past the limit is refused (logged once with the counts). Raising it is `echo 8192 > .../list_limit` as root (runtime, not a reboot; persistent through `modprobe.d`); that is a sudo, so it is asked for at the test,
+not done. `size_limit_mb` is 2,147,483,647 (no limit in practice). Whether the real surfaces fit the stock limit is **unmeasured**: the test counts it.
+
+**What is not covered:** no fence is needed for the guest's writes (the present completes them before the route sees the frame, as for any surface); the guest reusing a buffer the compositor still reads is
+Reims' own `DisplayHold` job (a present is answered only after the compositor releases); coherency of CPU-written pages is not an issue because the route refuses CPU-written surfaces (`window-direct-path-cpu-written`).
+
+## 12. Option 2 run in the VM: it does not work on this stack; the pixels are not in the guest's pages (measured 2026-12-24)
+
+Built (`corona-reims`, branch `nocopy-plane`, `f0ec8455f`: `RtTexture::plane_source`, `RtPlatform::exported_plane/exported_file`, gated by `REIMS_VGPU_WINDOW_EXPORT`; compiles, nothing else changes) and run in the
+reflinked copy, same nested setup as section 10. Reims' counts line: **`window-export-no-pages 1139` against `rt-presents 1137`**: for every presented surface `plane_source()` was `None`, so the route again had no candidate and the peer got nothing.
+
+**Why, from the same counts line and the source:** `RtPlatform::SURFACE_VIEWS = false`, "rt keeps no view of an IOSurface's pages: a surface is a device image whose bytes the device cache's copies move at the guest's events".
+Measured: `rt-shape-in-place 1` (one 1 MiB shape in place) against `rt-shape-in-place-refused-no-pages 20`; `rt-over-copies-pitch 1292` / 7.9 GB: the textures over guest buffers are **copied into images of the runtime's own** because the guest's
+row pitch is not one the driver takes in place. The frame a guest shows therefore lives in an rt-owned device image (the driver's own tiling), not in guest RAM, so no udmabuf of guest pages holds it, whatever the seals, runs or `list_limit`
+(section 11's facts are true but moot here). Option 2 would need the surfaces to be in place over linear pages, which is a different design of Reims' surface cache (the `SURFACE_VIEWS` and in-place machinery its own notes describe for other platforms), not a small change.
+
+**Therefore option 1** (a GPU copy of the shown texture into a small ring of exported linear dma-buf images, then the socket plane as built) is the way. It is not started; the design as far as read:
+- the exportable image: `GpuDevice::new_exported_surface` (rt's exported surface, `rt_platform/surface.rs`; used for host video pictures today) gives a linear plane texture and a dma-buf fd per make; a ring of 3, made only when a peer is connected;
+- the copy: in `ScanoutDraw` (`graphics/sink.rs`), where the window's own pass already encodes the shown texture on the GPU, one blit of the shown texture into the ring's next free image on the display's queue;
+- "a frame is finished": the copy is the only reader of the guest's surface, and it is committed after the surface's writers (`SurfacePresent.writers`, which the present already waits for); the peer is told of a slot only when
+  the copy's command buffer has completed (so the acquire point is real, not assumed), and the guest's present is answered when the copy has completed, not when the compositor releases: the compositor reads the ring, never the guest's buffer, so a guest frame cannot change under it;
+  the ring slot is reused only after the compositor's release point; if none is free the frame is skipped (the guest is never blocked);
+- tearing then can only come from the ring slot being rewritten while shown, which the release point forbids; the check is a frame counter written into the copied image's corner by the producer rig, compared in the screenshot.
+Honest estimate: a few hundred lines in the graphics core plus two or three build and VM cycles.
+
+**State:** copy stopped, `macos-nocopy` kept; the original `macos` is started again below.
+
+## 13. Option 1, step 1 (2026-12-24): frames reach the peer, as four crops of macOS; measured and not yet measured
+
+**What was built** (corona-reims, public fork of reims-vgpu, branch `nocopy-ring`, last commit `68c4c932d`; nothing posted to Reims' repo):
+- `graphics/plane_ring.rs` + `ScanoutDraw::ring_copy` (`sink.rs`): with `REIMS_VGPU_WINDOW_EXPORT` set and a peer possible, the presented frame is **drawn by the window's own pass** (colour, size and format conversion as today) into the next free of **3 exported surfaces** (`new_exported_surface`, dma-buf, 3024x2024 BGRA8) instead of the swapchain's image, the command buffer is waited for, and the plane shows that slot. A slot is free when the route no longer holds its `DisplayHold`; none free = the frame is skipped (`window-ring-full`), so the guest is never blocked. Nothing changes where the variable is not set.
+- **Linear, not tiled.** rt's exported-surface spec names no DRM modifier, so the images are LINEAR (modifier 0, which Hyprland lists). A tiled modifier would need rt's surface spec to take modifiers (`SurfaceSpec::modifiers`): not tried.
+- **Why a draw and not a blit** (measured): the macOS surface is `RGBA16Float` (Metal format 115, 8 bytes a pixel); the compositor takes 8-bit XRGB, so the frame needs the converting pass, which is the window's own. The pointer is not in these frames (the peer's compositor draws its own), which is also what keeps it from being drawn twice.
+- Three more things the VM showed, each fixed (all in the branch): the peer's hello has its formats at byte 24 (8-aligned; my first parser read byte 20, and the peer sent 4 bytes short: the plane never started); `LATE` (a release is late after half a refresh) is wrong for a peer: its releases came in 9 to 17 ms against 4 ms at 120 Hz, so the first show turned the route off for the boot; with a peer, 20 refreshes (a ring slot is all that waits on it); and a window the OS calls hidden drew nothing, so a user whose Reims window is on another workspace got no frames: with a peer, the window draws while hidden (`export_requested` in `set_visible`).
+
+**Measured (this VM run, lock-screen guest, 3024x2024, scale 2, `window/test/evidence/nocopy/vm-ring.txt`):**
+- 4 windows show 4 crops of macOS from the 3 imported buffers (`vm-ring-four-crops-reims-hidden.png`, with Reims' own window on a hidden special workspace).
+- Frames keep coming with Reims' window hidden: 125 s window, `rt-presents` +1193, `window-ring-copies` +1193.
+- The draw into the slot, by GPU timestamps (`CompletedInfo.gpu_times_ns`): **mean 1.91 ms** a frame (5.62 s over 2950 frames). Mean only; no p95 yet, and it is the whole converting draw, not a plain copy.
+- `window-ring-full` 1 in 2950: the ring was empty once.
+
+**Not measured yet (do not read as results):** tearing and stale frames (the frame counter check), input-to-picture p50/p95 for typing and scrolling, the every-pixel-changing page, CPU, resizing, a dying peer, WebGL, memory after a stop. Known costs of this first version: the render thread **waits for the GPU** after each slot draw (`wait_until_completed`), ~2 ms a frame, to make the acquire point real; a fence the peer waits on would remove it. The guest here only presented ~10 frames a second (lock screen), so the load is untested.
+**Where a frame is finished:** the slot's draw is committed after the present's writes (the same rule as a swapchain draw) and waited for before the show; the compositor reads only the slot, never the guest's surface, so a guest frame cannot change under it; a slot is rewritten only after its release point. Tearing can then only come from a slot rewritten while shown, which the release forbids; this is the claim the counter check will test.
+**State:** `macos-nocopy` stopped and kept; original `macos` running with the installed release (sha256 unchanged) and `corona open Safari` works.
+
+## 14. Early test version: corona nocopy=on (2026-12-24, measured in a nested headless Hyprland, scale 2, 3024x1964@120; the host also had the user's apps running, load average about 3)
+
+Evidence: `window/test/evidence/nocopy/vm-measure.txt` (first full run, Reims ring12 build), `vm-measure-ring12b.txt` (second, after the watchdog and leaving the capture stream running),
+`vm-gpu-time-full-html.txt` (where the guest GPU time goes), `vm-ring-stamp.txt` (step 2: stamped=2938, torn=0, stale=0). `vm-measure.txt` was replaced: the first runs typed the URL as a search and the route had died (fixed in Reims 41fed5101, d857bd19f, 9fed1afdc).
+
+| change | what it showed | proves |
+|---|---|---|
+| ring of 3 → 5 slots, host 8 buffers, agent backs off after a refusal | small.html 58-60 different pictures/s, gaps p50 16.5 ms, p95 31 ms, longest 52 ms; no route flip-flop | bursts of frames no longer fill the ring |
+| Reims recovers alone after a late release (ring12) | one session: full.html 17-19/s, then small.html 60/s again, then typing 24 samples p50 40-75 ms, p95 103-133 ms | the route no longer dies |
+| host watchdog (no picture 3 s after input: back to frames, agent asked again after 2 s) | the window falls back by itself; not yet shown with a real silent stall | a stalled route can not hold input |
+| guest capture stream stopped while every window is on the ring | no change in presents (16-19/s); and the first input after a fall back waited about 1.9 s while it restarted | not worth it: removed. The 1.9 s outlier in the bursts was this (max after: 129 ms); one 1.87 s gap remains in steady scrolling, most likely scrolling at the end of the page where nothing changes (not confirmed) |
+| resolution scale 1 vs 2, quarter-size window | presents 26/s vs 15-18/s; quarter window 21/s | guest GPU time per frame is mostly a fixed cost (30-40 ms at full.html), not copy (2 ms) |
+
+Results (ring12b, one session): full.html 17 pictures/s (gaps p50 57 ms, p95 92 ms), small.html 60/s (p50 16.6, p95 31, longest 52 ms), typing p50 75 / p95 133 ms, scrolling bursts p50 49 / p95 118 ms, steady scrolling 17-21 pictures/s with p50 gap 49 ms.
+Native Chromium on full.html in the same session showed page fps 58: the 60 fps goal is not reached for full-window animations; small changes reach it.
+Checks done: resize, popup/menu fall back to frames and return, second window (two tiles, both on the ring, each its own rectangle), Cmd+Tab/tab overview without an extra window, fullscreen by key and by Hyprland (works; the picture stays the Mac window's size), WebGL clear colour, video (30 pictures/s, no sound), client killed and reopened (ring resumes), Ctrl-C (no process left, exit 130), `corona stop` (no process, socket removed),
+swap both ways (nocopy → plain: `macos` on the installed Reims, Safari shown; plain → nocopy). Cold start to first ring picture: 75, 52, 51 s; VM already running: 39 (first), 9, 9 s.
+Not verified: window drag with a real mouse (the synthetic drag did not move the tile), the 6 GB guest, the user's real session (never opened by me).
+Memory: guest 8 GB, VM process about 10.7 GB resident; `corona open` refuses below about 11000 MB available.
+
+## 15. The user's 4K screen (3840x2160@144, scale 1.5) and the fixes of wfq-fix1 (2026-12-24; nested Hyprland with that monitor, measured)
+
+Why it died: corona-win read guest messages into a 32 MB buffer; one full frame of the 5056x2832 guest screen is 57 MB, so the host closed the connection ("64 bytes of a partial message dropped", the guest said "host closed"). The limit is 128 MB now.
+Why the ring was 0x0: three separate reasons, all fixed. (1) Reims' ring route refused a frame whose window drawable differs from the guest surface or whose damage region is partial (counts `window-ring-blocked-size`, then `window-ring-size-region`): the ring slot is now the surface's own size and always drawn whole (Reims `fc34cdb83`, `a77234994`, fork branch `nocopy-ring`). (2) corona-win demanded a ring exactly the guest screen's size: it now accepts any ring of the screen's shape and scales the rectangle into it. (3) Reims numbers ring slots on when a ring is made again; the host only knew ids below 8, so every later buffer was given back unseen (1.5 pictures/s, route flapping): ids are mapped mod 64.
+Also merged: GH-7's three commits (merge `80e215f`). Full screen: the green button of a tile that is already full screen asks "on" again (the guest window never is full screen); the host now takes that as "off". Tested at 2560x1440 logical: green in/out twice, Ctrl+Cmd+F in/out four times, window tile 2536x1416 and no menu-bar strip. Caveat of the test, not the code: `inject key` has no modifier state, so the host's own Ctrl+Cmd+F shortcut was not exercised (the guest saw the keys and went full screen itself, which the host then shows as the tile full screen); after a click on the traffic lights the injected keys did not reach the guest again until a click in the page.
+Drag by the title with the pointer: the tile moves (floating tile, 25 steps; with 12 steps nothing moved).
+Black strip at the bottom of a tile: the guest display could only be as large as Reims' own window (its mode list follows it). The hide rule now makes Reims' window a floating one of the screen's points (+30 tall), hidden on the special workspace: the guest gets a mode of 2560x1469 points, the Mac window fits the tile exactly, no strip.
+
+| guest display (at scale 2) | small.html pictures/s | Reims gpu per frame (small) | full.html pictures/s | gpu per frame (full) |
+|---|---|---|---|---|
+| 3792x2124 px (1896x1062 pt; 1:1 with the 3840x2160 screen; macOS UI 1.35 times larger than a native scale 1.5) | 65 | 5.9 ms | 16.5 | 43.7 ms |
+| 5056x2832 px (2528x1416 pt, closest mode; strip at the bottom) | 32 | 7.3 ms | 13.5 | 50.1 ms |
+| 5120x2938 px (2560x1469 pt, the default now) | 42 | 7.1 ms | 12 | 64 ms |
+| original `macos` VM, copied frames, guest 3024x2024 px (its own resolution setting; the Mac window is 1512x958 pt in a 2536x1416 tile) | 26-29 | | 7 | |
+
+The default (sharp, the guest at 2x of the tile's points) costs speed on a 4K screen: a guest of about the screen's own pixel count is 1.5 to 1.6 times faster. `CORONA_DISPLAY=1920x1110@2 scripts/corona open Safari nocopy=on` tries that size (UI larger, window 1896 points wide in a 2560-point tile: it does not fill the tile). Not decided here: which to make the default.
+Plain `corona open` on that screen works, but its guest display follows the `macos` VM's own resolution setting (3024x2024): for a 4K screen run `reims-ctl set macos --resolution 2560x1470` once, with the VM stopped.
+Two monitors in one nested session: the tile moved from HEADLESS-1 (scale 1.5) to HEADLESS-2 (scale 2) and back, resized each time, ring route kept; the guest display follows the focused monitor at start only.
+Memory: macos-nocopy runs with 6 GB: Safari with 4 tabs, macOS 67% free, no swap-outs; it took about 8.4 GB of the host's available memory. `corona-e2e.sh warm Safari second` (plain route, merged branch): PASS.

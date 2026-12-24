@@ -9,8 +9,8 @@
 #define CORONA_PROTO_H
 #include <stdint.h>
 #define CW_VERSION 1
-enum { CW_HELLO = 1, CW_WIN_ADD, CW_WIN_TITLE, CW_WIN_GEOM, CW_WIN_FRAME, CW_WIN_REMOVE, CW_WIN_FOCUS, CW_PONG, CW_CLIP, CW_FULLSCREEN, CW_MOVE, CW_MENUS,   /* guest -> host */
-       CW_CONFIGURE = 100, CW_CLOSE, CW_FOCUS, CW_POINTER, CW_KEY, CW_POPUP_DONE, CW_PING, CW_CLIP_SET, CW_MENU, CW_ACK };                      /* host -> guest */
+enum { CW_HELLO = 1, CW_WIN_ADD, CW_WIN_TITLE, CW_WIN_GEOM, CW_WIN_FRAME, CW_WIN_REMOVE, CW_WIN_FOCUS, CW_PONG, CW_CLIP, CW_FULLSCREEN, CW_MOVE, CW_MENUS, CW_NC_RECT,   /* guest -> host */
+       CW_CONFIGURE = 100, CW_CLOSE, CW_FOCUS, CW_POINTER, CW_KEY, CW_POPUP_DONE, CW_PING, CW_CLIP_SET, CW_MENU, CW_ACK, CW_NC_OFF };                      /* host -> guest */
 enum { CW_KIND_TOPLEVEL = 0, CW_KIND_POPUP = 1 };
 enum { CW_FMT_ARGB8888 = 0 };          /* premultiplied alpha, as wl_shm ARGB8888 and macOS's BGRA8 premultiplied */
 enum { CW_PTR_ENTER = 0, CW_PTR_LEAVE, CW_PTR_MOTION, CW_PTR_BUTTON, CW_PTR_AXIS };
@@ -37,6 +37,11 @@ struct cw_menu { uint32_t id, index; };                                         
 struct cw_ack { uint32_t id; };                                                   /* the host has taken (shown) a frame of this window: the guest sends the next one only after this (at most one frame in flight) */
 struct cw_fullscreen { uint32_t id, on; };                                        /* guest -> host: the app asked for full screen (green button, Ctrl+Cmd+F); the guest has put its window back, the host shows the tile full screen (xdg_toplevel_set_fullscreen) or back (on = 0) */
 struct cw_move { uint32_t id; };                                                  /* guest -> host: the user is dragging the window by its title or tab bar; the guest has put the window back in its slot, the host starts xdg_toplevel_move */
+/* The no-copy route (GH-11), only when the agent runs with nocopy=1 and the host with CORONA_NOCOPY_SOCK. CW_NC_RECT (guest -> host): this window sits
+ * at x,y with size w,h in pixels on the guest screen (dispw x disph pixels); the host may show that part of the screen buffer it gets from Reims
+ * instead of frames. enable 0 = no more: frames follow. CW_NC_OFF (host -> guest): cannot use it (why 1: Reims not connected, 2: screen and buffer differ in size): send frames. */
+struct cw_nc_rect { uint32_t id; int32_t x, y, w, h; uint32_t enable; int32_t dispw, disph; };
+struct cw_nc_off { uint32_t id, why; };
 struct cw_focus { uint32_t id, focused; };                                        /* keyboard focus of the host surface */
 struct cw_pointer { uint32_t id, type; int32_t x, y; uint32_t button, state; int32_t dx256, dy256, pad; uint64_t ts_ns; };
 struct cw_key { uint32_t id, code /* evdev */, state /* 1 down 0 up */, mods /* wl_keyboard mods_depressed */; uint64_t ts_ns; };

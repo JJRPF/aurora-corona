@@ -1,0 +1,1 @@
+2026-12-24 18:22:27 warm Safari [host 1920x1080 scale 1, guest 2016x1348 points, 2016x1348 pixels, scale 1, refresh 60.0 Hz]: tile 11.539356777s, second tile 2.158888798s, all gone .634390790s after Ctrl-C: PASS

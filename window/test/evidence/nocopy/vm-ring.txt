@@ -1,0 +1,21 @@
+# GH-11 step 1, option 1 (ring of 3 exported linear dma-buf images, the window's own pass draws into the next free one): VM run 2026-12-24, corona-reims nocopy-ring a-68c4c932d, macOS guest at the lock screen, scale 2, 3024x2024 frame
+## peer log (nocopy-win --plane --windows 4):
+compositor device 226:128, 4 XR24 modifiers
+  XR24 modifier 0xc00000000000002
+  XR24 modifier 0xc00000000000001
+  XR24 modifier 0x0
+  XR24 modifier 0xffffffffffffff
+connected
+acquire timeline
+buffer 0: 3024x2024 modifier 0x0 imported (plane mode)
+buffer 1: 3024x2024 modifier 0x0 imported (plane mode)
+buffer 2: 3024x2024 modifier 0x0 imported (plane mode)
+## Reims counts (its own log line), last:
+ rt-presents 2949
+ window-ring-copies 2950
+ window-ring-copy-gpu-ns 5622590162
+ window-ring-no-refresh 1
+ window-ring-nothing-shown 84
+## two counts lines 125 s apart, Reims' window moved to a hidden special workspace before the first:
+ rt-presents 1157	 rt-presents 2350
+ window-ring-copies 1158	 window-ring-copies 2351
