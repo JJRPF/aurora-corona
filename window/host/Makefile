@@ -8,8 +8,13 @@ xdg-shell-protocol.c: ; wayland-scanner private-code $(PROTO)/stable/xdg-shell/x
 xdg-shell-client-protocol.h: ; wayland-scanner client-header $(PROTO)/stable/xdg-shell/xdg-shell.xml $@
 viewporter-protocol.c: ; wayland-scanner private-code $(PROTO)/stable/viewporter/viewporter.xml $@
 viewporter-client-protocol.h: ; wayland-scanner client-header $(PROTO)/stable/viewporter/viewporter.xml $@
-corona-win: corona-win.c xdg-shell-protocol.c xdg-shell-client-protocol.h viewporter-protocol.c viewporter-client-protocol.h ../proto.h
-	$(CC) $(CFLAGS) -o $@ corona-win.c xdg-shell-protocol.c viewporter-protocol.c $(shell pkg-config --cflags --libs wayland-client)
+linux-dmabuf-protocol.c: ; wayland-scanner private-code $(PROTO)/stable/linux-dmabuf/linux-dmabuf-v1.xml $@
+linux-dmabuf-client-protocol.h: ; wayland-scanner client-header $(PROTO)/stable/linux-dmabuf/linux-dmabuf-v1.xml $@
+syncobj-protocol.c: ; wayland-scanner private-code $(PROTO)/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml $@
+syncobj-client-protocol.h: ; wayland-scanner client-header $(PROTO)/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml $@
+# plane-client.inc is the no-copy route (GH-11); it is inert unless CORONA_NOCOPY_SOCK is set
+corona-win: corona-win.c plane-client.inc ../nocopy/plane-proto.h xdg-shell-protocol.c xdg-shell-client-protocol.h viewporter-protocol.c viewporter-client-protocol.h linux-dmabuf-protocol.c linux-dmabuf-client-protocol.h syncobj-protocol.c syncobj-client-protocol.h ../proto.h
+	$(CC) $(CFLAGS) -o $@ corona-win.c xdg-shell-protocol.c viewporter-protocol.c linux-dmabuf-protocol.c syncobj-protocol.c $(shell pkg-config --cflags --libs wayland-client libdrm)
 virtual-pointer-protocol.c: ../test/virtual-pointer.xml ; wayland-scanner private-code $< $@
 virtual-pointer-client-protocol.h: ../test/virtual-pointer.xml ; wayland-scanner client-header $< $@
 virtual-keyboard-protocol.c: ../test/virtual-keyboard.xml ; wayland-scanner private-code $< $@

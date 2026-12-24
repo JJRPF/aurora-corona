@@ -1,0 +1,17 @@
+# GH-11 step 2: tear/stale check and per-frame GPU time, VM run 2026-12-24, corona-reims nocopy-ring 4c64fcda7, REIMS_VGPU_WINDOW_EXPORT_STAMP=1, peer NC_STAMP=1 (nocopy-win --plane --windows 4), macOS logged in, ScreenSaverEngine running (whole screen animating), 3024x2024, scale 2, 4 min
+buffer 2: 3024x2024 modifier 0x0 imported (plane mode)
+RESULT consumer frames=2937 (11.4/s) connections=1 cpu=0.7%
+STAMP shows stamped=2938 unstamped=0 torn=0 stale=0 repeats=0
+plane mode: buffers given back=2936, show to give-back ms p50=86.7 p95=118.8 max=4580.8
+ rt-presents 2732
+ window-ring-copies 2739
+ window-ring-copy-gpu-ns 4767718539
+ window-ring-gpu-0-0.5ms 59
+ window-ring-gpu-0.5-1ms 353
+ window-ring-gpu-1-1.5ms 408
+ window-ring-gpu-1.5-2ms 899
+ window-ring-gpu-2-3ms 1008
+ window-ring-gpu-3-5ms 12
+ window-ring-no-refresh 1
+ window-ring-nothing-shown 84
+# p50 bucket 1.5-2 ms, p95 bucket 2-3 ms (from the buckets above, 2739 frames)

@@ -42,7 +42,7 @@ static uint64_t n_frames, n_reconn; static int running = 1;
 static int PLANE, NWINDOWS = 3, drmfd = -1; static unsigned dev_major, dev_minor; static struct zwp_linux_dmabuf_feedback_v1 *fback;
 static uint32_t xr24_n; static uint64_t xr24_mod[16];
 static uint32_t wrel_h[NC_MAX_SLOTS]; static uint64_t wnext[NC_MAX_SLOTS]; static uint32_t bufrel_h[NC_MAX_BUFS];
-struct pend { int active, buf, nuse; uint64_t release_point, t; uint32_t slot[NC_MAX_SLOTS]; uint64_t point[NC_MAX_SLOTS]; } pend[16];
+struct pend { int active, buf, nuse, torn; uint64_t stamp; uint64_t release_point, t; uint32_t slot[NC_MAX_SLOTS]; uint64_t point[NC_MAX_SLOTS]; } pend[16];
 static double rel_lat[100000]; static size_t n_rel_lat;
 static struct { uint32_t fmt, pad; uint64_t mod; } *ftable; static size_t nftable;
 static void fb_done(void *d, struct zwp_linux_dmabuf_feedback_v1 *f) { (void)d; (void)f; }
@@ -78,6 +78,9 @@ static const struct xdg_toplevel_listener tll = {tl_conf, tl_close, 0, 0};
 
 
 static struct { uint32_t w, h; } bsz[NC_MAX_BUFS];
+// the stamp check (Reims' REIMS_VGPU_WINDOW_EXPORT_STAMP): each frame's number in the slot's first 8 bytes; a stamp that changes while the frame is shown is a tear, one that goes backwards is stale
+static volatile uint64_t *stampmap[NC_MAX_BUFS]; static uint64_t last_stamp, n_stamped, n_torn, n_stale, n_repeat, n_unstamped;
+static uint64_t read_stamp(int id) { return stampmap[id] ? *stampmap[id] : 0; }
 static void win_open(int id) {
   struct win *w = &wins[id]; if (w->used) return; memset(w, 0, sizeof *w); w->used = 1; w->id = id;
   w->s = wl_compositor_create_surface(comp); w->vp = wp_viewporter_get_viewport(vpr, w->s);
@@ -126,6 +129,7 @@ static void drop_producer(const char *why) {
 static void plane_signal_ready(void) {
   uint64_t t = now_ns();
   for (int i = 0; i < 16; i++) { struct pend *p = &pend[i]; if (!p->active) continue; int all = 1;
+    if (stampmap[p->buf] && !p->torn && read_stamp(p->buf) != p->stamp) { p->torn = 1; n_torn++; fprintf(stderr, "TORN: buffer %d stamp %llu became %llu while shown\n", p->buf, (unsigned long long)p->stamp, (unsigned long long)read_stamp(p->buf)); }
     for (int k = 0; k < p->nuse; k++) { uint64_t v = 0; if (drmSyncobjQuery(drmfd, &wrel_h[p->slot[k]], &v, 1) || v < p->point[k]) { all = 0; break; } }
     if (all) { uint64_t pt = p->release_point; drmSyncobjTimelineSignal(drmfd, &bufrel_h[p->buf], &pt, 1); p->active = 0; if (n_rel_lat < 100000) rel_lat[n_rel_lat++] = (t - p->t) / 1e6; } }
 }
@@ -139,12 +143,14 @@ static void on_plane_msg(char *m, ssize_t n, int *fds, int nfds) {
     zwp_linux_buffer_params_v1_add(p, fds[0], 0, b.parts[0], b.parts[1], b.modifier >> 32, (uint32_t)b.modifier);
     wlbuf[b.id] = zwp_linux_buffer_params_v1_create_immed(p, b.width, b.height, b.fourcc, 0); zwp_linux_buffer_params_v1_destroy(p);
     bsz[b.id].w = b.width; bsz[b.id].h = b.height; drmSyncobjFDToHandle(drmfd, fds[1], &bufrel_h[b.id]);
+    if (getenv("NC_STAMP")) { void *mp = mmap(0, (size_t)b.parts[1] * b.height + b.parts[0], PROT_READ, MAP_SHARED, fds[0], 0); stampmap[b.id] = mp == MAP_FAILED ? 0 : (volatile uint64_t *)((char *)mp + b.parts[0]); }
     fprintf(stderr, "buffer %u: %ux%u modifier 0x%llx imported (plane mode)\n", b.id, b.width, b.height, (unsigned long long)b.modifier);
   } else if (tag == PL_SHOW && n >= (ssize_t)sizeof(struct pl_show)) {
     struct pl_show s; memcpy(&s, m, sizeof s); if (getenv("NC_DEBUG")) fprintf(stderr, "show: id %u %ux%u acq %llu rel %llu hello %d buf %p\n", s.id, s.width, s.height, (unsigned long long)s.acquire_point, (unsigned long long)s.release_point, have_hello, (void*)(s.id < NC_MAX_BUFS ? wlbuf[s.id] : 0)); if (!have_hello || s.id >= NC_MAX_BUFS || !wlbuf[s.id]) goto out;
     struct pend *pp = 0; for (int i = 0; i < 16; i++) if (!pend[i].active) { pp = &pend[i]; break; }
     if (!pp) { uint64_t pt = s.release_point; drmSyncobjTimelineSignal(drmfd, &bufrel_h[s.id], &pt, 1); goto out; }   // too many: give it back, never hold the window
-    memset(pp, 0, sizeof *pp); pp->buf = s.id; pp->release_point = s.release_point; pp->t = now_ns();
+    memset(pp, 0, sizeof *pp); pp->buf = s.id;
+    if (stampmap[s.id]) { uint64_t st = read_stamp(s.id); pp->stamp = st; if (!st) n_unstamped++; else { n_stamped++; if (st < last_stamp) { n_stale++; fprintf(stderr, "STALE: stamp %llu after %llu\n", (unsigned long long)st, (unsigned long long)last_stamp); } else if (st == last_stamp) n_repeat++; last_stamp = st > last_stamp ? st : last_stamp; } } pp->release_point = s.release_point; pp->t = now_ns();
     int cw = (bsz[s.id].w - 45) / 2, ch = (bsz[s.id].h - 45) / 2;
     for (int i = 0; i < NWINDOWS && i < 4; i++) { struct win *w = &wins[i]; if (!w->used) win_open(i);
       int tw = w->cw > 0 ? w->cw : 800, th = w->ch > 0 ? w->ch : 600; if (tw > cw) tw = cw; if (th > ch) th = ch;
@@ -234,6 +240,7 @@ int main(int argc, char **argv) {
   struct rusage r1; getrusage(RUSAGE_SELF, &r1); double el = (now_ns() - t0) / 1e9;
   double cpu = (r1.ru_utime.tv_sec - r0.ru_utime.tv_sec + r1.ru_stime.tv_sec - r0.ru_stime.tv_sec) + (r1.ru_utime.tv_usec - r0.ru_utime.tv_usec + r1.ru_stime.tv_usec - r0.ru_stime.tv_usec) / 1e6;
   printf("RESULT consumer frames=%llu (%.1f/s) connections=%llu cpu=%.1f%%\n", (unsigned long long)n_frames, n_frames / el, (unsigned long long)n_reconn, 100 * cpu / el);
+  if (getenv("NC_STAMP")) printf("STAMP shows stamped=%llu unstamped=%llu torn=%llu stale=%llu repeats=%llu\n", (unsigned long long)n_stamped, (unsigned long long)n_unstamped, (unsigned long long)n_torn, (unsigned long long)n_stale, (unsigned long long)n_repeat);
   if (n_rel_lat) { for (size_t i = 1; i < n_rel_lat; i++) for (size_t j = i; j > 0 && rel_lat[j - 1] > rel_lat[j]; j--) { double t = rel_lat[j]; rel_lat[j] = rel_lat[j - 1]; rel_lat[j - 1] = t; }
     printf("plane mode: buffers given back=%zu, show to give-back ms p50=%.1f p95=%.1f max=%.1f\n", n_rel_lat, rel_lat[n_rel_lat / 2], rel_lat[(size_t)(n_rel_lat * 0.95)], rel_lat[n_rel_lat - 1]); }
   return 0;
