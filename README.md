@@ -32,10 +32,19 @@ Tested on a MacBook Pro with M2 Pro (J414s), Aurora kernel 7.3, macOS 27.2.1 as 
 | Preview | Opens a PDF. Shows nothing without a file |
 | Calculator | Floats at its own fixed size |
 
-Also working: mouse, scrolling, keyboard, right-click menus, the app's menu bar on F10, sharp text on a 2x screen, and
+Also working: mouse, scrolling, keyboard, right-click menus, the app's menu bar on F10 and in the bar at the top of each tile (below), sharp text on a 2x screen, and
 copying text between Linux and macOS (off unless you ask for it).
 
 macOS takes about 40 seconds to start. After that, an app opens in about 10.
+
+## The bar at the top of a tile
+
+Rest the pointer at the top edge of a tile for a moment (about a quarter of a second), or press F10, and a bar slides over the top of the window:
+the app's menus by name on the left (File, Edit, ... a click opens the real macOS menu), float/tile, full screen and close on the right (they act on
+the Linux window), and the empty part drags the tile. It hides half a second after the pointer leaves, and stays while a menu is open. The bar is drawn by the
+host in the colours and font of the current Omarchy theme; showing it sends nothing to macOS and changes no frame.
+`corona open Safari bar=off` never shows it, `bar=always` keeps it shown. Today `always` draws the bar over the top 30 points of the window (it hides the top of Safari's toolbar); it does not yet
+take its own space above the window. A first try (guest window 30 points shorter, window geometry starting 30 points above the picture) did not work in Hyprland: the bar landed above the tile. It needs the picture to move into its own subsurface.
 
 ## Known problems
 
@@ -49,10 +58,8 @@ macOS takes about 40 seconds to start. After that, an app opens in about 10.
   (the tile is moved by the compositor, the macOS window goes back to its slot). Not tested: tearing a tab off.
 - **The green full-screen button** traps the window in full screen. Ctrl+Cmd+F inside macOS gets it out. Fixed in #8, tested in a nested
   Hyprland with Safari: the tile goes full screen on Linux, macOS stays put, and Hyprland can leave full screen and close it.
-  The tile is then 30 points taller than the macOS window (the guest's menu bar), so a strip of the guest desktop shows.
-- **Helper windows.** Only real windows (standard window, dialog, panel) become tiles now; Safari's tab preview and the address bar's
-  suggestions are checked in the end-to-end test. Not checked yet: downloads and share popovers, a page's drop-down list, tooltips,
-  TextEdit's font and colour panels.
+  The guest display is made 30 points taller than the host screen (room for its menu bar), so the window fills the tile.
+- **Helper windows.** Only real windows (standard window, dialog, panel) become tiles; checked in the end-to-end test: Safari's tab preview, the address bar's suggestions and TextEdit's Fonts panel (its own tile). Checked by hand: a page's drop-down list and Safari's share popover (popups in the right place). Not seen: tooltips (none appeared in the test, so nothing is known), downloads popover, TextEdit's colour panel.
 - **WebGL** goes black while something else uses the GPU heavily.
 - **Not there yet:** drag and drop, tooltips, images or files on the clipboard, microphone and camera, the Neural Engine.
 - **Not tested:** audible sound, sleep while macOS runs, any other Mac.

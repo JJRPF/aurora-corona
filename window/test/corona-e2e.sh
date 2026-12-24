@@ -21,6 +21,12 @@ fi
 if [ "$mode" = warm ] && ! vm_up; then log "warm run needs the VM running"; exit 2; fi
 "$HL" stop >/dev/null 2>&1; PORT=7099 "$HL" start >/dev/null 2>&1; eval "$("$HL" env)"
 tiles() { hyprctl clients -j | python3 -c "import json,sys;print(' '.join(('F' if w['floating'] else 'T')+w['class'] for w in json.load(sys.stdin)))"; }
+if [ -n "$E2E_NOWINDOW" ]; then
+  # the app is running with no window (all closed): corona must still get a window and show it (a user was stuck on "no window found" until they killed the app)
+  QMP=$HOME/.local/share/reims-ctl/vms/macos/qmp.sock; "$G" ssh "open -a '$app'" >/dev/null 2>&1; sleep 7
+  for k in 1 2 3; do python3 -I "$root/scripts/vmin.py" $QMP key meta_l+shift+w >/dev/null 2>&1; sleep 1.5; done
+  log "$app is running with its windows closed"
+fi
 cl=$(mktemp); t0=$(date +%s.%N)
 python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' "$root/scripts/corona" open "$app" "${openargs[@]}" >$cl 2>&1 &
 cpid=$!
@@ -42,6 +48,19 @@ if [ -z "$fail" ] && [ "$app" = Safari ]; then
   [ "$(tiles | wc -w)" = 1 ] || fail="$fail; a tab's hover preview became a window (tiles: $(tiles))"
   n1=$("$G" ssh 'grep -a -c "not a real window" ~/.corona/agent.log' 2>/dev/null | head -1); [ "${n1:-0}" -gt "$n0" ] || fail="$fail; the guest never saw a helper window (the check did not test anything)"
   "$INJ" key +125 17 -125 >/dev/null 2>&1; sleep 1
+fi
+if [ -z "$fail" ] && [ "$app" = TextEdit ]; then
+  # a real floating panel (Fonts, Cmd+T) must become a tile of its own, and go away again with the key
+  sleep 3; "$INJ" move 400 400 >/dev/null 2>&1; "$INJ" click 400 400 >/dev/null 2>&1; sleep 1; "$INJ" key +125 20 -125 >/dev/null 2>&1
+  for i in $(seq 20); do [ "$(tiles | wc -w)" -ge 2 ] && break; sleep 0.5; done
+  [ "$(tiles | wc -w)" -ge 2 ] || fail="the Fonts panel did not become a tile (tiles: $(tiles))"
+  "$INJ" key +125 20 -125 >/dev/null 2>&1; sleep 2
+fi
+if [ -z "$fail" ] && [ "$app" = Safari ]; then
+  # the auto-hiding bar: shows when the pointer rests at the top edge, and the guest's own picture does not change because of it
+  b0=$(grep -a -c "bar of id=.* shown" ~/.cache/corona/win.log 2>/dev/null); "$INJ" move 600 300 >/dev/null 2>&1; sleep 1; "$INJ" move 600 14 >/dev/null 2>&1; sleep 0.3; "$INJ" move 601 13 >/dev/null 2>&1; sleep 1.5
+  b1=$(grep -a -c "bar of id=.* shown" ~/.cache/corona/win.log 2>/dev/null); [ "${b1:-0}" -gt "${b0:-0}" ] || fail="$fail; the bar did not show when the pointer rested at the top edge"
+  "$INJ" move 600 500 >/dev/null 2>&1; sleep 1
 fi
 if [ -z "$fail" ] && [ -n "$second" ]; then
   sleep 4; "$INJ" move 900 600 >/dev/null 2>&1; "$INJ" click 900 600 >/dev/null 2>&1; sleep 1; t1=$(date +%s.%N); "$INJ" key +125 49 -125 >/dev/null 2>&1

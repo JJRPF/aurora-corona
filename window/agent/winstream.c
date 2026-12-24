@@ -60,6 +60,7 @@ static int send_msg(unsigned type, const void *b, size_t n, const void *x, size_
 }
 struct target { int id, pid; double x, y, w, h; char owner[96], name[160]; };
 static AXRef find_ax_window(int pid, const struct target *t, int strict); static int ax_window_kind(AXRef w, char *role, char *sub, int n); static int ax_check;   /* ax_check: accessibility is granted, so a window of an app must be a real one (standard window, dialog, panel) to be chosen */
+static int find_min = 100;      /* smallest window (points) that counts for an app by name; lowered after a while, see below */
 static int find_window(const char *want, struct target *t) {
 	CFTypeRef kNum = key("kCGWindowNumber"), kOwner = key("kCGWindowOwnerName"), kName = key("kCGWindowName"), kPid = key("kCGWindowOwnerPID"), kLayer = key("kCGWindowLayer"), kBounds = key("kCGWindowBounds");
 	CFTypeRef list = CGWindowListCopyWindowInfo(1 | 16, 0); if (!list) return 0; CFIndex n = CFArrayGetCount(list);
@@ -69,7 +70,7 @@ static int find_window(const char *want, struct target *t) {
 		CFTypeRef d = CFArrayGetValueAtIndex(list, i); double id = 0, pid = 0, layer = 0, x = 0, y = 0, w = 0, h = 0; char owner[96], name[160];
 		num(d, kNum, &id); num(d, kPid, &pid); num(d, kLayer, &layer); str(d, kOwner, owner, sizeof owner); str(d, kName, name, sizeof name);
 		CFTypeRef b = CFDictionaryGetValue(d, kBounds); if (b) { num(b, kx, &x); num(b, ky, &y); num(b, kw, &w); num(b, kh, &h); }
-		int ok = want[0] == '#' ? (int)id == atoi(want + 1) : (layer == 0 && !strcmp(owner, want) && w > 100 && h > 100);
+		int ok = want[0] == '#' ? (int)id == atoi(want + 1) : (layer == 0 && !strcmp(owner, want) && w > find_min && h > find_min);
 		if (ok && ax_check && want[0] != '#') { struct target tt = { (int)id, (int)pid, x, y, w, h }; char r1[64], r2[64]; if (!ax_window_kind(find_ax_window((int)pid, &tt, 1), r1, r2, sizeof r1)) ok = 0; }      /* not a tab preview, a suggestion list or a tooltip left over from before */
 		if (ok) { t->id = (int)id; t->pid = (int)pid; t->x = x; t->y = y; t->w = w; t->h = h; memcpy(t->owner, owner, sizeof owner); memcpy(t->name, name, sizeof name); found = 1; }
 	}
@@ -116,7 +117,7 @@ static int ax_resize(AXRef win, int lx, int ly, int w, int h, int *rw, int *rh) 
 static int corner_r = 16; static int sc = 1;   /* backing scale of the guest display: frame pixels per point (2 on a HiDPI desktop) */
 #define MAXTOP 8
 static unsigned long long total_sent; static int nosend_px;   /* nosend=1: measuring only, pixels are not sent */
-struct gw { int nc_en, nc_x, nc_y, nc_w, nc_h; unsigned long long nc_block, nc_back, nc_last_off; int fs_sent, drag_cand, drag_ignore; unsigned long long fs_ns, fix_ns; int rw, rh, lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
+struct gw { char menus[1024]; unsigned long long menus_ns; int nc_en, nc_x, nc_y, nc_w, nc_h; unsigned long long nc_block, nc_back, nc_last_off; int fs_sent, drag_cand, drag_ignore; unsigned long long fs_ns, fix_ns; int rw, rh, lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
 static unsigned long long acc_cap, acc_copy, acc_send, acc_caps, acc_sent;   /* ns spent per stage, for the perf line */
 static struct gw gws[MAXW]; static int ngw;
 static struct CGRect nullrect = { __builtin_inf(), __builtin_inf(), 0, 0 };
@@ -494,6 +495,19 @@ static void open_menu(struct gw *g, unsigned index) {
 	if (AXUIElementCopyAttributeValue(mb, kc, &kids) != 0 || !kids) return; CFIndex n = CFArrayGetCount(kids); if (n <= 0) return; if ((CFIndex)index >= n) index = (unsigned)n - 1;
 	int e = AXUIElementPerformAction(CFArrayGetValueAtIndex(kids, (CFIndex)index), ka); printf("menu: item %u of %ld pressed (error %d)\n", index, (long)n, e);
 }
+/* the names of the app's menus for the host's bar (public accessibility API): read about once a second per window, sent only when they change */
+static void send_menus(struct gw *g) {
+	if (g->is_popup || !g->added || now_ns() - g->menus_ns < 1200000000ull) return; g->menus_ns = now_ns();
+	AXRef app = AXUIElementCreateApplication(g->t.pid); if (!app) return;
+	CFTypeRef kb = CFStringCreateWithCString(0, "AXMenuBar", 0x08000100), kc = CFStringCreateWithCString(0, "AXChildren", 0x08000100), kt = CFStringCreateWithCString(0, "AXTitle", 0x08000100), mb = 0, kids = 0;
+	char buf[1024]; int len = 0, cnt = 0; buf[0] = 0;
+	if (AXUIElementCopyAttributeValue(app, kb, &mb) == 0 && mb && AXUIElementCopyAttributeValue(mb, kc, &kids) == 0 && kids) {
+		CFIndex n = CFArrayGetCount(kids);
+		for (CFIndex i = 1; i < n && cnt < 24; i++) { CFTypeRef v = 0; char t[96]; t[0] = 0; if (AXUIElementCopyAttributeValue(CFArrayGetValueAtIndex(kids, i), kt, &v) == 0 && v) CFStringGetCString(v, t, sizeof t, 0x08000100); int tl = (int)strlen(t); if (!tl || len + tl + 2 >= (int)sizeof buf) continue; memcpy(buf + len, t, (size_t)tl); len += tl; buf[len++] = '\n'; cnt++; }
+	}
+	buf[len] = 0; if (!strcmp(buf, g->menus)) return; memcpy(g->menus, buf, (size_t)len + 1);
+	struct cw_menus m = { (unsigned)g->t.id, (unsigned)cnt, (unsigned)len }; send_msg(CW_MENUS, &m, sizeof m, buf, (unsigned)len); printf("menus of window %d (%s): %d (%s)\n", g->t.id, g->t.owner, cnt, len ? buf : "none");
+}
 static void close_window(struct gw *g) {        /* the compositor's close button: press the window's own close button, as a click would */
 	if (!g->ax) { printf("window %d: no accessibility element, cannot close it\n", g->t.id); return; }
 	CFTypeRef kc = CFStringCreateWithCString(0, "AXCloseButton", 0x08000100), ka = CFStringCreateWithCString(0, "AXPress", 0x08000100), b = 0;
@@ -553,7 +567,7 @@ static void scan_windows(void) {
 		if (known) { seen[known - gws] = 1; if (!known->is_popup && strcmp(name, known->t.name)) { strncpy(known->t.name, name, sizeof known->t.name - 1); if (known->added) { struct cw_win_title tt = { (unsigned)known->t.id, (uint16_t)strlen(name), 0 }; send_msg(CW_WIN_TITLE, &tt, sizeof tt, name, tt.titlelen); } }
 			if (known->is_popup) { known->ox = (int)x + known->ix; known->oy = (int)y + known->iy; if (!known->trimmed) { known->cw = (int)w; known->ch = (int)h; } known->px = known->ox - gws[known->parent_slot].ox; known->py = known->oy - gws[known->parent_slot].oy; } continue; }
 		int helper_pop = 0;
-		if (layer == 0 && w > 100 && h > 100) {          /* another window of an app we show: a sheet (drawn inside its window) or a window of its own (a new tile) */
+		if ((layer == 0 || layer == 3) && w > 100 && h > 100) {          /* (layer 3 is the floating level of font and colour panels) another window of an app we show: a sheet (drawn inside its window) or a window of its own (a new tile) */
 			struct gw *pw = 0; for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead && gws[k].t.pid == (int)pid) pw = &gws[k];
 			if (pw && pw->added) { if (ax_is_sheet(x + w / 2, y + h / 2)) { if (nsheet < 8) { sheet_id[nsheet] = (int)id; sheet_seen[nsheet++] = 1; printf("sheet %d appeared (%dx%d): drawn inside its window\n", (int)id, (int)w, (int)h); } }
 				else {
@@ -733,7 +747,7 @@ int main(int argc, char **argv) {
 	ax_check = trusted; printf("accessibility: %s\n", trusted ? "trusted" : "NOT granted (resize and input will not work)");
 	if (app_name && !nwant) want[nwant++] = app_name;
 	for (int i = 0; i < nwant; i++) {
-		struct gw *g = &gws[ngw]; int tries = 0; while (!find_window(want[i], &g->t) && app_name && tries++ < 120) usleep(500000);
+		struct gw *g = &gws[ngw]; int tries = 0; while (!find_window(want[i], &g->t) && app_name && tries++ < 120) { usleep(500000); if (tries == 24 && trusted) { find_min = 20; printf("no window of \"%s\" bigger than 100 points after 12 s: accepting a small real window too (some apps start with a tiny first window)\n", want[i]); } }
 		if (!g->t.id) { printf("no window found for \"%s\"\n", want[i]); continue; }
 		g->slot = ngw; if (trusted) g->ax = find_ax_window(g->t.pid, &g->t, 0);
 		/* an app that has just started shows a start-up window first (small, no accessibility element yet) and replaces it: look again until the real one has an element */
@@ -756,7 +770,7 @@ int main(int argc, char **argv) {
 	unsigned long long t0 = now_ns(), last_perf = t0;
 	while ((now_ns() - t0) / 1000000000ull < (unsigned long long)secs) {
 		unsigned long long ts = now_ns(); int alive = 0;
-		scan_windows(); fs_poll(); if (use_sck) sck_sync(); clip_poll(); nc_update();
+		scan_windows(); for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead) send_menus(&gws[k]); fs_poll(); if (use_sck) sck_sync(); clip_poll(); nc_update();
 		for (int i = 0; i < ngw; i++) { if (gws[i].dead) continue; if (!gws[i].is_popup) alive++; if (nocopy_on && gws[i].nc_en) continue; if (!(use_sck ? stream_sck(&gws[i]) : stream_one(&gws[i]))) goto done; }
 		if (!alive && app_name) {      /* an app can close a start-up window and open the real one: wait a little before ending */
 			if (!empty_since) empty_since = now_ns(); if (now_ns() - empty_since > (total_sent ? 4000000000ull : 60000000000ull)) { printf("every streamed window is gone\n"); break; }

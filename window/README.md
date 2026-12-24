@@ -53,7 +53,7 @@ Then, in a terminal inside your Hyprland session, from this checkout:
 What to expect: the first time after the VM was off, about 40 seconds (start the VM, log in, start the helper); with the VM already
 running, about 10 seconds. The app appears as a normal tiled window (a fixed-size app such as Calculator floats, centred). Cmd+N in it gives a
 second tile. Resizing a tile resizes the Mac window. Popups, sheets, the clipboard (`--clipboard`) and fixed-size windows work.
-The macOS menu bar is not part of any window: press **F10** in a tile, or **middle-click its title/toolbar area**, to open the app's own menu
+The macOS menu bar is not part of any window: press **F10** in a tile (it also shows the bar), rest the pointer at the top edge (the bar, with the app's menus by name), or **middle-click its title/toolbar area**, to open the app's own menu
 (then Left/Right switch menus, Esc closes).
 
 Stop: Ctrl-C in that terminal (everything it started is gone about a second later), or `scripts/corona stop` (also shuts the VM down).

@@ -174,3 +174,17 @@ keeps `workers=N` (default 1) and `nosend=1` for measuring.
 - Measured: window/test/evidence/latency-before-after.txt (the 40 ms is gone; typing and scrolling are limited by the guest readback and frame size).
 - e2e: Safari checks suggestions and tab preview. Warm Safari, Notes, TextEdit, System Settings pass at scale 2.
 - Not done: tearing a tab off, zoom (double click on the title), the auto-hiding bar (#10), the no-copy work.
+
+## Round 6: full-screen strip, panels, bar (issue #10)
+- Full screen: `scripts/corona open` asks for a guest display 30 points taller than the host screen (the guest menu bar takes the top 30 points), so a window as tall as the tile fits: 1512x982 in a 1512x982 tile (before: 952, a strip of desktop).
+- Floating panels (layer 3, AXFloatingWindow: TextEdit Fonts) are tiles of their own now; a page's drop-down list and Safari's share popover are popups at the right place; tab tear-off makes a new tile (checked by hand). Tooltips: none appeared.
+- The bar (`window/host/bar.inc`, `CW_MENUS` from the guest): drawn by the host as a wl_subsurface with cairo/pango, theme colours from the current Omarchy theme's colors.toml, font from `omarchy font current`.
+  A click on a menu name sends CW_MENU (item i + 1), the real menu opens as a popup. Float/tile runs `hyprctl dispatch 'hl.dsp.window.float({ action = "toggle" })'` (override: CORONA_FLOAT_CMD).
+  The layout changes with the tile's size, so a click within 300-600 ms of a resize is ignored (it could hit a button that moved; a stale layout once closed a window in testing).
+  Idle frame rate with the bar shown and hidden is the same (4 fps, 2 kB/s of empty frames).
+- Not done: `bar=always` over the window instead of its own space; the app menus' right-to-left/overflow when the tile is narrow; keyboard use of the bar.
+- Latency idea (sourceRect / dirty rectangles): not tried. The guest captures the whole display and the lock costs scale with the captured surface; a crop would only help tiles much smaller than the display, not a full-size Safari tile, which is where typing is slow.
+
+## Round 7: an app with no window we can show
+- Reported: `corona open Safari` said "no window found" four times after Safari had started with a small first window, until killall. The guest looked for windows bigger than 100 points only. Now after 12 s the helper also accepts a small real window (accessibility subrole standard/dialog/panel), and `scripts/corona open` asks the app to open one (`open -a`, as the Dock does) and restarts the helper once before it gives an error that says what to do. It never quits an app. Not reproduced exactly (a tiny first window could not be made without killing/automation); e2e `E2E_NOWINDOW=1` runs an app with all its windows closed (TextEdit: passes, tile after 32 s).
+- bar=always with its own space: tried, reverted (see README).

@@ -99,11 +99,11 @@ ms = [x for x in json.load(sys.stdin) if x.get("width", 0) > 0 and x.get("height
 m = next((x for x in ms if x.get("focused")), ms[0] if ms else None)
 if m:
     s = float(m["scale"]); o = "'"$scale"'"; k = int(o) if o else max(1, int(math.ceil(s - 1e-6)))
-    print("%dx%d@%d" % (round(m["width"] / s), round(m["height"] / s), k))' 2>/dev/null)
+    print("%dx%d@%d" % (round(m["width"] / s), round(m["height"] / s) + 30, k))      # +30: the guest menu bar takes the top 30 points, so a window as tall as the tile fits' 2>/dev/null)
   fi
 }
 cmd_open() {
-  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--clipboard] [fps=N]"; exit 2; }
+  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--clipboard] [fps=N] [scale=1|2] [bar=auto|always|off]"; exit 2; }
   [ -n "$WAYLAND_DISPLAY" ] || { say "no WAYLAND_DISPLAY: run it inside the Wayland session whose tiles you want"; exit 1; }
   win_pid=; tun_pid=; agent_started=0; done_clean=0
   cleanup() {          # idempotent; stops only what this run started
@@ -114,13 +114,14 @@ cmd_open() {
     kill $(jobs -p) 2>/dev/null; rm -f $S/win.pid; true
   }
   trap 'cleanup; exit 130' INT TERM; trap cleanup EXIT
-  fps=60; clip=0; file=; scale=; nocopy=0; while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1;; nocopy=off|nocopy=0) nocopy=0;; nocopy=*) say "nocopy must be on or off"; exit 2;; fps=*) fps=${1#fps=};; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; esac; shift; done
+  fps=60; clip=0; file=; scale=; nocopy=0; bar=${CORONA_BAR:-auto}; while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1;; nocopy=off|nocopy=0) nocopy=0;; nocopy=*) say "nocopy must be on or off"; exit 2;; fps=*) fps=${1#fps=};; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; bar=*) bar=${1#bar=};; esac; shift; done
+  case $bar in auto|always|off) ;; *) say "bar must be auto, always or off"; exit 1;; esac
   case $scale in ""|1|2|3) ;; *) say "scale must be 1 or 2"; exit 1;; esac; display_arg
   if [ $nocopy = 1 ]; then VM=$NCVM; export CORONA_SSH_PORT=$NCPORT; QMP=${CORONA_QMP:-$HOME/.local/share/reims-ctl/vms/$NCVM/qmp.sock}; CORONA_AGENT_ARGS="$CORONA_AGENT_ARGS nocopy=1"; fi
   started_vm=0; ensure_vm; ensure_helper
   if ! ss -ltn 2>/dev/null | grep -q ":$PORT "; then
     [ -x $root/window/host/corona-win ] || make -C $root/window/host >/dev/null || exit 1
-    CORONA_NOCOPY_OFFFILE=$S/nocopy.off CORONA_NOCOPY_SOCK=$([ $nocopy = 1 ] && echo $NCSOCK) CORONA_CLIPBOARD=$clip "$root/window/host/corona-win" $PORT >$S/win.log 2>&1 & win_pid=$!; echo $win_pid > $S/win.pid; nap 0.5
+    CORONA_NOCOPY_OFFFILE=$S/nocopy.off CORONA_NOCOPY_SOCK=$([ $nocopy = 1 ] && echo $NCSOCK) CORONA_BAR=$bar CORONA_CLIPBOARD=$clip "$root/window/host/corona-win" $PORT >$S/win.log 2>&1 & win_pid=$!; echo $win_pid > $S/win.pid; nap 0.5
     kill -0 $win_pid 2>/dev/null || { say "the host client did not start: $(tail -n 3 $S/win.log)"; exit 1; }
   fi
   if ! pgrep -F $S/tunnel.pid >/dev/null 2>&1; then
@@ -144,6 +145,18 @@ cmd_open() {
     echo "$out" | grep -q "no window found" && break
     echo "$out" | grep -q "state = running" || [ $i -lt 3 ] || break
     nap 1; done
+  if [ $up = 0 ] && G ssh "grep -q 'no window found' ~/$D/agent.log" 2>/dev/null; then
+    # the app is running but has no window we can show (all windows closed, or only a tiny one): ask it to open one the way the Dock does, and look again.
+    # Never kill the app: it may hold unsaved work.
+    say "$app has no window to show: asking it to open one"
+    G ssh "open -a '$app'" >/dev/null 2>&1; nap 2
+    G ssh ": > ~/$D/agent.log; launchctl kickstart -k gui/\$(id -u)/corona.agent" >/dev/null 2>&1; nap 2.5
+    for i in $(seq 60); do
+      out=$(G ssh "grep -m1 -E 'window [0-9]+ \(slot|no window found' ~/$D/agent.log" 2>/dev/null)
+      echo "$out" | grep -q "window [0-9]* (slot" && { up=1; break; }
+      echo "$out" | grep -q "no window found" && break; nap 1; done
+    [ $up = 0 ] && say "$app still has no window we can show. Open one in the VM yourself (File > New Window) and run corona again; corona never quits an app that may hold unsaved work."
+  fi
   if [ $up = 0 ]; then
     say "ERROR: the helper never showed a window of $app"
     G ssh "launchctl print gui/\$(id -u)/corona.agent | grep -E 'last exit|reason|state ='; tail -n 8 ~/$D/agent.log" 2>/dev/null | sed 's/^/  /' >&2; exit 1
