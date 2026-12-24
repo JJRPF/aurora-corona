@@ -86,22 +86,15 @@ static int ax_resize(AXRef win, int slot, int w, int h, int *rw, int *rh) {
 /* One process streams all windows: two processes capturing at the same time stall each other in the system's capture proxy
  * (measured: the second one blocks inside CGWindowListCreateImage), so there is one capture loop for every window. */
 #define MAXW 8
-struct gw { struct target t; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
+struct gw { int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
 static unsigned long long acc_cap, acc_copy, acc_send, acc_caps, acc_sent;   /* ns spent per stage, for the perf line */
 static struct gw gws[MAXW]; static int ngw;
 static struct CGRect nullrect = { __builtin_inf(), __builtin_inf(), 0, 0 };
 
 /* capture one window and send what changed; returns 0 if the host is gone */
-static int stream_one(struct gw *g) {
-	struct target *t = &g->t; unsigned long long ta = now_ns(), tb, tc, td = 0;
-	CFTypeRef img = CGWindowListCreateImage(nullrect, 8 /* only this window */, (unsigned)t->id, 1 | 16 /* ignore framing, nominal (1x) resolution */);
-	for (int retry = 0; !img && retry < 20; retry++) { usleep(100000); img = CGWindowListCreateImage(nullrect, 8, (unsigned)t->id, 1 | 16); }   /* right after a move or resize the first image can be missing */
-	if (!img) { printf("window %d: capture returned nothing (gone?)\n", t->id); send_msg(CW_WIN_REMOVE, &(struct cw_win_remove){ (unsigned)t->id }, sizeof(struct cw_win_remove), 0, 0); g->dead = 1; return 1; }
-	int w = (int)CGImageGetWidth(img), h = (int)CGImageGetHeight(img), bpr = (int)CGImageGetBytesPerRow(img); unsigned bi = CGImageGetBitmapInfo(img), ok = 1;
-	CFTypeRef data = CGDataProviderCopyData(CGImageGetDataProvider(img)); const unsigned char *src = data ? CFDataGetBytePtr(data) : 0;
-	tb = now_ns(); acc_cap += tb - ta; acc_caps++;     /* capture = the system call plus getting at its bytes */
-	if (g->frames == 0 && !g->added) printf("window %d: first image %dx%d, %d bits per pixel, bytes per row %d, bitmap info 0x%x\n", t->id, w, h, (int)CGImageGetBitsPerPixel(img), bpr, bi);
-	if (src && CGImageGetBitsPerPixel(img) == 32 && w > 0 && h > 0) {
+/* take a BGRA frame (w x h, rows bpr bytes apart), find what changed since the last one and send that */
+static int emit(struct gw *g, const unsigned char *src, int w, int h, int bpr, unsigned bi, unsigned long long tb) {
+	struct target *t = &g->t; int ok = 1; unsigned long long tc, td = 0;
 		if (!g->cur || w != g->pw || h != g->ph) { free(g->cur); free(g->prev); g->cur = malloc((size_t)w * h * 4); g->prev = 0; g->pw = w; g->ph = h; }
 		uint8_t *cur = g->cur, *prev = g->prev;
 		for (int y = 0; y < h; y++) memcpy(cur + (size_t)y * w * 4, src + (size_t)y * bpr, (size_t)w * 4);
@@ -127,7 +120,19 @@ static int stream_one(struct gw *g) {
 			free(pk); g->frames++; g->bytes += sizeof f + sizeof r + pxb;
 			if (!g->prev) g->prev = malloc((size_t)w * h * 4); memcpy(g->prev, cur, (size_t)w * h * 4);
 		}
-	} else if (g->frames == 0) printf("window %d: unusable image format\n", t->id);
+	return ok;
+}
+static int stream_one(struct gw *g) {
+	struct target *t = &g->t; unsigned long long ta = now_ns(), tb;
+	CFTypeRef img = CGWindowListCreateImage(nullrect, 8 /* only this window */, (unsigned)t->id, 1 | 16 /* ignore framing, nominal (1x) resolution */);
+	for (int retry = 0; !img && retry < 20; retry++) { usleep(100000); img = CGWindowListCreateImage(nullrect, 8, (unsigned)t->id, 1 | 16); }   /* right after a move or resize the first image can be missing */
+	if (!img) { printf("window %d: capture returned nothing (gone?)\n", t->id); send_msg(CW_WIN_REMOVE, &(struct cw_win_remove){ (unsigned)t->id }, sizeof(struct cw_win_remove), 0, 0); g->dead = 1; return 1; }
+	int w = (int)CGImageGetWidth(img), h = (int)CGImageGetHeight(img), bpr = (int)CGImageGetBytesPerRow(img); unsigned bi = CGImageGetBitmapInfo(img), ok = 1;
+	CFTypeRef data = CGDataProviderCopyData(CGImageGetDataProvider(img)); const unsigned char *src = data ? CFDataGetBytePtr(data) : 0;
+	tb = now_ns(); acc_cap += tb - ta; acc_caps++;     /* capture = the system call plus getting at its bytes */
+	if (g->frames == 0 && !g->added) printf("window %d: first image %dx%d, %d bits per pixel, bytes per row %d, bitmap info 0x%x\n", t->id, w, h, (int)CGImageGetBitsPerPixel(img), bpr, bi);
+	if (src && CGImageGetBitsPerPixel(img) == 32 && w > 0 && h > 0) ok = emit(g, src, w, h, bpr, bi, tb);
+	else if (g->frames == 0) printf("window %d: unusable image format\n", t->id);
 	if (data) CFRelease(data); CFRelease(img); return ok;
 }
 
@@ -176,6 +181,115 @@ static void do_key(struct gw *g, const struct cw_key *m) {
 	CFTypeRef ev = CGEventCreateKeyboardEvent(0, (unsigned short)vk, (unsigned char)down); if (ev) { CGEventSetFlags(ev, kflags); post(ev); }
 }
 
+
+/* ---- ScreenCaptureKit, public API reached through the Objective-C runtime (no SDK headers, no Objective-C compiler) ---- */
+typedef void *id; typedef void *SEL;
+static void *objc_lib; static void *objc_msgSend_p;
+static id (*objc_getClass)(const char *); static SEL (*sel_registerName)(const char *); static void *(*objc_getProtocol)(const char *);
+static id (*objc_allocateClassPair)(id, const char *, size_t); static int (*class_addMethod)(id, SEL, void *, const char *); static void (*objc_registerClassPair)(id); static int (*class_addProtocol)(id, void *);
+static void *(*dispatch_queue_create)(const char *, void *); static void *(*dispatch_semaphore_create)(long); static long (*dispatch_semaphore_wait)(void *, unsigned long long); static long (*dispatch_semaphore_signal)(void *);
+static CFTypeRef (*CMSampleBufferGetImageBuffer)(CFTypeRef); static int (*CVPixelBufferLockBaseAddress)(CFTypeRef, unsigned long long), (*CVPixelBufferUnlockBaseAddress)(CFTypeRef, unsigned long long);
+static void *(*CVPixelBufferGetBaseAddress)(CFTypeRef); static size_t (*CVPixelBufferGetBytesPerRow)(CFTypeRef), (*CVPixelBufferGetWidth)(CFTypeRef), (*CVPixelBufferGetHeight)(CFTypeRef);
+static int (*CFRunLoopRunInMode)(CFTypeRef, double, unsigned char); static CFTypeRef kRunLoopMode;
+int pipe(int *);
+static int use_display, count_only, use_sck, g_fps = 5, wake[2], wake_pending; static unsigned long long acc_cb_ns, acc_cb_n;
+struct cmtime { long long value; int timescale; unsigned flags; long long epoch; };
+struct blk { void *isa; int flags, reserved; void *invoke; void *desc; };
+static struct { unsigned long reserved, size; } bdesc = { 0, sizeof(struct blk) };
+static struct blk *mkblock(void *invoke) { struct blk *b = malloc(sizeof *b); void **isa = dlsym((void *)-2, "_NSConcreteGlobalBlock"); b->isa = isa; b->flags = 1 << 28; b->reserved = 0; b->invoke = invoke; b->desc = &bdesc; return b; }
+static id m0(id o, const char *sel) { return ((id (*)(id, SEL))objc_msgSend_p)(o, sel_registerName(sel)); }
+static id m1(id o, const char *sel, id a) { return ((id (*)(id, SEL, id))objc_msgSend_p)(o, sel_registerName(sel), a); }
+static void mu(id o, const char *sel, unsigned long a) { ((void (*)(id, SEL, unsigned long))objc_msgSend_p)(o, sel_registerName(sel), a); }
+static unsigned long mcount(id o, const char *sel) { return ((unsigned long (*)(id, SEL))objc_msgSend_p)(o, sel_registerName(sel)); }
+static const char *errtext(id err) { return err ? (const char *)m0(m0(err, "localizedDescription"), "UTF8String") : "(no error)"; }
+static void *sem_done; static id g_content, g_err;
+static void content_done(struct blk *b, id content, id err) { (void)b; g_content = content ? m0(content, "retain") : 0; g_err = err ? m0(err, "retain") : 0; dispatch_semaphore_signal(sem_done); }
+static void start_done(struct blk *b, id err) { (void)b; g_err = err ? m0(err, "retain") : 0; dispatch_semaphore_signal(sem_done); }
+static id out_obj, out_queue;
+/* hand a w x h piece of a captured frame (starting at x0,y0) to the main loop through the window's hand-over buffer */
+static void publish(struct gw *g, const unsigned char *base, int bpr, int x0, int y0, int w, int h, unsigned long long my) {
+	if (w <= 0 || h <= 0) return;
+	while (__atomic_exchange_n(&g->slock, 1, __ATOMIC_ACQUIRE)) { }
+	if (my < g->pub) { __atomic_store_n(&g->slock, 0, __ATOMIC_RELEASE); return; }   /* a newer frame is already out */
+	g->pub = my;
+	if (g->scap < (size_t)w * h * 4) { free(g->sbuf); g->scap = (size_t)w * h * 4; g->sbuf = malloc(g->scap); }
+	for (int y = 0; y < h; y++) memcpy(g->sbuf + (size_t)y * w * 4, base + (size_t)(y0 + y) * bpr + (size_t)x0 * 4, (size_t)w * 4);
+	g->sw = w; g->sh = h; g->sfresh = 1; __atomic_store_n(&g->slock, 0, __ATOMIC_RELEASE);
+}
+static unsigned long long disp_seq;
+/* runs on SCK's queue: cut the new frame into the windows' hand-over buffers and wake the main loop */
+static void out_cb(id self, SEL cmd, id stream, CFTypeRef sb, long type) {
+	(void)self; (void)cmd; if (type != 0 || !sb) return; unsigned long long a = now_ns();
+	struct gw *g = 0; for (int i = 0; i < ngw; i++) if (gws[i].stream == stream) g = &gws[i]; if (!g) return;
+	unsigned long long my = use_display ? __atomic_add_fetch(&disp_seq, 1, __ATOMIC_RELAXED) : __atomic_add_fetch(&g->seq, 1, __ATOMIC_RELAXED);
+	CFTypeRef pb = CMSampleBufferGetImageBuffer(sb); if (!pb) return;       /* idle frames carry no image */
+	if (count_only) { __atomic_fetch_add(&acc_cb_n, 1, __ATOMIC_RELAXED); return; }       /* how fast does SCK deliver when nobody reads the pixels? */
+	unsigned long long l0 = now_ns(); CVPixelBufferLockBaseAddress(pb, 1); unsigned long long l1 = now_ns();
+	int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb), bpr = (int)CVPixelBufferGetBytesPerRow(pb); const unsigned char *base = CVPixelBufferGetBaseAddress(pb);
+	if (base && w > 0 && h > 0) {
+		if (use_display) { for (int i = 0; i < ngw; i++) { struct gw *k = &gws[i]; if (k->dead || !k->added_ok) continue;
+				int x0 = k->ox < 0 ? 0 : k->ox, y0 = k->oy < 0 ? 0 : k->oy, cw = k->cw, ch = k->ch; if (x0 + cw > w) cw = w - x0; if (y0 + ch > h) ch = h - y0; publish(k, base, bpr, x0, y0, cw, ch, my); } }
+		else publish(g, base, bpr, 0, 0, w, h, my);
+		static int dbg; if (dbg++ % 40 == 5) printf("dbg: lock %.1f ms (%dx%d)\n", (l1 - l0) / 1e6, w, h);
+		if (!__atomic_exchange_n(&wake_pending, 1, __ATOMIC_ACQ_REL)) write(wake[1], "x", 1);
+	}
+	CVPixelBufferUnlockBaseAddress(pb, 1); __atomic_fetch_add(&acc_cb_ns, now_ns() - a, __ATOMIC_RELAXED); __atomic_fetch_add(&acc_cb_n, 1, __ATOMIC_RELAXED);
+}
+static id make_config(int w, int h, int fps) {
+	id conf = m0(m0(objc_getClass("SCStreamConfiguration"), "alloc"), "init");
+	mu(conf, "setWidth:", (unsigned long)w); mu(conf, "setHeight:", (unsigned long)h); mu(conf, "setPixelFormat:", 0x42475241 /* 'BGRA' */); mu(conf, "setShowsCursor:", 0); mu(conf, "setQueueDepth:", 8);
+	struct cmtime iv = { 1, fps, 1, 0 }; ((void (*)(id, SEL, struct cmtime))objc_msgSend_p)(conf, sel_registerName("setMinimumFrameInterval:"), iv);
+	return conf;
+}
+static int sck_init(void) {
+	void *sck = dlopen("/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit", 2), *cm = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", 2), *cv = dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", 2);
+	objc_lib = dlopen("/usr/lib/libobjc.A.dylib", 2); if (!sck || !cm || !cv || !objc_lib) { printf("sck: cannot load frameworks\n"); return 0; }
+	objc_msgSend_p = dlsym(objc_lib, "objc_msgSend"); LOAD(objc_lib, objc_getClass); LOAD(objc_lib, sel_registerName); LOAD(objc_lib, objc_getProtocol); LOAD(objc_lib, objc_allocateClassPair); LOAD(objc_lib, class_addMethod); LOAD(objc_lib, objc_registerClassPair); LOAD(objc_lib, class_addProtocol);
+	void *sys = (void *)-2; LOAD(sys, dispatch_queue_create); LOAD(sys, dispatch_semaphore_create); LOAD(sys, dispatch_semaphore_wait); LOAD(sys, dispatch_semaphore_signal);
+	LOAD(cm, CMSampleBufferGetImageBuffer); LOAD(cv, CVPixelBufferLockBaseAddress); LOAD(cv, CVPixelBufferUnlockBaseAddress); LOAD(cv, CVPixelBufferGetBaseAddress); LOAD(cv, CVPixelBufferGetBytesPerRow); LOAD(cv, CVPixelBufferGetWidth); LOAD(cv, CVPixelBufferGetHeight);
+	LOAD(cf, CFRunLoopRunInMode); { CFTypeRef *pm = dlsym(cf, "kCFRunLoopDefaultMode"); kRunLoopMode = pm ? *pm : 0; }
+	if (!objc_msgSend_p || !objc_getClass("SCStream") || !dispatch_queue_create || !CMSampleBufferGetImageBuffer || !CVPixelBufferGetBaseAddress) { printf("sck: missing entry points\n"); return 0; }
+	if (pipe(wake) != 0) return 0;
+	id cls = objc_allocateClassPair(objc_getClass("NSObject"), "CoronaOut", 0); class_addMethod(cls, sel_registerName("stream:didOutputSampleBuffer:ofType:"), (void *)out_cb, "v@:@@q");
+	void *proto = objc_getProtocol("SCStreamOutput"); if (proto) class_addProtocol(cls, proto); else printf("sck: protocol SCStreamOutput not found (continuing)\n");
+	objc_registerClassPair(cls); out_obj = m0(m0(cls, "alloc"), "init"); { void *conc = dlsym((void *)-2, "_dispatch_queue_attr_concurrent"); out_queue = dispatch_queue_create("corona.sck", conc); printf("sck: callback queue is %s\n", conc ? "concurrent" : "serial"); }
+	sem_done = dispatch_semaphore_create(0);
+	((void (*)(id, SEL, char, char, void *))objc_msgSend_p)(objc_getClass("SCShareableContent"), sel_registerName("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"), 0, 0, mkblock((void *)content_done));
+	for (int i = 0; i < 200; i++) { CFRunLoopRunInMode(kRunLoopMode, 0.05, 0); if (dispatch_semaphore_wait(sem_done, 0) == 0) break; }   /* DISPATCH_TIME_NOW: just test it */
+	if (!g_content) { printf("sck: no shareable content: %s\n", errtext(g_err)); return 0; }
+	return 1;
+}
+static int sck_start(struct gw *g, int fps) {
+	id wins = m0(g_content, "windows"); unsigned long n = mcount(wins, "count"); id win = 0;
+	for (unsigned long i = 0; i < n; i++) { id w = ((id (*)(id, SEL, unsigned long))objc_msgSend_p)(wins, sel_registerName("objectAtIndex:"), i);
+		if (((unsigned (*)(id, SEL))objc_msgSend_p)(w, sel_registerName("windowID")) == (unsigned)g->t.id) win = w; }
+	if (!win) { printf("window %d: sck does not list it (%lu windows)\n", g->t.id, n); return 0; }
+	id filter; int cw = (int)g->t.w, ch = (int)g->t.h;
+	if (use_display) { id ds = m0(g_content, "displays"); id d0 = ((id (*)(id, SEL, unsigned long))objc_msgSend_p)(ds, sel_registerName("objectAtIndex:"), 0);
+		cw = (int)mcount(d0, "width"); ch = (int)mcount(d0, "height"); printf("sck: capturing the whole display %dx%d\n", cw, ch);
+		filter = ((id (*)(id, SEL, id, id))objc_msgSend_p)(m0(objc_getClass("SCContentFilter"), "alloc"), sel_registerName("initWithDisplay:excludingWindows:"), d0, m0(objc_getClass("NSArray"), "array")); }
+	else filter = m1(m0(objc_getClass("SCContentFilter"), "alloc"), "initWithDesktopIndependentWindow:", win);
+	g->sconf = make_config(cw, ch, fps);
+	id stream = ((id (*)(id, SEL, id, id, id))objc_msgSend_p)(m0(objc_getClass("SCStream"), "alloc"), sel_registerName("initWithFilter:configuration:delegate:"), filter, g->sconf, 0);
+	id err = 0; g->stream = stream;
+	int ok = ((int (*)(id, SEL, id, long, id, id *))objc_msgSend_p)(stream, sel_registerName("addStreamOutput:type:sampleHandlerQueue:error:"), out_obj, 0, out_queue, &err);
+	if (!ok) { printf("window %d: sck addStreamOutput failed: %s\n", g->t.id, errtext(err)); g->stream = 0; return 0; }
+	g_err = 0; ((void (*)(id, SEL, void *))objc_msgSend_p)(stream, sel_registerName("startCaptureWithCompletionHandler:"), mkblock((void *)start_done));
+	for (int i = 0; i < 100; i++) { CFRunLoopRunInMode(kRunLoopMode, 0.05, 0); if (dispatch_semaphore_wait(sem_done, 0) == 0) break; }
+	if (g_err) { printf("window %d: sck start failed: %s\n", g->t.id, errtext(g_err)); g->stream = 0; return 0; }
+	printf("window %d: ScreenCaptureKit stream started at up to %d fps\n", g->t.id, fps); return 1;
+}
+static void sck_resize(struct gw *g, int w, int h) { int fps = g_fps;          /* the window got a new size: tell the stream */
+	if (!g->stream) return; id conf = make_config(w, h, fps); g->sconf = conf;
+	((void (*)(id, SEL, id, void *))objc_msgSend_p)(g->stream, sel_registerName("updateConfiguration:completionHandler:"), conf, mkblock((void *)start_done));
+}
+static int stream_sck(struct gw *g) {
+	int got = 0; while (__atomic_exchange_n(&g->slock, 1, __ATOMIC_ACQUIRE)) { }
+	if (g->sfresh) { unsigned char *tb = g->sbuf; g->sbuf = g->mbuf; g->mbuf = tb; size_t tc = g->scap; g->scap = g->mcap; g->mcap = tc; g->mw = g->sw; g->mh = g->sh; g->sfresh = 0; got = 1; }
+	__atomic_store_n(&g->slock, 0, __ATOMIC_RELEASE); if (!got) return 1;
+	unsigned long long tb0 = now_ns(); acc_caps++; return emit(g, g->mbuf, g->mw, g->mh, g->mw * 4, 2, tb0);
+}
+
 /* messages from the host: 0 = the host closed or asked to stop */
 static int handle_host(void) {
 	struct pollfd p = { fd, 1, 0 };
@@ -191,7 +305,7 @@ static int handle_host(void) {
 		else if (hd.type == CW_CONFIGURE && hd.len >= sizeof(struct cw_configure) && g) {
 			struct cw_configure c; memcpy(&c, buf, sizeof c); int rw = 0, rh = 0, err = -1; unsigned long long a = now_ns();
 			if (g->ax) err = ax_resize(g->ax, g->slot, c.w, c.h, &rw, &rh); else { rw = (int)g->t.w; rh = (int)g->t.h; }
-			printf("window %u: configure %dx%d -> app has %dx%d (AX error %d, %llu ms)\n", id, c.w, c.h, rw, rh, err, (now_ns() - a) / 1000000); refresh_origin(g);
+			printf("window %u: configure %dx%d -> app has %dx%d (AX error %d, %llu ms)\n", id, c.w, c.h, rw, rh, err, (now_ns() - a) / 1000000); refresh_origin(g); g->cw = rw; g->ch = rh; if (use_sck && !use_display && err == 0) sck_resize(g, rw, rh);
 			struct cw_win_geom ge = { id, rw, rh, 1000 }; send_msg(CW_WIN_GEOM, &ge, sizeof ge, 0, 0);
 		} else printf("host message type %u (%u bytes), ignored\n", hd.type, hd.len);
 	}
@@ -202,7 +316,7 @@ int main(int argc, char **argv) {
 	if (argc < 2) { printf("usage: winstream OWNER|#ID... [fps=5] [host=10.0.2.2] [port=7077] [secs=60]\n"); return 2; }
 	int fps = 5, port = 7077, secs = 60; unsigned char ip[4] = { 10, 0, 2, 2 }; const char *want[MAXW]; int nwant = 0;
 	for (int i = 1; i < argc; i++) {
-		if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
+		if (!strcmp(argv[i], "sck=1")) use_sck = 1; else if (!strcmp(argv[i], "sck=display")) { use_sck = 1; use_display = 1; } else if (!strcmp(argv[i], "sck=displaycount")) { use_sck = 1; count_only = 1; use_display = 1; } else if (!strcmp(argv[i], "sck=count")) { use_sck = 1; count_only = 1; } else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "secs=", 5)) secs = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "host=", 5)) { const char *s = argv[i] + 5; for (int k = 0; k < 4; k++) { ip[k] = (unsigned char)atoi(s); while (*s && *s != '.') s++; if (*s) s++; } }
 		else if (nwant < MAXW) want[nwant++] = argv[i];
@@ -225,22 +339,29 @@ int main(int argc, char **argv) {
 		struct gw *g = &gws[ngw]; if (!find_window(want[i], &g->t)) { printf("no window found for \"%s\"\n", want[i]); continue; }
 		g->slot = ngw; if (trusted) g->ax = find_ax_window(g->t.pid, &g->t);
 		printf("window %d (slot %d): pid=%d %dx%d owner=\"%s\" title=\"%s\", accessibility element %s\n", g->t.id, g->slot, g->t.pid, (int)g->t.w, (int)g->t.h, g->t.owner, g->t.name, g->ax ? "found" : "not found");
-		if (g->ax) { int rw, rh; ax_resize(g->ax, g->slot, (int)g->t.w, (int)g->t.h, &rw, &rh); }   /* each in its own screen slot: an occluded window gives no image */
+		g->cw = (int)g->t.w; g->ch = (int)g->t.h;
+		if (g->ax) { int rw, rh; ax_resize(g->ax, g->slot, (int)g->t.w, (int)g->t.h, &rw, &rh); g->cw = rw; g->ch = rh; refresh_origin(g); } g->added_ok = 1;   /* each in its own screen slot: an occluded window gives no image */
 		ngw++;
 	}
 	if (!ngw) return 1;
-	usleep(300000);
+	usleep(300000); g_fps = fps;
+	if (use_sck) { if (!sck_init()) return 1; if (use_display) { if (!sck_start(&gws[0], fps)) return 1; for (int i = 1; i < ngw; i++) gws[i].stream = gws[0].stream; } else for (int i = 0; i < ngw; i++) if (!sck_start(&gws[i], fps)) gws[i].dead = 1; }
 	fd = socket(2, 1, 0); struct { unsigned char len, fam; unsigned short port; unsigned char ip[4]; char zero[8]; } sa = { 16, 2, (unsigned short)(((port & 255) << 8) | (port >> 8)), { ip[0], ip[1], ip[2], ip[3] }, { 0 } };
 	if (connect(fd, &sa, sizeof sa) != 0) { printf("cannot connect to the host %d.%d.%d.%d:%d: %s\n", ip[0], ip[1], ip[2], ip[3], port, strerror(*__error())); return 1; }
 	struct cw_hello hello = { CW_VERSION, "winstream" }; send_msg(CW_HELLO, &hello, sizeof hello, 0, 0);
 	unsigned long long t0 = now_ns(), last_perf = t0;
 	while ((now_ns() - t0) / 1000000000ull < (unsigned long long)secs) {
 		unsigned long long ts = now_ns(); int alive = 0;
-		for (int i = 0; i < ngw; i++) { if (gws[i].dead) continue; alive++; if (!stream_one(&gws[i])) goto done; }
+		for (int i = 0; i < ngw; i++) { if (gws[i].dead) continue; alive++; if (!(use_sck ? stream_sck(&gws[i]) : stream_one(&gws[i]))) goto done; }
 		if (!alive || !handle_host()) break;
 		if (now_ns() - last_perf >= 2000000000ull) { double s = (now_ns() - last_perf) / 1e9; last_perf = now_ns();
 			printf("perf: %.1f captures/s, %.1f frames sent/s | per capture: grab %.1f ms, copy+diff %.1f ms | per frame sent: write %.1f ms\n", acc_caps / s, acc_sent / s,
-				acc_caps ? acc_cap / 1e6 / acc_caps : 0.0, acc_caps ? acc_copy / 1e6 / acc_caps : 0.0, acc_sent ? acc_send / 1e6 / acc_sent : 0.0); acc_cap = acc_copy = acc_send = acc_caps = acc_sent = 0; }
+				acc_caps ? acc_cap / 1e6 / acc_caps : 0.0, acc_caps ? acc_copy / 1e6 / acc_caps : 0.0, acc_sent ? acc_send / 1e6 / acc_sent : 0.0); acc_cap = acc_copy = acc_send = acc_caps = acc_sent = 0;
+			if (use_sck) { unsigned long long n = __atomic_exchange_n(&acc_cb_n, 0, __ATOMIC_RELAXED), ns = __atomic_exchange_n(&acc_cb_ns, 0, __ATOMIC_RELAXED); printf("perf: ScreenCaptureKit delivered %.1f frames/s, copy inside its callback %.1f ms each\n", n / s, n ? ns / 1e6 / n : 0.0); } }
+		if (use_sck) { CFRunLoopRunInMode(kRunLoopMode, 0, 0);       /* SCK frames arrive by themselves: sleep until one does, or the host speaks */
+			struct pollfd pf[2] = { { fd, 1, 0 }, { wake[0], 1, 0 } }; int r = poll(pf, 2, 10);
+			if (r > 0 && (pf[1].revents & 1)) { char c[16]; read(wake[0], c, sizeof c); __atomic_store_n(&wake_pending, 0, __ATOMIC_RELEASE); }
+			continue; }
 		for (;;) {      /* wait for the next frame time, but answer the host at once, and capture soon after input */
 			long long left = 1000000000ll / fps - (long long)(now_ns() - ts); if (left <= 0) break;
 			struct pollfd pf = { fd, 1, 0 }; int r = poll(&pf, 1, (int)(left / 1000000) + 1);

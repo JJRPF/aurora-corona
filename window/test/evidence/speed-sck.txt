@@ -1,0 +1,14 @@
+# step 3 speed: real Safari 1896x1050 + TextEdit, guest VM (HVF-less KVM, 4 cpus)
+## CGWindowListCreateImage (old path)
+~5.6 captures/s, grab 160-165 ms each
+## ScreenCaptureKit, one stream per window (sck=1)
+delivered ~8.5-10 frames/s; even with no pixel read (sck=count) ~10/s; CVPixelBufferLockBaseAddress itself takes 90-130 ms
+## ScreenCaptureKit, whole-display stream cropped per window (sck=display)
+sck: protocol SCStreamOutput not found (continuing)
+sck: callback queue is concurrent
+sck: capturing the whole display 1920x1080
+perf: ScreenCaptureKit delivered 35.9 frames/s, copy inside its callback 18.9 ms each
+perf: ScreenCaptureKit delivered 58.0 frames/s, copy inside its callback 3.7 ms each
+perf: ScreenCaptureKit delivered 57.9 frames/s, copy inside its callback 3.9 ms each
+corona-win: stats id=33 9.9 fps 12082 kB/s | delivery avg 21.80 ms max 34.26 ms (n=20) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
+corona-win: stats id=33 9.9 fps 12144 kB/s | delivery avg 20.80 ms max 37.59 ms (n=20) | input->frame avg 0.00 ms max 0.00 ms (n=0) | drops 0
