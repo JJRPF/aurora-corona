@@ -262,3 +262,23 @@ Checks done: resize, popup/menu fall back to frames and return, second window (t
 swap both ways (nocopy → plain: `macos` on the installed Reims, Safari shown; plain → nocopy). Cold start to first ring picture: 75, 52, 51 s; VM already running: 39 (first), 9, 9 s.
 Not verified: window drag with a real mouse (the synthetic drag did not move the tile), the 6 GB guest, the user's real session (never opened by me).
 Memory: guest 8 GB, VM process about 10.7 GB resident; `corona open` refuses below about 11000 MB available.
+
+## 15. The user's 4K screen (3840x2160@144, scale 1.5) and the fixes of wfq-fix1 (2026-12-24; nested Hyprland with that monitor, measured)
+
+Why it died: corona-win read guest messages into a 32 MB buffer; one full frame of the 5056x2832 guest screen is 57 MB, so the host closed the connection ("64 bytes of a partial message dropped", the guest said "host closed"). The limit is 128 MB now.
+Why the ring was 0x0: three separate reasons, all fixed. (1) Reims' ring route refused a frame whose window drawable differs from the guest surface or whose damage region is partial (counts `window-ring-blocked-size`, then `window-ring-size-region`): the ring slot is now the surface's own size and always drawn whole (Reims `fc34cdb83`, `a77234994`, fork branch `nocopy-ring`). (2) corona-win demanded a ring exactly the guest screen's size: it now accepts any ring of the screen's shape and scales the rectangle into it. (3) Reims numbers ring slots on when a ring is made again; the host only knew ids below 8, so every later buffer was given back unseen (1.5 pictures/s, route flapping): ids are mapped mod 64.
+Also merged: GH-7's three commits (merge `80e215f`). Full screen: the green button of a tile that is already full screen asks "on" again (the guest window never is full screen); the host now takes that as "off". Tested at 2560x1440 logical: green in/out twice, Ctrl+Cmd+F in/out four times, window tile 2536x1416 and no menu-bar strip. Caveat of the test, not the code: `inject key` has no modifier state, so the host's own Ctrl+Cmd+F shortcut was not exercised (the guest saw the keys and went full screen itself, which the host then shows as the tile full screen); after a click on the traffic lights the injected keys did not reach the guest again until a click in the page.
+Drag by the title with the pointer: the tile moves (floating tile, 25 steps; with 12 steps nothing moved).
+Black strip at the bottom of a tile: the guest display could only be as large as Reims' own window (its mode list follows it). The hide rule now makes Reims' window a floating one of the screen's points (+30 tall), hidden on the special workspace: the guest gets a mode of 2560x1469 points, the Mac window fits the tile exactly, no strip.
+
+| guest display (at scale 2) | small.html pictures/s | Reims gpu per frame (small) | full.html pictures/s | gpu per frame (full) |
+|---|---|---|---|---|
+| 3792x2124 px (1896x1062 pt; 1:1 with the 3840x2160 screen; macOS UI 1.35 times larger than a native scale 1.5) | 65 | 5.9 ms | 16.5 | 43.7 ms |
+| 5056x2832 px (2528x1416 pt, closest mode; strip at the bottom) | 32 | 7.3 ms | 13.5 | 50.1 ms |
+| 5120x2938 px (2560x1469 pt, the default now) | 42 | 7.1 ms | 12 | 64 ms |
+| original `macos` VM, copied frames, guest 3024x2024 px (its own resolution setting; the Mac window is 1512x958 pt in a 2536x1416 tile) | 26-29 | | 7 | |
+
+The default (sharp, the guest at 2x of the tile's points) costs speed on a 4K screen: a guest of about the screen's own pixel count is 1.5 to 1.6 times faster. `CORONA_DISPLAY=1920x1110@2 scripts/corona open Safari nocopy=on` tries that size (UI larger, window 1896 points wide in a 2560-point tile: it does not fill the tile). Not decided here: which to make the default.
+Plain `corona open` on that screen works, but its guest display follows the `macos` VM's own resolution setting (3024x2024): for a 4K screen run `reims-ctl set macos --resolution 2560x1470` once, with the VM stopped.
+Two monitors in one nested session: the tile moved from HEADLESS-1 (scale 1.5) to HEADLESS-2 (scale 2) and back, resized each time, ring route kept; the guest display follows the focused monitor at start only.
+Memory: macos-nocopy runs with 6 GB: Safari with 4 tabs, macOS 67% free, no swap-outs; it took about 8.4 GB of the host's available memory. `corona-e2e.sh warm Safari second` (plain route, merged branch): PASS.

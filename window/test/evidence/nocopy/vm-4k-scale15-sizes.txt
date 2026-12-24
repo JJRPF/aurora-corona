@@ -1,0 +1,18 @@
+5056x2832 small: ing shows 32.5/s, of them with a different picture 32.5/s (Reims sent 32.5/s, given back 32.5/s)
+   corona-win: id=33 takes its pixels from the ring: 0,60 5056x2772 of 5056x2832
+ pacing over 10.5 s: presents 35.4/s, interval p50 22.9 ms p99 143.2 ms; gpu per frame p50 7.3 ms p99 24.8 ms, busy 30%; cpu vcpu 156% (4 threads, busiest 50%), ours 48% (decoder 13% busiest 6%, completion 3%, w
+5056x2832 full: ing shows 13.5/s, of them with a different picture 13.5/s (Reims sent 13.5/s, given back 13.0/s)
+   corona-win: id=33 takes its pixels from the ring: 0,60 5056x2772 of 5056x2832
+ pacing over 10.5 s: presents 13.3/s, interval p50 74.4 ms p99 125.2 ms; gpu per frame p50 50.1 ms p99 74.5 ms, busy 69%; cpu vcpu 135% (4 threads, busiest 43%), ours 37% (decoder 13% busiest 5%, completion 3%, 
+3840x2160 small: ing shows 65.0/s, of them with a different picture 65.0/s (Reims sent 65.0/s, given back 65.5/s)
+   corona-win: id=33 takes its pixels from the ring: 0,60 3792x2064 of 3792x2124
+ pacing over 10.5 s: presents 69.9/s, interval p50 13.6 ms p99 32.2 ms; gpu per frame p50 5.9 ms p99 13.2 ms, busy 44%; cpu vcpu 188% (4 threads, busiest 63%), ours 79% (decoder 16% busiest 6%, completion 4%, wi
+3840x2160 full: ing shows 16.5/s, of them with a different picture 16.5/s (Reims sent 16.5/s, given back 16.5/s)
+   corona-win: id=33 takes its pixels from the ring: 0,60 3792x2064 of 3792x2124
+ pacing over 10.5 s: presents 16.8/s, interval p50 58.4 ms p99 82.4 ms; gpu per frame p50 43.7 ms p99 50.8 ms, busy 72%; cpu vcpu 128% (4 threads, busiest 42%), ours 44% (decoder 10% busiest 4%, completion 3%, w
+exact5120x2938 small: ing shows 42.2/s, of them with a different picture 42.2/s (Reims sent 42.2/s, given back 41.7/s)
+   corona-win: id=35 takes its pixels from the ring: 0,60 5072x2832 of 5120x2938
+ pacing over 10.5 s: presents 41.0/s, interval p50 21.8 ms p99 69.2 ms; gpu per frame p50 7.1 ms p99 24.7 ms, busy 36%; cpu vcpu 202% (4 threads, busiest 62%), ours 56% (decoder 14% busiest 6%, completion 3%, wi
+exact5120x2938 full: ing shows 12.0/s, of them with a different picture 12.0/s (Reims sent 12.0/s, given back 12.5/s)
+   corona-win: id=35 takes its pixels from the ring: 0,60 5072x2832 of 5120x2938
+ pacing over 10.5 s: presents 11.6/s, interval p50 86.7 ms p99 121.2 ms; gpu per frame p50 64.0 ms p99 82.5 ms, busy 73%; cpu vcpu 109% (4 threads, busiest 34%), ours 31% (decoder 7% busiest 3%, completion 2%, w
