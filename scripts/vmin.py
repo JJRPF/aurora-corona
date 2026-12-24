@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """vmin.py SOCKET ACTION...: drive a VM's keyboard and pointer over QMP.
-  click X Y [double]   (pixels of the 1920x1080 screen)    key NAME[+NAME]    type TEXT    shot FILE.png
+  click X Y [double]    drag X1 Y1 X2 Y2   (pixels of the 1920x1080 screen)    key NAME[+NAME]    type TEXT    shot FILE.png
   type reads TEXT, or @FILE to read it from a file (so a password never shows in a command line)."""
 import json, socket, subprocess, sys, time
 W, H = 1920, 1080
@@ -35,6 +35,11 @@ def click(x, y, n=1):
         ev([{"type": "btn", "data": {"down": False, "button": "left"}}]); time.sleep(0.08)
 a = sys.argv[2:]
 if a[0] == "click": click(float(a[1]), float(a[2]), 2 if a[3:] == ["double"] else 1)
+elif a[0] == "drag":
+    x1, y1, x2, y2 = map(float, a[1:5]); move(x1, y1); time.sleep(0.2)
+    ev([{"type": "btn", "data": {"down": True, "button": "left"}}]); time.sleep(0.2)
+    for k in range(1, 21): move(x1 + (x2 - x1) * k / 20, y1 + (y2 - y1) * k / 20); time.sleep(0.05)
+    ev([{"type": "btn", "data": {"down": False, "button": "left"}}])
 elif a[0] == "key": key(a[1])
 elif a[0] == "type":
     t = a[1]

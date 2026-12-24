@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><title>video</title><body style="margin:0;background:#222">
+<video id=v src="video.mp4" autoplay loop muted playsinline style="width:100%"></video>
+<script>
+const v=document.getElementById('v'); function rep(o){o.t=Date.now();fetch('/report',{method:'POST',body:JSON.stringify(o)})}
+setInterval(()=>{const q=v.getVideoPlaybackQuality(); rep({video:true,time:+v.currentTime.toFixed(2),paused:v.paused,total:q.totalVideoFrames,dropped:q.droppedVideoFrames,w:v.videoWidth,h:v.videoHeight,err:v.error&&v.error.code})},5000); v.play().catch(e=>rep({err:String(e)}));
+</script>
