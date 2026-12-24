@@ -79,3 +79,32 @@ The macOS prototype and the numbers (input to picture, fps with every pixel chan
 ## 6. Baseline to beat (measured, GH-7 evidence)
 
 Typing about 140 ms, scrolling about 130 ms (scale 2); the guest readback is 40 to 70 ms per frame and a full-window change moves 22 MB, about 110 ms.
+
+## 7. Compositor facts (measured, 2026-12-24)
+
+Hyprland 0.57, nested headless and the real session alike (read-only probe `nocopy/dmabuf-probe`): `wp_linux_drm_syncobj_manager_v1` v1,
+`zwp_linux_dmabuf_v1` v5 (feedback), `wp_viewporter`, `wp_presentation`. One tranche, main device `226:128` (renderD128), **no scanout flag**,
+`XR24` and `AR24` with modifiers `0x0` (LINEAR), `0xffffffffffffff` (INVALID) and two vendor ones (`0xc00000000000001`, `...02`).
+The Vulkan driver (Borealis, Apple M2 Pro) offers the same three for `B8G8R8A8_UNORM` (LINEAR among them). So Reims' direct route's
+conditions on the compositor side are met here: syncobj present, format listed, not a scanout tranche, same GPU.
+
+## 8. Prototype without macOS (measured, synthetic, 2026-12-24)
+
+`window/nocopy/` (see its README). A Vulkan producer exports a linear 3024x1964 XRGB8888 dma-buf (3 buffers) and speaks `nocopy-proto.h`;
+`nocopy-win` shows one `xdg_toplevel` per window as a crop of it. Pixel checks on screenshots of the nested Hyprland
+(`window/test/evidence/nocopy/*.txt`):
+- **crops:** 3 windows, each tile shows its own colour in its top-left patch and nothing of a neighbour inside; **resize** by Hyprland
+  (tile 941 to 1141 to 841 px) re-crops and keeps the picture right; a window **appearing and disappearing** (churn) retiles; a crop
+  **changing size every frame** (animate) works. All pass.
+- **explicit sync:** release points come back through the compositor (no message): show to release p50 17.8 ms at 60 Hz, 9.5 ms at 120 Hz.
+- **consumer killed:** the producer keeps going, a new consumer connects and gets the buffers again (connections=2, cuts=0).
+- **consumer stopped (SIGSTOP):** the producer never waits: 28 frames skipped while all 3 buffers were held, then cut off at 500 ms
+  with its points signalled by the producer; after SIGCONT the consumer saw the closed socket and reconnected.
+- **numbers** (`perf.txt`, nested Hyprland 3024x1964@120 scale 2): producer asked for 60/120/240 fps; the consumer committed 60.0, 119.0 and 226
+  frames/s; producer CPU 3.2 / 5.1 / 8.2 %, consumer 0.5 / 0.8 / 1.2 % of one core. Every frame is a whole 24 MB image the compositor reads;
+  nothing is copied by the CPU. **These are not input-to-picture times** (no guest): the 40 to 70 ms readback and the 22 MB/110 ms transfer
+  of GH-7 are absent by construction here. What it does show is that the compositor side keeps up at the screen's rate with several crops.
+- **found on the way:** a crop that lies outside the buffer, or a window the consumer has not configured yet, never gets its release point.
+  The producer must only send valid crops, and relies on the later points of the same timeline (they are monotonic) or its own cut-off.
+  Hyprland first configures every new toplevel at the full monitor size; a guest that makes such a window as big as that overlaps the others
+  (the test producer clamps windows to a quarter of the screen).
