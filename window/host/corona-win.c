@@ -231,7 +231,7 @@ static void k_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surfac
 	struct cw_focus m = { w->id, 1 }; send_msg(CW_FOCUS, &m, sizeof m); fprintf(stderr, "corona-win: keyboard focus id=%u\n", w->id);
 }
 static void k_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf) {
-	(void)d; (void)k; (void)s; struct win *w = by_surface(sf); if (!w) return; w->focused = 0; if (kbd_win == w) kbd_win = NULL; use(w);
+	(void)d; (void)k; (void)s; struct win *w = by_surface(sf); if (!w) return; w->focused = 0; if (kbd_win == w) kbd_win = NULL; use(w); if (getenv("CORONA_PROBE")) fprintf(stderr, "corona-win: keyboard focus left id=%u\n", w->id);
 	struct cw_focus m = { w->id, 0 }; send_msg(CW_FOCUS, &m, sizeof m);
 }
 static uint32_t cur_mods;

@@ -93,6 +93,7 @@ launchctl bootstrap gui/\$(id -u) \$P; fi"
 display_arg() {
   dispspec=; local j; j=$(hyprctl monitors -j 2>/dev/null) || j=
   if [ -n "$j" ]; then
+    [ -n "$CORONA_DISPLAY" ] && { dispspec=$CORONA_DISPLAY; return; }      # WxH@K points and scale, to try another guest size
     dispspec=$(printf '%s' "$j" | python3 -c '
 import json, sys, math
 ms = [x for x in json.load(sys.stdin) if x.get("width", 0) > 0 and x.get("height", 0) > 0 and not x.get("disabled")]      # a monitor with no size (a placeholder) is no screen
