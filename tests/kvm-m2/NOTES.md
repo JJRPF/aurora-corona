@@ -60,3 +60,13 @@ end in `-ARCH`.
 - `apple_pauth_regs`: 3 of 3 (capability not supported, registers hidden, enabling refused).
 - `mmio_nisv_wb`: 4 of 6, then it aborts in the vCPU reset case (PC is 4, not 0): MMIO pending at a reset is completed
   afterwards. That is the bug #647's "Discard pending MMIO on vCPU reset" fixes, so the test does catch it.
+
+## Installed (2026-12-24, before any reboot)
+- Built kernel: commit `359e90da` (the base plus the ten commits); 2012 modules, as many as the installed kernel has.
+- The unified image differs from the current kernel's only in the kernel, its modules, the release name and the two added
+  command line options. The unlock code in the initramfs is byte-identical.
+- SHA-256 of all 144 files in /boot and on the ESP, before and after: one file added (`EFI/gh5/linux.efi`), one changed
+  (`limine.conf`, which begins with the old file byte for byte). The default image, Limine and `boot.bin` are identical.
+- The test's units do nothing on the current kernel (`systemd-analyze condition` on `ConditionKernelVersion=*-gh5`: failed).
+  They have not run yet: the test boot is their first run.
+- `pacman -Qkk linux-aurora` lists 11 `modules.*` files with another modification time, from 2026-12-22, before this work.
