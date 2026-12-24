@@ -1,6 +1,6 @@
 #!/bin/bash
 # corona: run a macOS app from the guest VM as tiles in the current Wayland session.
-#   corona open APP [--clipboard] [fps=N]   start what is needed (VM, helper, tunnel, host client), open APP, show its windows as tiles;
+#   corona open APP [--file GUESTPATH] [--clipboard] [fps=N]   start what is needed (VM, helper, tunnel, host client), open APP, show its windows as tiles;
 #                             returns when the last window of APP is closed (or on Ctrl-C). New windows of APP become new tiles.
 #   corona status | corona stop     (stop = shut the VM down cleanly)
 # The helper lives at /private/tmp/winstream because the Screen Recording and Accessibility grants of the test VM are for that path.
@@ -33,6 +33,8 @@ ensure_vm() {
     for i in $(seq 40); do G ssh 'who | grep -q console' && break; nap 3; done
   fi
   G ssh 'pgrep -q caffeinate || (nohup caffeinate -d -i -u -t 28800 >/dev/null 2>&1 &); defaults write com.apple.dock autohide -bool true; true' >/dev/null
+  # Do Not Disturb in the test VM, so macOS posts no banners over the tiles (the helper also closes any that show up)
+  G ssh 'defaults -currentHost read com.apple.notificationcenterui doNotDisturb 2>/dev/null | grep -q 1 || { defaults -currentHost write com.apple.notificationcenterui doNotDisturb -boolean true; defaults -currentHost write com.apple.notificationcenterui doNotDisturbDate -date "$(date -u +"%Y-%m-%d %H:%M:%S +0000")"; killall NotificationCenter; }; true' >/dev/null 2>&1
 }
 
 ensure_helper() {
@@ -70,7 +72,7 @@ cmd_open() {
     kill $(jobs -p) 2>/dev/null; rm -f $S/win.pid; true
   }
   trap 'cleanup; exit 130' INT TERM; trap cleanup EXIT
-  fps=60; clip=0; for a in "$@"; do case $a in fps=*) fps=${a#fps=};; --clipboard) clip=1;; esac; done
+  fps=60; clip=0; file=; while [ $# -gt 0 ]; do case $1 in fps=*) fps=${1#fps=};; --clipboard) clip=1;; --file) shift; file=$1;; esac; shift; done
   started_vm=0; ensure_vm; ensure_helper
   if ! ss -ltn 2>/dev/null | grep -q ":$PORT "; then
     [ -x $root/window/host/corona-win ] || make -C $root/window/host >/dev/null || exit 1
@@ -82,9 +84,9 @@ cmd_open() {
     kill -0 $tun_pid 2>/dev/null || { say "the tunnel did not start: $(tail -n 3 $S/tunnel.log)"; exit 1; }
   fi
   say "opening $app"
-  args="app=$app fps=$fps host=127.0.0.1 port=$PORT secs=86400"; [ $clip = 1 ] && args="$args clip=1"
+  args="app=${app// /\\ } fps=$fps host=127.0.0.1 port=$PORT secs=86400"; [ $clip = 1 ] && args="$args clip=1"
   agent_started=1
-  G ssh ": > ~/$D/agent.log; echo '$args' > ~/$D/args; open -a '$app'" >/dev/null || { say "cannot start the helper"; exit 1; }
+  G ssh ": > ~/$D/agent.log; printf '%s\n' '$args' > ~/$D/args; open -a '$app' $([ -n "$file" ] && printf "'%s'" "$file")" >/dev/null || { say "cannot start the helper"; exit 1; }
   # launchd starts the helper; if it dies at once with a code-signing reason, start it again (twice at most), then report
   for try in 1 2 3; do
     G ssh "launchctl kickstart -k gui/\$(id -u)/corona.agent" >/dev/null 2>&1; nap 2.5

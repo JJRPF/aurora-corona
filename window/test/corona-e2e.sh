@@ -6,6 +6,7 @@
 #   cold = the VM is shut down first (corona has to start it, log in, install the helper); warm = it is already running.
 #   Needs the guest password file and 10 GB free memory for a cold start. Appends one result line to OUTFILE; exit 0 = pass.
 mode=$1; app=$2; second=$3; out=${4:-/dev/stdout}; [ "$second" = second ] || { out=${3:-$out}; second=; }
+openargs=(); [ -n "$CORONA_E2E_FILE" ] && openargs=(--file "$CORONA_E2E_FILE")   # e.g. a PDF for Preview
 here=$(cd "$(dirname "$0")" && pwd); root=$here/../..; HL=$here/hl.sh; INJ=$root/window/host/inject
 REIMS=$(ls $HOME/.local/opt/reims/pkg/*/bin/reims-ctl | tail -1); G=$root/scripts/guest.sh
 PORT=${CORONA_PORT:-7077}; LIMIT_TILE=$([ "$mode" = cold ] && echo 300 || echo 60); fail=; t0=
@@ -19,7 +20,7 @@ if [ "$mode" = warm ] && ! vm_up; then log "warm run needs the VM running"; exit
 "$HL" stop >/dev/null 2>&1; PORT=7099 "$HL" start >/dev/null 2>&1; eval "$("$HL" env)"
 tiles() { hyprctl clients -j | python3 -c "import json,sys;print(' '.join(('F' if w['floating'] else 'T')+w['class'] for w in json.load(sys.stdin)))"; }
 cl=$(mktemp); t0=$(date +%s.%N)
-python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' "$root/scripts/corona" open "$app" >$cl 2>&1 &
+python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' "$root/scripts/corona" open "$app" "${openargs[@]}" >$cl 2>&1 &
 cpid=$!
 t_tile=; t_second=
 for i in $(seq $((LIMIT_TILE * 2))); do
@@ -43,9 +44,11 @@ for i in $(seq 40); do
   [ -z "$left" ] && { gone=$(echo "$(date +%s.%N) - $t2" | bc); break; }; sleep 0.5
 done
 [ -n "$gone" ] || fail="$fail; left behind after Ctrl-C:$left"
+[ -n "$fail" ] && { "$G" ssh 'grep -v "perf:\|dbg:" ~/.corona/agent.log | head -40' > "${out%/*}/corona-e2e-fail-$(date +%H%M%S).log" 2>&1; }
 helper=$("$G" ssh 'launchctl print gui/$(id -u)/corona.agent 2>/dev/null | grep -c "state = running"' 2>/dev/null)
 [ "$helper" = 0 ] || fail="$fail; the guest helper is still running"
 "$HL" stop >/dev/null 2>&1
+"$G" ssh "osascript -e 'tell application \"$app\" to quit' >/dev/null 2>&1; true" >/dev/null 2>&1   # leave no windows behind for the next run
 res=PASS; [ -n "$fail" ] && res="FAIL $fail"
 printf '%s %s %s: tile %ss, second tile %ss, all gone %ss after Ctrl-C: %s\n' "$(date +%F\ %T)" "$mode" "$app" "${t_tile:--}" "${t_second:--}" "${gone:--}" "$res" | tee -a "$out"
 rm -f $cl; [ -z "$fail" ]

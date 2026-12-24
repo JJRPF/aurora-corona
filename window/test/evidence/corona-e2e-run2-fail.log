@@ -1,0 +1,6 @@
+accessibility: trusted
+window 21 (slot 0): pid=444 574x521 owner="Safari" title="Start Page", accessibility element not found
+window 21 (the window closed or the app quit): removed
+sck: display stream started (2387 ms)
+every streamed window is gone
+window 21: sent 0 frames (0 unchanged skipped), 0 kB

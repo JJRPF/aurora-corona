@@ -110,3 +110,29 @@ and `window/test/hl.sh start` on the host.
   Not done: images, files, rich text, and no check that the text came from a user action (macOS may start asking for paste permission).
 - Fixed-size apps: Calculator floats at 230x408 (evidence/fixed-size-calculator-floats.png). Rounded corners are transparent
   (the helper masks them with the radius it knows, 16 pt by default; windows with another radius show a thin rim).
+
+## Launcher's findings (round 3), what was wrong and what changed
+
+1. Cold start failed with OS_REASON_CODESIGNING. Real cause (guest log: amfid "adhoc signed or signed by an unknown certificate chain",
+   kernel "Launch Constraint Violation", syspolicyd "GK evaluateScanResult" for the same path): the FIRST launch of a new file by launchd is
+   refused; the same file started once by hand, or a second kickstart, runs fine. /private/tmp is empty after every guest boot, so every cold
+   start hit it. Not a bad signature (`codesign -v` was valid). Now: the signed master copy lives in ~/.corona (survives boots, verified with
+   `codesign -v`); /private/tmp/winstream (the path the permission grants are for) is refilled from it only when missing or different, via a
+   temporary name + verify + rename; a new file is started once by hand; the start is retried (twice at most) if launchd still refuses.
+   `corona open` now reports a helper that never showed a window as an ERROR with launchd's reason and the helper's own log, and the log
+   is emptied before each start, so old lines are never shown. Also: a start-up window (Safari's small first window, no accessibility element
+   yet) is no longer taken for the app's window, and in app mode the helper waits (4 s after something was shown, 60 s before) for the next window
+   before it ends; both were found by the cold test (1 failure in 3, then 0 in 3, evidence/corona-e2e-run*.txt).
+2. Safari floated: the fixed-size probe only tried to grow the window, and a window already as big as the screen cannot grow. Now a window is
+   fixed only if it refuses to grow AND to shrink.
+3. (Launcher's correction: not a bug.) Still covered by the test, and the cleanup is now stronger: every wait is interruptible, the tunnel
+   runs in its own process group that is killed as a whole (the old code killed the script and left its ssh child, which kept the guest's
+   port 7077; one such orphan from the old version was found on the host and stopped by pid), cleanup also runs on EXIT, also during start-up.
+4. Banners: the helper closes the banners itself (the Notification Center exposes each banner's "Close" action through the accessibility
+   API; a button search finds nothing); 20 were closed in one pass. The test VM is put into Do Not Disturb (defaults, reapplied by `corona open`
+   when missing); I could not tell from a single try whether that alone would have prevented them. Per-window or per-app capture filters
+   stay out: they halve the speed (measured before).
+5. The VM is started with the real user runtime dir and bus (`XDG_RUNTIME_DIR=/run/user/UID`), also when the caller sits in a nested session.
+   (In the nested test session this was checked only in the sense that no warning is printed; I did not inspect the systemd scope.)
+New: window/test/corona-e2e.sh cold|warm APP [second] OUT (VM off or warm; tiled within a limit; Cmd+N second tile; SIGINT; nothing left:
+no tiles, no host client on the port, no tunnel, no helper in the guest). Results in evidence/corona-e2e*.txt.
