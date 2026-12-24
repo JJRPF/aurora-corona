@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later */
 /* corona wire protocol v1: guest agent <-> host window client. Little endian, natural alignment (all structs are
  * multiples of 4 bytes, 64-bit fields come first or are 8-aligned by padding). See DESIGN.md.
  * Every message: struct cw_hdr { len = body bytes, type }, then the body. Strings follow their struct, unterminated.

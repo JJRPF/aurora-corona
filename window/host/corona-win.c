@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later */
 /* corona-win: host side of "one macOS window = one Wayland window" (GH-7).
  * Listens on 127.0.0.1:PORT for the guest agent (or the fake guest) and shows each guest window as one xdg_toplevel,
  * each guest popup as an xdg_popup. Pixels arrive as damage rectangles and are kept in a shadow copy; wl_shm buffers
@@ -79,7 +80,8 @@ static int send_all(int fd, const void *p, size_t n) {
 static struct cw_pointer pm; static int pm_valid, pm_ci, in_flush;     /* pointer motion is coalesced: only the newest position leaves, before the next other message or at the end of the event batch */
 static void send_msg(uint32_t type, const void *body, size_t n);
 static void flush_motion(void) {
-	if (!pm_valid || in_flush) return; int save = cur_ci; in_flush = 1; pm_valid = 0; cur_ci = pm_ci; send_msg(CW_POINTER, &pm, sizeof pm); cur_ci = save; in_flush = 0;
+	if (!pm_valid || in_flush) return;
+	int save = cur_ci; in_flush = 1; pm_valid = 0; cur_ci = pm_ci; send_msg(CW_POINTER, &pm, sizeof pm); cur_ci = save; in_flush = 0;
 }
 static void send_msg(uint32_t type, const void *body, size_t n) {
 	flush_motion(); if (conn < 0) return;

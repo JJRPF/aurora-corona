@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later */
 /* fake-guest: stands in for the macOS agent so the host side can be tested with no VM.
  * usage: fake-guest [port=7077] [secs=10] [n=2] [fps=60] [mode=basic|die] [size=640x400]
  * It opens n windows and draws a static gradient plus a moving bar and a square that follows the pointer; only the

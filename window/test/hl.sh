@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # note: the runtime dir must be short: unix socket paths are limited to 107 bytes (a long path made Hyprland hang before)
 # hl.sh start|stop|env : a long-lived headless Hyprland (Omarchy tiling config, isolated runtime dir) plus corona-win.
 # `eval "$(hl.sh env)"` gives a shell WAYLAND_DISPLAY/HYPRLAND_INSTANCE_SIGNATURE/XDG_RUNTIME_DIR for grim/hyprctl/inject.

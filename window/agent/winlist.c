@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later */
 /* winlist: first guest-side test. Lists on-screen windows with only C APIs found at run time (dlopen/dlsym):
  * CGWindowListCopyWindowInfo + CoreFoundation. No ObjC, no SDK headers (our own declarations from the public docs).
  * usage: winlist            (titles of other apps' windows need the Screen Recording permission; without it they are empty)

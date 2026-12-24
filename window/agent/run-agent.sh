@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # run-agent.sh NAME ARGS...: runs /tmp/NAME in the guest's GUI session as a throwaway LaunchAgent (so macOS's privacy checks
 # see the program itself, not sshd), waits for it to finish, prints its output. Run from the host.
 here=$(cd "$(dirname "$0")" && pwd); G="$here/../../scripts/guest.sh"; N=$1; shift

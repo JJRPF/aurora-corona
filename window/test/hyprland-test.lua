@@ -1,3 +1,4 @@
+-- SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 -- Test config for the headless Hyprland used by window/test/run-headless.sh.
 -- Same look-and-feel, input and window rules as the user's Omarchy session (read from ~/.config/hypr and the
 -- Omarchy package), but NO autostart, NO bindings, NO shell, and a virtual monitor instead of real ones.

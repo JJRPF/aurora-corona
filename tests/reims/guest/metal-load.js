@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later */
 // Metal compute load through the ObjC bridge, shader compiled from source at run time.
 // usage: osascript -l JavaScript metal-load.js [seconds] [MB per buffer]
 // JXA cannot pick setBuffer:offset:atIndex: (a shorter selector shares its name), and setBuffers:offsets:withRange:

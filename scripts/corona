@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # corona: run a macOS app from the guest VM as tiles in the current Wayland session.
 #   corona open APP [--file GUESTPATH] [--clipboard] [fps=N]   start what is needed (VM, helper, tunnel, host client), open APP, show its windows as tiles;
 #                             returns when the last window of APP is closed (or on Ctrl-C). New windows of APP become new tiles.

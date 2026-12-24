@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 """vmin.py SOCKET ACTION...: drive a VM's keyboard and pointer over QMP.
   click X Y [double]    drag X1 Y1 X2 Y2   (pixels of the 1920x1080 screen)    key NAME[+NAME]    type TEXT    shot FILE.png
   type reads TEXT, or @FILE to read it from a file (so a password never shows in a command line)."""

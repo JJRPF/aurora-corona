@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # Scenario test of corona-win against the fake guest, in its own headless Hyprland (virtual 1920x1080 monitor, own runtime
 # dir, the user's tiling settings from hyprland-test.lua: it cannot see or touch a real session). Prints PASS/FAIL lines.
 # usage: run-headless.sh OUTDIR        needs: Hyprland hyprctl grim, make -C window/host

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # grant-pane.sh PANE PATH: in the TEST VM's System Settings, replace the entry for PATH in a Privacy & Security pane
 # (Privacy_ScreenCapture or Privacy_Accessibility) by clicking through QMP; the guest password is typed from the file, never shown.
 # Coordinates are for the 1920x1080 guest screen with the small Settings window of the base image; check with screenshots.

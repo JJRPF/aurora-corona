@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # reims-load-test.sh N clean|kill [SECONDS]: one boot of the VM `macos` under real GPU load.
 # Logs in at the login window (QMP typing from the password file), runs tests/reims/guest/mps-load.js (3 x 151 MB of
 # matrices, result checked) and Safari on tests/reims/web/gl.html (6 x 64 MB render targets, pixels checked) together

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # Creates a self-signed code signing identity in a dedicated keychain in the GUEST (throwaway password, test VM only), so
 # that a rebuilt helper keeps its privacy grants (the requirement is then "this identifier + this certificate", not a hash).
 # Run from the host: window/agent/make-signing-identity.sh

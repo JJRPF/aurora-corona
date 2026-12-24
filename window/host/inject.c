@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later */
 /* inject: test driver that moves/clicks/scrolls a virtual pointer in the headless compositor (zwlr_virtual_pointer_v1).
  * inject key TOKENS: evdev codes from a standard US keymap: N = press and release, +N down, -N up, mN = set held modifier mask
  *   (1 shift, 4 ctrl, 8 alt, 64 super), e.g. inject key m4 46 m0 types ctrl+c. Keys go to the focused window.

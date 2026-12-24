@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later */
 /* no Apple headers: our own declarations; everything else is found at run time with dlopen/dlsym */
 typedef unsigned long size_t; typedef long ssize_t;
 extern ssize_t write(int, const void *, size_t);

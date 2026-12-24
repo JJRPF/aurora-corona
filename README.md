@@ -40,11 +40,14 @@ macOS takes about 40 seconds to start. After that, an app opens in about 10.
 ## Known problems
 
 - **Lag.** There is a noticeable delay between an action and the picture. Every frame is copied out of the GPU, sent to Linux
-  and loaded back onto the GPU.
+  and loaded back onto the GPU. Part of it was a 40 ms wait between small messages (Nagle's algorithm and delayed ACK); a fix
+  is written in #8 (TCP_NODELAY, one write per message, one frame in flight), but it has not been measured in the VM yet.
 - **Slow full-window motion.** 9 to 10 frames per second on a 3024x1964 screen when every pixel changes. Small changes run at
   about 50.
-- **Dragging a macOS window by its title or tab bar** shows the wrong picture.
-- **The green full-screen button** traps the window in full screen. Ctrl+Cmd+F inside macOS gets it out.
+- **Dragging a macOS window by its title or tab bar** shows the wrong picture. A fix is written in #8 (the tile moves instead,
+  the macOS window goes back to its slot); not tested in the VM yet.
+- **The green full-screen button** traps the window in full screen. Ctrl+Cmd+F inside macOS gets it out. A fix is written in #8
+  (the tile goes full screen on Linux, macOS stays put); not tested in the VM yet.
 - **WebGL** goes black while something else uses the GPU heavily.
 - **Not there yet:** drag and drop, tooltips, images or files on the clipboard, microphone and camera, the Neural Engine.
 - **Not tested:** audible sound, sleep while macOS runs, any other Mac.

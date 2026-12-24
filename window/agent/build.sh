@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # Builds a guest binary on Linux with no Apple SDK, no Xcode and no Command Line Tools:
 #   clang (arm64-apple-macos, freestanding, our own declarations) + ld64.lld + our own stub of libSystem.
 # usage: build.sh NAME   (agent/NAME.c -> agent/out/NAME); the binary carries lld's ad-hoc code signature.

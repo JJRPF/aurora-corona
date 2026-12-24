@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # guest.sh: ssh/scp to the test VM with the password from a mode-600 file (never printed).
 # usage: guest.sh tunnel PORT   (reverse tunnel: guest 127.0.0.1:PORT -> host 127.0.0.1:PORT, stays in the foreground)
 #        guest.sh ssh CMD...   |   guest.sh scp SRC... DEST   (DEST like :path means in the guest)

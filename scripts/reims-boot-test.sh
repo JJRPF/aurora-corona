@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # reims-boot-test.sh N: one boot of the VM `macos` headless: checks, memory before/during/after,
 # time to SSH (guest port forwarded to 127.0.0.1:2222), a screenshot, a clean stop.
 # Needs: reims-ctl on PATH or $REIMS_CTL, the guest password in $REIMS_PW_FILE (mode 600, outside the repo).

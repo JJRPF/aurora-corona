@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # One line of host memory numbers: label, time, MemAvailable, Shmem, Unevictable (kB) and, if
 # readable, the dma-buf total in bytes. The dma-buf total needs root (debugfs): the sole sudo use,
 # `sudo -n cat /sys/kernel/debug/dma_buf/bufinfo`, read-only.

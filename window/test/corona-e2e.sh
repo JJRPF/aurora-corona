@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # corona-e2e.sh cold|warm APP [second] OUTFILE
 #   Runs `scripts/corona open APP` in a nested headless Hyprland and checks, with times:
 #   the app appears as a TILED window (floating False) within the limit; optionally a second window (Cmd+N) gives a second tile;
