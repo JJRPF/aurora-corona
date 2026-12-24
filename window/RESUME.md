@@ -33,3 +33,18 @@ Do not merge anything. Nothing is posted in other people's repositories.
   the Omarchy tiling; results and known gaps in window/test/README.md.
 - Next, in order: (1) run hello in the guest; (2) JXA window list + screencapture -l (rung 0); (3) C agent with
   SCStream and AX; (4) popups on the host; (5) input.
+
+## Where I stopped (2026-12-24, for the kernel reboot) - UNFINISHED, not tested
+Written but only COMPILED, never run: protocol v2 in window/proto.h (damage rects, title, focus, pointer, key, popup,
+close), host client window/host/corona-win.c rewritten (shadow copy + up to 4 shm buffers, damage, xdg_popup with grab,
+seat pointer/keyboard to guest, close, popup_done, guest vanishing, stats fps/latency, CORONA_FIT=clip|scale, default clip:
+content stays 1:1, cropped when the tile is smaller, empty when larger, never squashed), window/host/fake-guest.c
+(rewritten for it: mode=die, fps=, popup on click), window/host/inject.c (virtual pointer test driver, my own
+test/virtual-pointer.xml: opcode order from memory, check that clicks arrive).
+Next: (1) rewrite window/test/run-headless.sh for these scenarios (tile+resize, titles, move/click -> popup -> click outside
+-> popup_done, keys via hyprctl dispatch send_shortcut/send_key_state (signature not checked), host close with
+hl.dsp.window.close(), mode=die then reconnect, clip vs scale screenshots, stats lines); run, fix, commit evidence;
+(2) fix two misleading-indentation warnings in fake-guest.c; (3) guest helper source: window/agent/winlist.c (CG window list
+via dlsym, C API only) and winstream.c (ScreenCaptureKit through the objc runtime and hand-built blocks), built with
+agent/build.sh; cannot be run until the VM may start.
+The old window/test/run-headless.sh and README results describe the OLD protocol and will not work with the new binaries.

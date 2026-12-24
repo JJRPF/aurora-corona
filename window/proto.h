@@ -1,21 +1,38 @@
-/* corona wire protocol v1: guest agent <-> host window client. Little endian. See DESIGN.md.
- * Every message: struct cw_hdr { len = body bytes, type }, then the body. Strings follow their struct, unterminated. */
+/* corona wire protocol v1: guest agent <-> host window client. Little endian, natural alignment (all structs are
+ * multiples of 4 bytes, 64-bit fields come first or are 8-aligned by padding). See DESIGN.md.
+ * Every message: struct cw_hdr { len = body bytes, type }, then the body. Strings follow their struct, unterminated.
+ * Coordinates are in points of the guest window's own content (top-left origin). Times are CLOCK_MONOTONIC
+ * nanoseconds of the machine the sender runs on (guest and host differ: the host only compares a time to the same
+ * sender's clock, or, in the fake-guest test where both run on one machine, to its own). */
 #ifndef CORONA_PROTO_H
 #define CORONA_PROTO_H
 #include <stdint.h>
 #define CW_VERSION 1
-enum { CW_HELLO = 1, CW_WIN_ADD, CW_WIN_TITLE, CW_WIN_GEOM, CW_WIN_FRAME, CW_WIN_REMOVE,   /* guest -> host */
-       CW_CONFIGURE = 100, CW_CLOSE };                                                    /* host -> guest */
+enum { CW_HELLO = 1, CW_WIN_ADD, CW_WIN_TITLE, CW_WIN_GEOM, CW_WIN_FRAME, CW_WIN_REMOVE, CW_WIN_FOCUS,   /* guest -> host */
+       CW_CONFIGURE = 100, CW_CLOSE, CW_FOCUS, CW_POINTER, CW_KEY, CW_POPUP_DONE };                      /* host -> guest */
 enum { CW_KIND_TOPLEVEL = 0, CW_KIND_POPUP = 1 };
 enum { CW_FMT_ARGB8888 = 0 };          /* premultiplied alpha, as wl_shm ARGB8888 and macOS's BGRA8 premultiplied */
+enum { CW_PTR_ENTER = 0, CW_PTR_LEAVE, CW_PTR_MOTION, CW_PTR_BUTTON, CW_PTR_AXIS };
 struct cw_hdr { uint32_t len, type; };
 struct cw_hello { uint32_t version; char token[32]; };
+/* popups: kind=CW_KIND_POPUP, parent = id of the window they belong to, (px,py) = top-left of the popup inside the
+ * parent's content, w,h = popup size. Toplevels: parent 0, px py 0. */
 struct cw_win_add { uint32_t id, kind, parent; int32_t w, h; uint32_t scale_milli; int32_t minw, minh, maxw, maxh;
-                    uint16_t applen, titlelen; /* app bytes, title bytes */ };
-struct cw_win_title { uint32_t id; uint16_t titlelen; uint16_t pad; };
-struct cw_win_geom { uint32_t id; int32_t w, h; uint32_t scale_milli; };   /* the size the app really has, in points */
-struct cw_win_frame { uint32_t id; int32_t w, h; uint32_t stride, format; /* then h*stride bytes (v1: whole frame) */ };
+                    int32_t px, py; uint16_t applen, titlelen; /* app bytes, title bytes follow */ };
+struct cw_win_title { uint32_t id; uint16_t titlelen; uint16_t pad; };          /* title bytes follow */
+struct cw_win_geom { uint32_t id; int32_t w, h; uint32_t scale_milli; };         /* the size the app really has, in points */
+struct cw_rect { int32_t x, y, w, h; };
+/* A frame carries only the changed rectangles: nrects x struct cw_rect, then for each rect its pixels, rows packed
+ * (w*4 bytes per row, no stride). A size change must send one rect covering the whole window. nrects 0 = nothing new. */
+struct cw_win_frame { uint32_t id; int32_t w, h; uint32_t format, nrects, pad;
+                      uint64_t sent_ns;       /* when the guest finished capturing this frame */
+                      uint64_t input_ns; };   /* the host timestamp of the newest input this frame already shows, or 0 */
 struct cw_win_remove { uint32_t id; };
-struct cw_configure { uint32_t id; int32_t w, h; };                         /* the compositor wants this size (points) */
+struct cw_win_focus { uint32_t id, focused; };                                    /* the guest's own focus changed */
+struct cw_configure { uint32_t id; int32_t w, h; };                               /* the compositor wants this size (points) */
 struct cw_close { uint32_t id; };
+struct cw_focus { uint32_t id, focused; };                                        /* keyboard focus of the host surface */
+struct cw_pointer { uint32_t id, type; int32_t x, y; uint32_t button, state; int32_t dx256, dy256, pad; uint64_t ts_ns; };
+struct cw_key { uint32_t id, code /* evdev */, state /* 1 down 0 up */, mods /* wl_keyboard mods_depressed */; uint64_t ts_ns; };
+struct cw_popup_done { uint32_t id; };                                            /* compositor dismissed the popup */
 #endif

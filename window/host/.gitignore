@@ -2,3 +2,4 @@ corona-win
 fake-guest
 *-protocol.c
 *-client-protocol.h
+inject

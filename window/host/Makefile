@@ -2,13 +2,17 @@
 CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -std=gnu11
 PROTO = /usr/share/wayland-protocols
-all: corona-win fake-guest
+all: corona-win fake-guest inject
 xdg-shell-protocol.c: ; wayland-scanner private-code $(PROTO)/stable/xdg-shell/xdg-shell.xml $@
 xdg-shell-client-protocol.h: ; wayland-scanner client-header $(PROTO)/stable/xdg-shell/xdg-shell.xml $@
 viewporter-protocol.c: ; wayland-scanner private-code $(PROTO)/stable/viewporter/viewporter.xml $@
 viewporter-client-protocol.h: ; wayland-scanner client-header $(PROTO)/stable/viewporter/viewporter.xml $@
 corona-win: corona-win.c xdg-shell-protocol.c xdg-shell-client-protocol.h viewporter-protocol.c viewporter-client-protocol.h ../proto.h
 	$(CC) $(CFLAGS) -o $@ corona-win.c xdg-shell-protocol.c viewporter-protocol.c $(shell pkg-config --cflags --libs wayland-client)
+virtual-pointer-protocol.c: ../test/virtual-pointer.xml ; wayland-scanner private-code $< $@
+virtual-pointer-client-protocol.h: ../test/virtual-pointer.xml ; wayland-scanner client-header $< $@
+inject: inject.c virtual-pointer-protocol.c virtual-pointer-client-protocol.h
+	$(CC) $(CFLAGS) -o $@ inject.c virtual-pointer-protocol.c $(shell pkg-config --cflags --libs wayland-client)
 fake-guest: fake-guest.c ../proto.h
 	$(CC) $(CFLAGS) -o $@ fake-guest.c -lm
-clean: ; rm -f corona-win fake-guest *-protocol.c *-client-protocol.h
+clean: ; rm -f corona-win fake-guest inject *-protocol.c *-client-protocol.h
