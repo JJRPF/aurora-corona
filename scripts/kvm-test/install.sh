@@ -1,13 +1,13 @@
 #!/bin/bash
 # Install the test kernel beside the current one. Run as root: install.sh all | stage | esp | check
 #   stage  modules in /usr/lib/modules/7.3.0-1-92-gh5 and the unified image in STATE (nothing on the ESP)
-#   esp    back up the boot files, add EFI/gh5/linux.efi and one Limine entry at the END of limine.conf
-#   check  every boot file that existed before is byte-identical; limine.conf is the old file plus our entry
+#   esp    back up the boot files, add EFI/gh5/linux.efi and two Limine entries (test, rehearsal) at the END of limine.conf
+#   check  every boot file that existed before is byte-identical; limine.conf is the old file plus our entries
 # It does not use pacman: a kernel package would run the hooks that rebuild the current kernel's boot files.
 # It does not arm anything: a reboot still starts the current kernel until arm-once.sh is run. Undo: undo.sh
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-rel=7.3.0-1-92-gh5; entry=GH5-test-kernel
+rel=7.3.0-1-92-gh5; entry=GH5-test-kernel; rehearsal=GH5-rehearsal
 STATE=/var/lib/gh5-kvm-test; ESP=/boot/efi; conf=$ESP/limine.conf
 user=${SUDO_USER:?run with sudo}; home=$(getent passwd "$user" | cut -d: -f6)
 top=${GH5_KERNEL:-$home/.local/share/gh5-kernel}
@@ -18,8 +18,8 @@ die() { echo "install: $*" >&2; exit 1; }
 mountpoint -q $ESP || die "$ESP is not mounted"
 install -d -m 0700 $STATE
 
-sums() { ( cd / && find boot -xdev -type f -print0; cd / && find boot/efi -xdev -type f -not -path 'boot/efi/EFI/gh5/*' \
-          -not -path 'boot/efi/limine.conf' -not -path 'boot/efi/ubootefi.var' -print0 ) | (cd / && sort -zu | xargs -0 sha256sum); }
+# Checksums of every file in /boot and the ESP.
+sums() { (cd / && find boot -xdev -type f -print0; cd / && find boot/efi -xdev -type f -print0) | (cd / && sort -zu | xargs -0 sha256sum); }
 
 stage() {
   [[ $(<"$top/build/version") == "$rel" ]] || die 'the build is not finished'
@@ -51,19 +51,23 @@ esp() {
   cmp $STATE/linux.efi $ESP/EFI/gh5/linux.efi
   { cat $STATE/backup/limine.conf
     printf '\n/%s\n  protocol: efi\n  path: boot():/EFI/gh5/linux.efi#%s\n  cmdline: %s\n' \
-      $entry "$(b2sum < $STATE/linux.efi | cut -d' ' -f1)" "$(<$STATE/cmdline)"; } > $conf.gh5
+      $entry "$(b2sum < $STATE/linux.efi | cut -d' ' -f1)" "$(<$STATE/cmdline)"
+    # The rehearsal starts the CURRENT kernel's image; only the marker on its command line is different.
+    printf '\n/%s\n  protocol: efi\n%s\n%s gh5.rehearsal=1\n' $rehearsal \
+      "$(grep -m1 '^  path: ' $STATE/backup/limine.conf)" "$(grep -m1 '^  cmdline: ' $STATE/backup/limine.conf)"; } > $conf.gh5
   sync $conf.gh5; mv $conf.gh5 $conf; sync -f $ESP
+  sums > $STATE/after.sha256
 }
 
 # ubootefi.var is left out of the comparison: U-Boot and Limine rewrite it at every boot.
 check() {
   local old=$STATE/backup/limine.conf size; size=$(stat -c %s "$old")
-  (cd / && sha256sum --quiet -c $STATE/before.sha256) || die 'a boot file from before the install has changed'
-  echo "check: all $(wc -l < $STATE/before.sha256) earlier files in /boot and the ESP are byte-identical"
+  (cd / && grep -vE ' boot/efi/(limine\.conf|ubootefi\.var)$' $STATE/before.sha256 | sha256sum --quiet -c) || die 'a boot file from before the install has changed'
+  echo "check: all $(($(wc -l < $STATE/before.sha256) - 2)) other earlier files in /boot and the ESP are byte-identical"
   cmp <(head -c "$size" $conf) "$old" || die 'limine.conf no longer starts with the old file'
   echo "check: limine.conf starts with the old file, byte for byte ($(grep -m1 '^default_entry' $conf))"
   tail -c +"$((size + 1))" $conf
-  local got; got=$(tail -c +"$((size + 1))" $conf | sed -n 's/.*linux\.efi#//p')
+  local got; got=$(tail -c +"$((size + 1))" $conf | sed -n 's/.*gh5\/linux\.efi#//p')
   [[ $got == "$(b2sum < $ESP/EFI/gh5/linux.efi | cut -d' ' -f1)" ]] || die 'the test image does not match its hash'
   echo 'check: the test image matches its hash'
   echo "check: one-shot entry: '$(/usr/lib/aurora/aurora-ubootvar oneshot get)' (empty = a reboot starts the current kernel)"

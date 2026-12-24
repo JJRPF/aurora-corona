@@ -29,9 +29,11 @@ in the installed `boot.bin`):
    test entry is appended after the default one, so index 2 does not move.
 
 So a hang, a panic or a forced power-off in the test kernel is followed by the current kernel. The one thing the source
-can't show is that this Mac's store write succeeds; U-Boot ignores a failed write. Evidence that it does: the store on the
-ESP holds `LimineLastBootedEntry`, which only a boot can have written. `arm-once.sh rehearse` tests it with the current
-kernel: after that reboot `arm-once.sh show` must print an empty entry.
+can't show is that this Mac's store write succeeds; U-Boot ignores a failed write. Two things cover it: the store on the
+ESP holds `LimineLastBootedEntry`, which only a boot can have written, and the rehearsal. `arm-once.sh rehearse` requests
+`GH5-rehearsal`, an entry that starts the CURRENT kernel's image with `gh5.rehearsal=1` on its command line. After that
+reboot `arm-once.sh check-rehearsal` must find the marker (the request was used) and no request in the store (it was
+deleted). `arm-once.sh arm` refuses to request the test kernel before that has passed.
 
 ## What resets a hang
 Nothing by default: the Apple watchdog (`apple,t6020-wdt`) is there, but systemd's `RuntimeWatchdogSec` is 0 and
