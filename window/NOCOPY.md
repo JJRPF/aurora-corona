@@ -145,3 +145,39 @@ acquire and release points (a protocol error that kills the client).
 3. The guest agent must send window rectangles (it already has them) and the host side must turn them into crops, and stay in step with the picture;
    the viewing of stacking order (the overlap question) is the launcher's note: mirror Hyprland's workspace in the guest.
 4. The build of the whole package beside the release, and a boot of the VM with `REIMS_VGPU_WINDOW_EXPORT` set.
+
+## 10. The VM test, 2026-12-24: the direct route is not taken, and why (measured, then read)
+
+**Setup (done as planned):** the `macos` VM was shut down cleanly (`corona stop`), its disk reflink-copied (btrfs) into `macos-nocopy` (own mac and ssh port, registered
+in `vms.toml` next to the original), started with the changed QEMU (`97156b3ca`, beside the release) and `REIMS_VGPU_WINDOW_EXPORT=<sock>`, **with a window**: in my own
+nested Hyprland, on a second headless output (3100x2100), floating, which came up at exactly 3024x2024 and logged `window shown: display 0`. The export socket
+was listening; `nocopy-win --plane` connected and sent its hello (device 226:128, 4 XR24 modifiers). The guest booted and drew (login screen, then the desktop).
+
+**Result: no frame took the route.** The peer received no buffer and no show in minutes; the window drew every frame itself (`rt-presents 1100` at the first minute's counts);
+and Reims' counts line has **no `window-direct-path-*` count of any reason**. So it is not size, cursor, overlay, format or modifier: none of those conditions was ever
+reached. Quoted from Reims' own log: `window shown: display 0`, counts `rt-imports-scanout 2, rt-presents 1100`, nothing named `window-direct*` (`test/evidence/nocopy/vm-direct-route.txt`).
+
+**Why (read in the source, `6f5b0c81` and current `origin/master` alike):**
+- The route decides a frame only if the surface is a *candidate*: `ScanoutDraw::on_plane` (`graphics/sink.rs`) makes one only where `ApiPlatform::exported_plane(surface)` is `Some`.
+  That trait method **defaults to `None`, and the doc says so: "None where it did not, by default: every texture on the Vulkan platform today"**. `RtPlatform` (`platform/rt.rs`),
+  the platform this host runs, does not override it (0 uses); the only other implementation is a test fake. Refusals are counted only for candidates, hence the empty counts.
+  **So Reims' own Wayland direct route, as built, is wired and tested against a stand-in compositor but is never taken on any real host.** My socket plane sits on that
+  same seam, so it inherits the gap. (Section 2's reading, "an exported block, linear, can be attached", was right about the plane; it did not check this producer side.)
+- What the shown frame is: the counts say the display's scanout is `rt-imports-scanout`, "a no-copy buffer over its pages in the region" (docs/degradation-codes.md): the picture
+  the guest composited lies in **guest-RAM pages the host imports** (QEMU's memory backend), and the window's pass draws from them. It is not a host-allocated image that carries
+  an export. The platform's exported surfaces (`rt_platform/surface.rs`, `graphics/decode/surface_cache/exported.rs`) exist for the host's video pictures only.
+
+**What would have to change (not done; unclear and large, so stopped as asked):** an `exported_plane`/`exported_file` for `RtPlatform`, and a scanout the platform can name as a
+dma-buf in a layout a compositor imports. Two ways, neither small: (a) have the presented surface made as an exported (in-place, linear) surface and copy or render the scanout
+into it on the GPU, which is a GPU copy per frame but no readback to the CPU and no CPU copy (it answers this issue's "without a readback"); (b) export the guest-RAM pages themselves
+(the `dma-buf of the pages` machinery that `rt-imports-*` already uses for *importing* them, i.e. the memfd as a udmabuf) when the scanout is linear and its pages are contiguous
+enough, which would be true zero-copy but depends on the guest's layout and on the pages' alignment: **a guess**, not checked. Both touch Reims' graphics core, and (a) needs
+a decision by its author on where the copy belongs. Not started.
+
+**Not measured:** input-to-picture, fps, CPU with the direct route, tearing, WebGL, resizing, double pointer: all need the route, so none was run; the rig's synthetic numbers
+(section 8, 9) are the only ones. The current path's numbers are wFH's (section 1).
+
+**Restored:** copy stopped; the original `macos` VM started again with the **installed release** (sha256 of its QEMU unchanged, process exe in `~/.local/opt/reims/pkg`) and left running.
+`corona open Safari` works cold (tile 1896x1056), but warm after an earlier Safari launch with no usable window it said "no window found" four times until `killall Safari` in the guest:
+that is wFH's known "first small window without accessibility element" case (RESUME), not caused by this work; TextEdit worked at once. The copy `macos-nocopy` is kept (reflink,
+registered, stopped, shares nothing running with the original; delete with `reims-ctl delete macos-nocopy` when not wanted). `vms.toml` backup: `~/.config/reims-ctl/vms.toml.before-nocopy`.
