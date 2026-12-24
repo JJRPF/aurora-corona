@@ -136,3 +136,8 @@ and `window/test/hl.sh start` on the host.
    (In the nested test session this was checked only in the sense that no warning is printed; I did not inspect the systemd scope.)
 New: window/test/corona-e2e.sh cold|warm APP [second] OUT (VM off or warm; tiled within a limit; Cmd+N second tile; SIGINT; nothing left:
 no tiles, no host client on the port, no tunnel, no helper in the guest). Results in evidence/corona-e2e*.txt.
+
+Speed, round 3 (evidence/speed-where-the-time-goes.txt): for the page that changes everywhere, the cap is the pixel-buffer lock inside
+ScreenCaptureKit's callback (34 of 36 ms), about 200 MB/s through the virtual GPU. Three worker threads do not help (each lock takes 2.2 x
+longer), sending nothing gives the same 25 fps, and the tunnel keeps up without drops. So no shared-memory path was built. The helper
+keeps `workers=N` (default 1) and `nosend=1` for measuring.

@@ -1,0 +1,23 @@
+Where the time goes when every pixel changes (window/test/web/full.html in Safari, tile 1896x1050, unfiltered display stream), 2026-12-24.
+Numbers are the helper's own perf lines and the host client's stats, 2 s samples near the end of a 45 s run.
+
+workers=1 (default), pixels sent to the host:
+  perf: callback split: lock 33.6 ms, crop+copy 1.6 ms each          <- CVPixelBufferLockBaseAddress is 95 % of the callback
+  perf: ScreenCaptureKit delivered 28.0 frames/s, copy inside its callback 35.2 ms each
+  perf: 26.0 captures/s, 26.0 frames sent/s | copy+diff 1.1 ms | per frame sent: write 32.8 ms
+  host: received 26.5 fps, committed 26.5 fps, 209407 kB/s | delivery avg 58.50 ms | drops 0
+
+workers=3 (three threads lock and copy different frames at once):
+  perf: callback split: lock 76.0 ms, crop+copy 1.3 ms each          <- each lock takes 2.2 x longer: the locks do not overlap, they share one pipe
+  perf: ScreenCaptureKit delivered 27.6 frames/s
+  host: received 27.0 fps, committed 27.0 fps, 213369 kB/s           <- no gain
+
+workers=1 nosend=1 (pixels are NOT sent, nothing goes through the tunnel):
+  perf: callback split: lock 36.8 ms, crop+copy 2.1 ms each
+  perf: ScreenCaptureKit delivered 25.4 frames/s                      <- same cap without any network
+
+Reading: the cap (about 25 to 28 frames/s, about 200 MB/s, the earlier 19.5 fps run was the same limit on a busier moment) is the frame's trip to the CPU inside the
+guest (the lock of the pixel buffer, through the virtual GPU). It is throughput-bound (parallel locks only get slower), it is the same with
+nothing sent, and the TCP/ssh tunnel carries the 205 MB/s without drops (write 33 ms per 8 MB frame, delivery 50 to 60 ms). So a
+shared-memory or virtio path between guest and host would not make this case faster; it is not built. What could: less data per frame (only the changed
+part of the window: static pages already reach 58 fps), or a faster GPU readback in reims-vgpu / the guest driver.

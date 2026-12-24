@@ -84,7 +84,7 @@ cmd_open() {
     kill -0 $tun_pid 2>/dev/null || { say "the tunnel did not start: $(tail -n 3 $S/tunnel.log)"; exit 1; }
   fi
   say "opening $app"
-  args="app=${app// /\\ } fps=$fps host=127.0.0.1 port=$PORT secs=86400"; [ $clip = 1 ] && args="$args clip=1"
+  args="app=${app// /\\ } fps=$fps host=127.0.0.1 port=$PORT secs=86400 $CORONA_AGENT_ARGS"; [ $clip = 1 ] && args="$args clip=1"
   agent_started=1
   G ssh ": > ~/$D/agent.log; printf '%s\n' '$args' > ~/$D/args; open -a '$app' $([ -n "$file" ] && printf "'%s'" "$file")" >/dev/null || { say "cannot start the helper"; exit 1; }
   # launchd starts the helper; if it dies at once with a code-signing reason, start it again (twice at most), then report

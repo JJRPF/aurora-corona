@@ -29,7 +29,7 @@ static int (*AXUIElementPerformAction)(AXRef, CFTypeRef); static int (*AXUIEleme
 static CFIndex (*CFArrayGetCount)(CFTypeRef); static CFTypeRef (*CFArrayGetValueAtIndex)(CFTypeRef, CFIndex);
 static CFTypeRef (*CFDictionaryGetValue)(CFTypeRef, CFTypeRef); static Boolean (*CFStringGetCString)(CFTypeRef, char *, CFIndex, unsigned);
 static Boolean (*CFNumberGetValue)(CFTypeRef, int, void *); static CFTypeRef (*CFStringCreateWithCString)(CFTypeRef, const char *, unsigned);
-static void (*CFRelease)(CFTypeRef); static CFTypeRef (*CGWindowListCopyWindowInfo)(unsigned, unsigned);
+static void (*CFRelease)(CFTypeRef); static CFTypeRef (*CFRetain)(CFTypeRef); static CFTypeRef (*CGWindowListCopyWindowInfo)(unsigned, unsigned);
 static CFTypeRef (*CGWindowListCreateImage)(struct CGRect, unsigned, unsigned, unsigned);
 static size_t (*CGImageGetWidth)(CFTypeRef), (*CGImageGetHeight)(CFTypeRef), (*CGImageGetBytesPerRow)(CFTypeRef), (*CGImageGetBitsPerPixel)(CFTypeRef);
 static unsigned (*CGImageGetBitmapInfo)(CFTypeRef); static CFTypeRef (*CGImageGetDataProvider)(CFTypeRef), (*CGDataProviderCopyData)(CFTypeRef);
@@ -89,7 +89,7 @@ static int ax_resize(AXRef win, int lx, int ly, int w, int h, int *rw, int *rh) 
 #define MAXW 16
 static int corner_r = 16;
 #define MAXTOP 8
-static unsigned long long total_sent;
+static unsigned long long total_sent; static int nosend_px;   /* nosend=1: measuring only, pixels are not sent */
 struct gw { int lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
 static unsigned long long acc_cap, acc_copy, acc_send, acc_caps, acc_sent;   /* ns spent per stage, for the perf line */
 static struct gw gws[MAXW]; static int ngw;
@@ -124,7 +124,7 @@ static int emit(struct gw *g, const unsigned char *src, int w, int h, int bpr, u
 			size_t pxb = (size_t)r.w * r.h * 4; uint8_t *pk = malloc(pxb);
 			for (int y = 0; y < r.h; y++) memcpy(pk + (size_t)y * r.w * 4, cur + ((size_t)(r.y + y) * w + r.x) * 4, (size_t)r.w * 4);
 			struct cw_hdr hd = { (uint32_t)(sizeof f + sizeof r + pxb), CW_WIN_FRAME };
-			if (wr(&hd, sizeof hd) || wr(&f, sizeof f) || wr(&r, sizeof r) || wr(pk, pxb)) { printf("host gone\n"); ok = 0; }
+			if (!nosend_px && (wr(&hd, sizeof hd) || wr(&f, sizeof f) || wr(&r, sizeof r) || wr(pk, pxb))) { printf("host gone\n"); ok = 0; }
 			td = now_ns(); acc_send += td - tc; acc_sent++;
 			free(pk); g->frames++; total_sent++; g->bytes += sizeof f + sizeof r + pxb;
 			if (!g->prev) g->prev = malloc((size_t)w * h * 4); memcpy(g->prev, cur, (size_t)w * h * 4);
@@ -201,7 +201,7 @@ static CFTypeRef (*CMSampleBufferGetImageBuffer)(CFTypeRef); static int (*CVPixe
 static void *(*CVPixelBufferGetBaseAddress)(CFTypeRef); static size_t (*CVPixelBufferGetBytesPerRow)(CFTypeRef), (*CVPixelBufferGetWidth)(CFTypeRef), (*CVPixelBufferGetHeight)(CFTypeRef);
 static int (*CFRunLoopRunInMode)(CFTypeRef, double, unsigned char); static CFTypeRef kRunLoopMode;
 int pipe(int *);
-static const char *app_name; static int use_sck = 1, g_fps = 5, wake[2], wake_pending; static unsigned long long acc_cb_ns, acc_cb_n;
+static const char *app_name; static int use_sck = 1, g_fps = 5, wake[2], wake_pending; static unsigned long long acc_cb_ns, acc_cb_n, acc_lock_ns, acc_pub_ns;
 struct cmtime { long long value; int timescale; unsigned flags; long long epoch; };
 struct blk { void *isa; int flags, reserved; void *invoke; void *desc; };
 static struct { unsigned long reserved, size; } bdesc = { 0, sizeof(struct blk) };
@@ -230,20 +230,49 @@ static int excl_mode = 1, noshadow, noexcl = 1; static id top_stream, pop_stream
  * Two streams of the whole display, each with a filter that INCLUDES only certain windows: the top-level windows (and their sheets),
  * and the popups. So other windows (notification banners, other apps) never show, areas outside a window's shape are transparent
  * (rounded corners), and a menu keeps its own alpha instead of showing the window it covers. */
-static void out_cb(id self, SEL cmd, id stream, CFTypeRef sb, long type) {
-	(void)self; (void)cmd; if (type != 0 || !sb) return; unsigned long long a = now_ns();
-	int which = stream == pop_stream ? 1 : stream == top_stream ? 0 : -1; if (which < 0) return;
-	unsigned long long my = __atomic_add_fetch(&disp_seq[which], 1, __ATOMIC_RELAXED);
+static void process_frame(int which, CFTypeRef sb, unsigned long long my) {
+	unsigned long long a = now_ns();
 	CFTypeRef pb = CMSampleBufferGetImageBuffer(sb); if (!pb) return;       /* idle frames carry no image */
-	unsigned long long l0 = now_ns(); CVPixelBufferLockBaseAddress(pb, 1); unsigned long long l1 = now_ns();
+	unsigned long long l0 = now_ns(); CVPixelBufferLockBaseAddress(pb, 1); unsigned long long l1 = now_ns(); __atomic_fetch_add(&acc_lock_ns, l1 - l0, __ATOMIC_RELAXED);
 	int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb), bpr = (int)CVPixelBufferGetBytesPerRow(pb); const unsigned char *base = CVPixelBufferGetBaseAddress(pb);
 	if (base && w > 0 && h > 0) {
 		for (int i = 0; i < MAXW; i++) { struct gw *k = &gws[i]; if (k->dead || !k->added_ok || (!excl_mode && k->is_popup != which)) continue;
 			int x0 = k->ox < 0 ? 0 : k->ox, y0 = k->oy < 0 ? 0 : k->oy, cw = k->cw, ch = k->ch; if (x0 + cw > w) cw = w - x0; if (y0 + ch > h) ch = h - y0; publish(k, base, bpr, x0, y0, cw, ch, my); }
+		__atomic_fetch_add(&acc_pub_ns, now_ns() - l1, __ATOMIC_RELAXED);
 		static int dbg; if (dbg++ % 200 == 5) printf("dbg: stream %d lock %.1f ms (%dx%d)\n", which, (l1 - l0) / 1e6, w, h);
 		if (!__atomic_exchange_n(&wake_pending, 1, __ATOMIC_ACQ_REL)) write(wake[1], "x", 1);
 	}
 	CVPixelBufferUnlockBaseAddress(pb, 1); __atomic_fetch_add(&acc_cb_ns, now_ns() - a, __ATOMIC_RELAXED); __atomic_fetch_add(&acc_cb_n, 1, __ATOMIC_RELAXED);
+}
+/* CVPixelBufferLockBaseAddress is where the time goes (measured: 34 ms of a 36 ms callback; the copy itself is 1.5 ms): the pixels of a
+ * frame that changed everywhere come to the CPU through the virtual GPU. ScreenCaptureKit calls the callback one frame at a time, so the
+ * callback only queues the frame and a few worker threads lock and copy several frames at once. */
+#define NWORK 1       /* measured: more workers do not help (see RESUME), the lock is throughput-bound */
+#define RING 8
+extern int pthread_create(unsigned long *, const void *, void *(*)(void *), void *);
+static struct { CFTypeRef sb; int which; unsigned long long my; } ring[RING]; static int ring_n, ring_head; static volatile int ring_lock; static void *work_sem; static int nwork = NWORK, workers_up;
+static void *worker(void *arg) {
+	(void)arg;
+	for (;;) {
+		dispatch_semaphore_wait(work_sem, ~0ull);
+		while (__atomic_exchange_n(&ring_lock, 1, __ATOMIC_ACQUIRE)) { }
+		if (!ring_n) { __atomic_store_n(&ring_lock, 0, __ATOMIC_RELEASE); continue; }
+		CFTypeRef sb = ring[ring_head].sb; int which = ring[ring_head].which; unsigned long long my = ring[ring_head].my; ring_head = (ring_head + 1) % RING; ring_n--;
+		__atomic_store_n(&ring_lock, 0, __ATOMIC_RELEASE);
+		process_frame(which, sb, my); CFRelease(sb);
+	}
+	return 0;
+}
+static void out_cb(id self, SEL cmd, id stream, CFTypeRef sb, long type) {
+	(void)self; (void)cmd; if (type != 0 || !sb) return;
+	int which = stream == pop_stream ? 1 : stream == top_stream ? 0 : -1; if (which < 0) return;
+	unsigned long long my = __atomic_add_fetch(&disp_seq[which], 1, __ATOMIC_RELAXED);
+	if (nwork <= 1) { process_frame(which, sb, my); return; }
+	if (!workers_up) { workers_up = 1; work_sem = dispatch_semaphore_create(0); for (int i = 0; i < nwork; i++) { unsigned long t; pthread_create(&t, 0, worker, 0); } }
+	while (__atomic_exchange_n(&ring_lock, 1, __ATOMIC_ACQUIRE)) { }
+	if (ring_n == RING) { __atomic_store_n(&ring_lock, 0, __ATOMIC_RELEASE); return; }       /* the workers are behind: this frame is dropped */
+	int at = (ring_head + ring_n) % RING; ring[at].sb = CFRetain(sb); ring[at].which = which; ring[at].my = my; ring_n++;
+	__atomic_store_n(&ring_lock, 0, __ATOMIC_RELEASE); dispatch_semaphore_signal(work_sem);
 }
 static int disp_w = 1920, disp_h = 1080;
 static id make_config(int fps) {
@@ -532,7 +561,7 @@ int main(int argc, char **argv) {
 	if (argc < 2) { printf("usage: winstream OWNER|#ID... [fps=5] [host=10.0.2.2] [port=7077] [secs=60]\n"); return 2; }
 	int fps = 5, port = 7077, secs = 60; unsigned char ip[4] = { 10, 0, 2, 2 }; const char *want[MAXW]; int nwant = 0;
 	for (int i = 1; i < argc; i++) {
-		if (!strcmp(argv[i], "dumpnc=1")) dumpnc = 1; else if (!strcmp(argv[i], "clip=1")) clip_on = 1; else if (!strcmp(argv[i], "filt=exclude")) { excl_mode = 1; noexcl = 0; } else if (!strcmp(argv[i], "filt=include")) { excl_mode = 0; noexcl = 0; } else if (!memcmp(argv[i], "radius=", 7)) corner_r = atoi(argv[i] + 7); else if (!strcmp(argv[i], "filt=none")) { excl_mode = 1; noexcl = 1; } else if (!strcmp(argv[i], "noshadow=1")) noshadow = 1; else if (!memcmp(argv[i], "sck=", 4)) use_sck = argv[i][4] != '0'; else if (!memcmp(argv[i], "app=", 4)) app_name = argv[i] + 4; else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
+		if (!strcmp(argv[i], "nosend=1")) nosend_px = 1; else if (!memcmp(argv[i], "workers=", 8)) nwork = atoi(argv[i] + 8); else if (!strcmp(argv[i], "dumpnc=1")) dumpnc = 1; else if (!strcmp(argv[i], "clip=1")) clip_on = 1; else if (!strcmp(argv[i], "filt=exclude")) { excl_mode = 1; noexcl = 0; } else if (!strcmp(argv[i], "filt=include")) { excl_mode = 0; noexcl = 0; } else if (!memcmp(argv[i], "radius=", 7)) corner_r = atoi(argv[i] + 7); else if (!strcmp(argv[i], "filt=none")) { excl_mode = 1; noexcl = 1; } else if (!strcmp(argv[i], "noshadow=1")) noshadow = 1; else if (!memcmp(argv[i], "sck=", 4)) use_sck = argv[i][4] != '0'; else if (!memcmp(argv[i], "app=", 4)) app_name = argv[i] + 4; else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "secs=", 5)) secs = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "host=", 5)) { const char *s = argv[i] + 5; for (int k = 0; k < 4; k++) { ip[k] = (unsigned char)atoi(s); while (*s && *s != '.') s++; if (*s) s++; } }
 		else if (nwant < MAXW) want[nwant++] = argv[i];
@@ -542,7 +571,7 @@ int main(int argc, char **argv) {
 	if (!cf || !cg || !ax) { printf("cannot load frameworks\n"); return 1; }
 	LOAD(ax, AXUIElementCreateApplication); LOAD(ax, AXUIElementCopyAttributeValue); LOAD(ax, AXUIElementSetAttributeValue); LOAD(ax, AXValueCreate); LOAD(ax, AXValueGetValue); LOAD(ax, AXIsProcessTrusted);
 	LOAD(cf, CFArrayGetCount); LOAD(cf, CFArrayGetValueAtIndex); LOAD(cf, CFDictionaryGetValue); LOAD(cf, CFStringGetCString); LOAD(cf, CFNumberGetValue);
-	LOAD(cf, CFStringCreateWithCString); LOAD(cf, CFRelease); LOAD(cf, CFDataGetBytePtr); LOAD(cf, CFDataGetLength);
+	LOAD(cf, CFStringCreateWithCString); LOAD(cf, CFRelease); LOAD(cf, CFRetain); LOAD(cf, CFDataGetBytePtr); LOAD(cf, CFDataGetLength);
 	LOAD(cg, CGWindowListCopyWindowInfo); LOAD(cg, CGWindowListCreateImage); LOAD(cg, CGImageGetWidth); LOAD(cg, CGImageGetHeight); LOAD(cg, CGImageGetBytesPerRow);
 	LOAD(cg, CGImageGetBitsPerPixel); LOAD(cg, CGImageGetBitmapInfo); LOAD(cg, CGImageGetDataProvider); LOAD(cg, CGDataProviderCopyData);
 	LOAD(cg, CGEventCreateMouseEvent); LOAD(cg, CGEventCreateKeyboardEvent); LOAD(cg, CGEventCreateScrollWheelEvent2); LOAD(cg, CGEventPost); LOAD(cg, CGEventSetFlags); LOAD(cg, CGEventSetIntegerValueField);
@@ -583,7 +612,7 @@ int main(int argc, char **argv) {
 		if (now_ns() - last_perf >= 2000000000ull) { double s = (now_ns() - last_perf) / 1e9; last_perf = now_ns();
 			printf("perf: %.1f captures/s, %.1f frames sent/s | per capture: grab %.1f ms, copy+diff %.1f ms | per frame sent: write %.1f ms\n", acc_caps / s, acc_sent / s,
 				acc_caps ? acc_cap / 1e6 / acc_caps : 0.0, acc_caps ? acc_copy / 1e6 / acc_caps : 0.0, acc_sent ? acc_send / 1e6 / acc_sent : 0.0); acc_cap = acc_copy = acc_send = acc_caps = acc_sent = 0;
-			if (use_sck) { unsigned long long n = __atomic_exchange_n(&acc_cb_n, 0, __ATOMIC_RELAXED), ns = __atomic_exchange_n(&acc_cb_ns, 0, __ATOMIC_RELAXED); printf("perf: ScreenCaptureKit delivered %.1f frames/s, copy inside its callback %.1f ms each\n", n / s, n ? ns / 1e6 / n : 0.0); } }
+			if (use_sck) { unsigned long long n = __atomic_exchange_n(&acc_cb_n, 0, __ATOMIC_RELAXED), ns = __atomic_exchange_n(&acc_cb_ns, 0, __ATOMIC_RELAXED); { unsigned long long lk = __atomic_exchange_n(&acc_lock_ns, 0, __ATOMIC_RELAXED), pb = __atomic_exchange_n(&acc_pub_ns, 0, __ATOMIC_RELAXED); printf("perf: callback split: lock %.1f ms, crop+copy %.1f ms each\n", n ? lk / 1e6 / n : 0.0, n ? pb / 1e6 / n : 0.0); } printf("perf: ScreenCaptureKit delivered %.1f frames/s, copy inside its callback %.1f ms each\n", n / s, n ? ns / 1e6 / n : 0.0); } }
 		if (use_sck) { CFRunLoopRunInMode(kRunLoopMode, 0, 0);       /* SCK frames arrive by themselves: sleep until one does, or the host speaks */
 			struct pollfd pf[2] = { { fd, 1, 0 }, { wake[0], 1, 0 } }; int r = poll(pf, 2, 10);
 			if (r > 0 && (pf[1].revents & 1)) { char c[16]; read(wake[0], c, sizeof c); __atomic_store_n(&wake_pending, 0, __ATOMIC_RELEASE); }
