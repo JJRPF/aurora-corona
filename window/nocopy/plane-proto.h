@@ -7,7 +7,7 @@
 #pragma once
 #include <stdint.h>
 enum { PL_HELLO = 1, PL_TIMELINE = 10, PL_BUFFER = 11, PL_SHOW = 12, PL_DETACH = 13, PL_FORGET = 14 };
-struct pl_hello_hdr { uint32_t tag, version, major, minor, n; };            // peer -> window; then n x pl_format
+struct pl_hello_hdr { uint32_t tag, version, major, minor, n; };            // peer -> window; then n x pl_format, the first at byte 24 (8-aligned: 4 bytes of padding after the header)
 struct pl_format { uint32_t fourcc, zero; uint64_t modifier; };
 struct pl_buffer { uint32_t tag, id, fourcc, planes, width, height, pad; uint64_t modifier; uint32_t parts[8]; } __attribute__((packed)); // fds: dma-buf, release timeline
 struct pl_show { uint32_t tag, id, width, height, pad; uint64_t acquire_point, release_point; } __attribute__((packed));

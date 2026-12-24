@@ -224,3 +224,21 @@ row pitch is not one the driver takes in place. The frame a guest shows therefor
 Honest estimate: a few hundred lines in the graphics core plus two or three build and VM cycles.
 
 **State:** copy stopped, `macos-nocopy` kept; the original `macos` is started again below.
+
+## 13. Option 1, step 1 (2026-12-24): frames reach the peer, as four crops of macOS; measured and not yet measured
+
+**What was built** (corona-reims, public fork of reims-vgpu, branch `nocopy-ring`, last commit `68c4c932d`; nothing posted to Reims' repo):
+- `graphics/plane_ring.rs` + `ScanoutDraw::ring_copy` (`sink.rs`): with `REIMS_VGPU_WINDOW_EXPORT` set and a peer possible, the presented frame is **drawn by the window's own pass** (colour, size and format conversion as today) into the next free of **3 exported surfaces** (`new_exported_surface`, dma-buf, 3024x2024 BGRA8) instead of the swapchain's image, the command buffer is waited for, and the plane shows that slot. A slot is free when the route no longer holds its `DisplayHold`; none free = the frame is skipped (`window-ring-full`), so the guest is never blocked. Nothing changes where the variable is not set.
+- **Linear, not tiled.** rt's exported-surface spec names no DRM modifier, so the images are LINEAR (modifier 0, which Hyprland lists). A tiled modifier would need rt's surface spec to take modifiers (`SurfaceSpec::modifiers`): not tried.
+- **Why a draw and not a blit** (measured): the macOS surface is `RGBA16Float` (Metal format 115, 8 bytes a pixel); the compositor takes 8-bit XRGB, so the frame needs the converting pass, which is the window's own. The pointer is not in these frames (the peer's compositor draws its own), which is also what keeps it from being drawn twice.
+- Three more things the VM showed, each fixed (all in the branch): the peer's hello has its formats at byte 24 (8-aligned; my first parser read byte 20, and the peer sent 4 bytes short: the plane never started); `LATE` (a release is late after half a refresh) is wrong for a peer: its releases came in 9 to 17 ms against 4 ms at 120 Hz, so the first show turned the route off for the boot; with a peer, 20 refreshes (a ring slot is all that waits on it); and a window the OS calls hidden drew nothing, so a user whose Reims window is on another workspace got no frames: with a peer, the window draws while hidden (`export_requested` in `set_visible`).
+
+**Measured (this VM run, lock-screen guest, 3024x2024, scale 2, `window/test/evidence/nocopy/vm-ring.txt`):**
+- 4 windows show 4 crops of macOS from the 3 imported buffers (`vm-ring-four-crops-reims-hidden.png`, with Reims' own window on a hidden special workspace).
+- Frames keep coming with Reims' window hidden: 125 s window, `rt-presents` +1193, `window-ring-copies` +1193.
+- The draw into the slot, by GPU timestamps (`CompletedInfo.gpu_times_ns`): **mean 1.91 ms** a frame (5.62 s over 2950 frames). Mean only; no p95 yet, and it is the whole converting draw, not a plain copy.
+- `window-ring-full` 1 in 2950: the ring was empty once.
+
+**Not measured yet (do not read as results):** tearing and stale frames (the frame counter check), input-to-picture p50/p95 for typing and scrolling, the every-pixel-changing page, CPU, resizing, a dying peer, WebGL, memory after a stop. Known costs of this first version: the render thread **waits for the GPU** after each slot draw (`wait_until_completed`), ~2 ms a frame, to make the acquire point real; a fence the peer waits on would remove it. The guest here only presented ~10 frames a second (lock screen), so the load is untested.
+**Where a frame is finished:** the slot's draw is committed after the present's writes (the same rule as a swapchain draw) and waited for before the show; the compositor reads only the slot, never the guest's surface, so a guest frame cannot change under it; a slot is rewritten only after its release point. Tearing can then only come from a slot rewritten while shown, which the release forbids; this is the claim the counter check will test.
+**State:** `macos-nocopy` stopped and kept; original `macos` running with the installed release (sha256 unchanged) and `corona open Safari` works.

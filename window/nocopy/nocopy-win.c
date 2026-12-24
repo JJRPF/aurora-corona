@@ -95,6 +95,7 @@ static void win_close(struct win *w) {
 // newframe: attach the buffer with its acquire and release points; otherwise only the destination size changed
 static void unmap_all(void);
 static int commit_win_(struct win *w, int newframe) {
+  if (getenv("NC_DEBUG")) fprintf(stderr, "commit win %d new %d configured %d shown %d ss %p acq_tl %p slot %d\n", w->id, newframe, w->configured, w->shown, (void*)w->ss, (void*)acq_tl, w->crop.slot);
   if (!w->configured || !w->shown) return 0;
   struct nc_crop *c = &w->crop;
   if (c->sx < 0 || c->sy < 0 || c->sw <= 0 || c->sh <= 0 || w->buf >= NC_MAX_BUFS || !wlbuf[w->buf] || (uint32_t)(c->sx + c->sw) > bsz[w->buf].w || (uint32_t)(c->sy + c->sh) > bsz[w->buf].h) return 0;
@@ -140,7 +141,7 @@ static void on_plane_msg(char *m, ssize_t n, int *fds, int nfds) {
     bsz[b.id].w = b.width; bsz[b.id].h = b.height; drmSyncobjFDToHandle(drmfd, fds[1], &bufrel_h[b.id]);
     fprintf(stderr, "buffer %u: %ux%u modifier 0x%llx imported (plane mode)\n", b.id, b.width, b.height, (unsigned long long)b.modifier);
   } else if (tag == PL_SHOW && n >= (ssize_t)sizeof(struct pl_show)) {
-    struct pl_show s; memcpy(&s, m, sizeof s); if (!have_hello || s.id >= NC_MAX_BUFS || !wlbuf[s.id]) goto out;
+    struct pl_show s; memcpy(&s, m, sizeof s); if (getenv("NC_DEBUG")) fprintf(stderr, "show: id %u %ux%u acq %llu rel %llu hello %d buf %p\n", s.id, s.width, s.height, (unsigned long long)s.acquire_point, (unsigned long long)s.release_point, have_hello, (void*)(s.id < NC_MAX_BUFS ? wlbuf[s.id] : 0)); if (!have_hello || s.id >= NC_MAX_BUFS || !wlbuf[s.id]) goto out;
     struct pend *pp = 0; for (int i = 0; i < 16; i++) if (!pend[i].active) { pp = &pend[i]; break; }
     if (!pp) { uint64_t pt = s.release_point; drmSyncobjTimelineSignal(drmfd, &bufrel_h[s.id], &pt, 1); goto out; }   // too many: give it back, never hold the window
     memset(pp, 0, sizeof *pp); pp->buf = s.id; pp->release_point = s.release_point; pp->t = now_ns();
@@ -150,6 +151,7 @@ static void on_plane_msg(char *m, ssize_t n, int *fds, int nfds) {
       struct nc_crop c = {i, i, wnext[i] + 1, 15 + (i % 2) * (cw + 15), 15 + (i / 2) * (ch + 15), tw, th, 0};
       w->crop = c; w->buf = s.id; w->acq = s.acquire_point; w->shown = 1;
       if (commit_win_(w, 1)) { wnext[i]++; pp->slot[pp->nuse] = i; pp->point[pp->nuse++] = c.rel_point; } }
+    if (!pp->nuse) { uint64_t pt = s.release_point; drmSyncobjTimelineSignal(drmfd, &bufrel_h[s.id], &pt, 1); goto out; }   // no window took it (not configured yet): give it back at once
     pp->active = 1; n_frames++; plane_signal_ready();
   } else if (tag == PL_DETACH) { unmap_all(); }
   else if (tag == PL_FORGET && n >= (ssize_t)sizeof(struct pl_forget)) { struct pl_forget f; memcpy(&f, m, sizeof f); if (f.id < NC_MAX_BUFS && wlbuf[f.id]) { wl_buffer_destroy(wlbuf[f.id]); wlbuf[f.id] = 0; } }
@@ -212,13 +214,13 @@ int main(int argc, char **argv) {
     while (dd && (de = readdir(dd))) if (!strncmp(de->d_name, "renderD", 7)) { char np[64]; snprintf(np, sizeof np, "/dev/dri/%s", de->d_name); drmfd = open(np, O_RDWR | O_CLOEXEC); break; }
     if (dd) closedir(dd);
     if (drmfd < 0) { fprintf(stderr, "no render node for %u:%u\n", dev_major, dev_minor); return 1; }
-    fprintf(stderr, "compositor device %u:%u, %u XR24 modifiers\n", dev_major, dev_minor, xr24_n);
+    fprintf(stderr, "compositor device %u:%u, %u XR24 modifiers\n", dev_major, dev_minor, xr24_n); for (uint32_t i = 0; i < xr24_n; i++) fprintf(stderr, "  XR24 modifier 0x%llx\n", (unsigned long long)xr24_mod[i]);
     for (int i = 0; i < NC_MAX_SLOTS; i++) { int fd; if (drmSyncobjCreate(drmfd, 0, &wrel_h[i]) || drmSyncobjHandleToFD(drmfd, wrel_h[i], &fd)) return 1; rel_tl[i] = wp_linux_drm_syncobj_manager_v1_import_timeline(smgr, fd); close(fd); }
   }
   uint64_t t0 = now_ns(), last_try = 0; struct rusage r0; getrusage(RUSAGE_SELF, &r0);
   while (running && (!seconds || now_ns() < t0 + (uint64_t)seconds * 1000000000ull)) {
     if (sfd < 0 && now_ns() - last_try > 200000000ull) { last_try = now_ns(); sfd = connect_producer(); if (sfd >= 0) { n_reconn++; fprintf(stderr, "connected\n"); if (PLANE) { struct { struct pl_hello_hdr h; struct pl_format f[16]; } hm; memset(&hm, 0, sizeof hm); hm.h = (struct pl_hello_hdr){PL_HELLO, 1, dev_major, dev_minor, xr24_n};
-        for (uint32_t i = 0; i < xr24_n; i++) hm.f[i] = (struct pl_format){0x34325258, 0, xr24_mod[i]}; send_small(&hm, sizeof hm.h + xr24_n * sizeof(struct pl_format)); } } }
+        for (uint32_t i = 0; i < xr24_n; i++) hm.f[i] = (struct pl_format){0x34325258, 0, xr24_mod[i]}; send_small(&hm, __builtin_offsetof(__typeof__(hm), f) + xr24_n * sizeof(struct pl_format)); } } }
     while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
     wl_display_flush(dpy);
     struct pollfd p[2] = {{wl_display_get_fd(dpy), POLLIN, 0}, {sfd, POLLIN, 0}};
