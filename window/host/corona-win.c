@@ -46,7 +46,7 @@ struct win {
 	uint8_t *shadow; struct buf bufs[NBUF]; int dirty; int dx0, dy0, dx1, dy1;
 	int focused;
 	/* statistics for the current interval */
-	uint64_t frames, bytes, drops, lat_n, lat_sum, lat_max, in_n, in_sum, in_max;
+	uint64_t frames, commits, bytes, drops, lat_n, lat_sum, lat_max, in_n, in_sum, in_max;
 	uint64_t tot_frames, tot_bytes;
 };
 static struct win wins[MAXWIN];
@@ -111,7 +111,7 @@ static void present(struct win *w) {
 		for (int y = x->oy0; y < x->oy1; y++) memcpy(x->mem + ((size_t)y * w->fw + x->ox0) * 4, w->shadow + ((size_t)y * w->fw + x->ox0) * 4, (size_t)(x->ox1 - x->ox0) * 4);
 	x->ox0 = x->oy0 = 1 << 30; x->ox1 = x->oy1 = 0; x->busy = 1;
 	wl_surface_attach(w->surf, x->b, 0, 0); wl_surface_damage_buffer(w->surf, 0, 0, w->fw, w->fh); fit(w); wl_surface_commit(w->surf);
-	w->dirty = 0;
+	w->dirty = 0; w->commits++;
 }
 static void owe(struct win *w, int x0, int y0, int x1, int y1) {
 	for (int i = 0; i < NBUF; i++) if (w->bufs[i].b) {
@@ -320,10 +320,10 @@ static void drop_all(void) {
 static void print_stats(double secs) {
 	for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].frames) {
 		struct win *w = &wins[i];
-		fprintf(stderr, "corona-win: stats id=%u %.1f fps %.0f kB/s | delivery avg %.2f ms max %.2f ms (n=%llu) | input->frame avg %.2f ms max %.2f ms (n=%llu) | drops %llu\n",
-			w->id, w->frames / secs, w->bytes / 1000.0 / secs, w->lat_n ? w->lat_sum / 1e6 / w->lat_n : 0.0, w->lat_max / 1e6, (unsigned long long)w->lat_n,
+		fprintf(stderr, "corona-win: stats id=%u received %.1f fps, committed %.1f fps, %.0f kB/s | delivery avg %.2f ms max %.2f ms (n=%llu) | input->frame avg %.2f ms max %.2f ms (n=%llu) | drops %llu\n",
+			w->id, w->frames / secs, w->commits / secs, w->bytes / 1000.0 / secs, w->lat_n ? w->lat_sum / 1e6 / w->lat_n : 0.0, w->lat_max / 1e6, (unsigned long long)w->lat_n,
 			w->in_n ? w->in_sum / 1e6 / w->in_n : 0.0, w->in_max / 1e6, (unsigned long long)w->in_n, (unsigned long long)w->drops);
-		w->frames = w->bytes = w->lat_n = w->lat_sum = w->lat_max = w->in_n = w->in_sum = w->in_max = 0;
+		w->frames = w->commits = w->bytes = w->lat_n = w->lat_sum = w->lat_max = w->in_n = w->in_sum = w->in_max = 0;
 	}
 }
 

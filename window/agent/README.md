@@ -27,7 +27,7 @@ ScreenCaptureKit (the proper streaming API, needs hand-written Objective-C runti
 
 ## Capture modes and arguments (winstream)
 `winstream OWNER|#ID... [sck=display|sck=1|sck=count|sck=displaycount] [fps=N] [host=IP] [port=N] [secs=N]`.
-Default capture is CGWindowListCreateImage (about 5 fps at 1896x1050). `sck=display` is the fast one (58 fps): one ScreenCaptureKit
+Default capture is CGWindowListCreateImage (about 5 fps at 1896x1050). `sck=display` is the fast one (58 fps when little changes, about 20 fps when every pixel changes, measured on the host): one ScreenCaptureKit
 stream of the whole display, cut into windows and popups in the callback. `sck=1` is one stream per window (slow, about 10 fps).
 `sck=count` and `sck=displaycount` only count delivered frames (for measuring). Popups (same process, layer above 0) are streamed
 automatically; closing from the host presses the AXCloseButton.

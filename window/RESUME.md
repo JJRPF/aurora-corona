@@ -68,7 +68,13 @@ Done and pushed, with evidence in window/test/evidence/:
 3. Speed (window/test/evidence/speed-sck.txt). CGWindowListCreateImage: about 5.6 fps at 1896x1050, 160 ms per grab.
    ScreenCaptureKit with one stream per window: only 8.5 to 10 fps, even when not reading pixels (the lock of the pixel buffer
    takes 90 to 130 ms). ScreenCaptureKit with ONE whole-display stream, cropped per window in the callback (`sck=display`):
-   58 fps delivered, 58 fps on the wire for an animated Safari page, delivery 12 ms, input to frame 40 to 75 ms (was 200 to 500).
+   58 fps delivered inside macOS for an animated Safari page, and the HOST confirms it: corona-win received 58.0 and committed 58.0 fps
+   for 60 s (evidence/host-stats-animation-page-60s.txt), delivery 12 ms, input to frame 40 to 75 ms (was 200 to 500).
+   CORRECTION (checked on the Linux side, no fps cap): that is for a page where little changes. A page where EVERY pixel changes
+   (window/test/web/full.html, 1896x1050) reaches only 19.5 fps received and committed on the host, 154 MB/s, delivery 30 to 40 ms
+   (evidence/host-stats-full-change-page-60s.txt). The limit is inside the guest: ScreenCaptureKit delivers about 20 frames/s and the
+   pixel-buffer lock/copy in its callback takes about 50 ms (evidence/guest-perf-full-change-page-60s.txt). The host drops nothing.
+   So: 58 fps for mostly static or small-change content, about 20 fps when the whole window changes.
    Costs: windows must sit unoccluded on the guest screen (each in its own slot, as before), 70 MB/s on loopback at full motion.
    Caveat: the 30 fps goal is met for the animated test page at 941x521 and 1896x1050; a page that changes everywhere is
    bounded by the copy and by the host's wl_shm upload, not measured separately.
