@@ -49,7 +49,7 @@ struct win {
 	int32_t sc;                     /* pixels per point of the content (2 when the guest runs a HiDPI desktop); the tile and the protocol are in points */
 	int nc_on, nc_live, nc_buf, nc_x, nc_y, nc_w, nc_h, nc_sx, nc_sy, nc_sw, nc_sh;   /* no-copy route (plane-client.inc): the guest rectangle, whether a ring buffer is attached now */
 	struct wp_linux_drm_syncobj_surface_v1 *nc_ss;
-	uint64_t pr_t, pr_hash, pr_shows, pr_changed; uint64_t pr_lastchg; uint32_t pr_gap[512]; int pr_gk; uint32_t pr_s[512]; int pr_k;      /* the probe (CORONA_PROBE=1): input -> first changed picture, same definition on both routes */
+	uint64_t pr_t, pr_hash, pr_shows, pr_changed; uint64_t nc_wd, pr_lastchg; uint32_t pr_gap[512]; int pr_gk; uint32_t pr_s[512]; int pr_k;      /* the probe (CORONA_PROBE=1): input -> first changed picture, same definition on both routes */
 	uint8_t *shadow; struct buf bufs[NBUF]; int dirty; int dx0, dy0, dx1, dy1;
 	int focused;
 	int fs;                         /* the compositor has this tile full screen (from the configure states, so a Hyprland full-screen key counts too) */
@@ -76,7 +76,8 @@ static void use(struct win *w) { cur_ci = w->ci; }
 static struct win *find(uint32_t id) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].id == id && wins[i].ci == cur_ci) return &wins[i]; return NULL; }   /* ids are per guest connection */
 static struct win *by_surface(struct wl_surface *s) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].surf == s) return &wins[i]; return NULL; }
 static int probe_on;         /* CORONA_PROBE=1: time from an input event to the first picture that differs from the one before, the same way on the frames route and the no-copy route */
-static void probe_arm(struct win *w) { if (probe_on && w && !w->pr_t) w->pr_t = now_ns(); }
+static void nc_arm(struct win *w);
+static void probe_arm(struct win *w) { nc_arm(w); if (probe_on && w && !w->pr_t) w->pr_t = now_ns(); }
 static void probe_hit(struct win *w) { if (!w->pr_t) return; uint64_t l = now_ns() - w->pr_t; w->pr_t = 0; if (l < 2000000000ull && w->pr_k < 512) { w->pr_s[w->pr_k++] = (uint32_t)(l / 1000); fprintf(stderr, "corona-win: probe-sample id=%u %s %.1f ms\n", w->id, w->nc_live ? "ring" : "frames", l / 1e6); } }
 static int send_all(int fd, const void *p, size_t n) {
 	const char *c = p; while (n) { ssize_t k = write(fd, c, n); if (k <= 0) { if (errno == EINTR) continue; return -1; } c += k; n -= (size_t)k; }

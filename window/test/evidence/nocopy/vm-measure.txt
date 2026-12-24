@@ -1,0 +1,24 @@
+[16:46:34] measure GH-11 2026-12-24, nested Hyprland, probe on; scale 2 3024x1964@120
+[16:46:40] === route: no-copy (new) ===
+  every pixel changing (full.html), 20 s: CPU of one core over 20 s (qemu with Reims window, corona-win, nested Hyprland): 174% 7% 3% 
+    input -> first changed picture: NO SAMPLES
+    ring: pictures that differ per second, median 19.0, max 20.0 (2 s samples: 10)
+    gaps between different pictures (per 2 s): median of p50 66.4 ms, worst p95 123.5 ms, longest of all 142.1 ms (2 s samples: 10)
+  a 300x300 square changing (small.html), 20 s: CPU of one core over 20 s (qemu with Reims window, corona-win, nested Hyprland): 156% 21% 9% 
+    input -> first changed picture: NO SAMPLES
+    ring: pictures that differ per second, median 60.0, max 60.4 (2 s samples: 10)
+    gaps between different pictures (per 2 s): median of p50 16.5 ms, worst p95 31.2 ms, longest of all 53.0 ms (2 s samples: 10)
+  typing in the address bar (24 keys, 450 ms apart): CPU of one core over 22 s (qemu with Reims window, corona-win, nested Hyprland): 159% 6% 3% 
+    input -> first changed picture: n=24  p50 40 ms  p95 103 ms  min 12  max 133
+    ring: pictures that differ per second, median 14.0, max 17.0 (2 s samples: 12)
+    gaps between different pictures (per 2 s): median of p50 71.1 ms, worst p95 155.4 ms, longest of all 306.4 ms (2 s samples: 12)
+  scrolling a text page (15 events, 16 ms apart, 12 bursts): CPU of one core over 23 s (qemu with Reims window, corona-win, nested Hyprland): 79% 3% 1% 
+    input -> first changed picture: n=56  p50 37 ms  p95 129 ms  min 3  max 1939
+    ring: pictures that differ per second, median 4.0, max 6.5 (2 s samples: 10)
+    gaps between different pictures (per 2 s): median of p50 40.5 ms, worst p95 3956.5 ms, longest of all 3956.5 ms (2 s samples: 10)
+    frames route: frames received per second, median 2.4, max 2.4 (2 s samples: 1)
+  steady scrolling (120 wheel events 16 ms apart, 5 times each way): CPU of one core over 23 s (qemu with Reims window, corona-win, nested Hyprland): 167% 10% 4% 
+    input -> first changed picture: n=408  p50 35 ms  p95 98 ms  min 6  max 1926
+    ring: pictures that differ per second, median 21.0, max 25.5 (2 s samples: 11)
+    gaps between different pictures (per 2 s): median of p50 38.3 ms, worst p95 1887.3 ms, longest of all 3535.1 ms (2 s samples: 11)
+    frames route: frames received per second, median 6.5, max 6.5 (2 s samples: 2)

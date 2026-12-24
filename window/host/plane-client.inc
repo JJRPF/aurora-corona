@@ -108,7 +108,7 @@ static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
 		struct npend *pp = 0; for (int i = 0; i < 16; i++) if (!npend[i].active) { pp = &npend[i]; break; }
 		if (!pp) { nc_give_back(s.id, s.release_point); goto out; }          /* too many outstanding: give it back, never hold Reims */
 		memset(pp, 0, sizeof *pp); pp->buf = (int)s.id; pp->release_point = s.release_point; pp->t = now_ns();
-		for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on && wins[i].kind == CW_KIND_TOPLEVEL) { uint64_t pt; if (nc_attach(&wins[i], (int)s.id, s.acquire_point, &pt)) { pp->idx[pp->n] = i; pp->point[pp->n++] = pt;
+		for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on && wins[i].kind == CW_KIND_TOPLEVEL) { uint64_t pt; if (nc_attach(&wins[i], (int)s.id, s.acquire_point, &pt)) { wins[i].nc_wd = 0; pp->idx[pp->n] = i; pp->point[pp->n++] = pt;
 			if (probe_on) { uint64_t hh = nc_crop_hash(&wins[i]); wins[i].pr_shows++; if (hh != wins[i].pr_hash) { wins[i].pr_hash = hh; wins[i].pr_changed++; { uint64_t tn = now_ns(); if (wins[i].pr_lastchg && wins[i].pr_gk < 512) { uint64_t g = (tn - wins[i].pr_lastchg) / 1000; wins[i].pr_gap[wins[i].pr_gk++] = g > 0xffffffffu ? 0xffffffffu : (uint32_t)g; } wins[i].pr_lastchg = tn; } probe_hit(&wins[i]); } } } }
 		if (!pp->n) { nc_give_back(s.id, s.release_point); goto out; }
 		pp->active = 1; nc_shows++; nc_ready();
@@ -127,9 +127,13 @@ static void nc_read(void) {
 /* CORONA_NOCOPY_OFFFILE: while this file exists the route is off (Reims is disconnected, every window gets frames); delete it and the route comes back.
  * For comparing the two routes in one session without restarting anything. */
 static int nc_forced_off(void) { const char *f = getenv("CORONA_NOCOPY_OFFFILE"); return f && *f && access(f, F_OK) == 0; }
+/* the watchdog: input went to a window on the ring and no picture came in 1.5 s: the route may have stopped (or the picture is still): that window goes back to frames at once, which are never stale */
+static void nc_arm(struct win *w) { if (w && w->nc_on && !w->nc_wd) w->nc_wd = now_ns() + 1500000000ull; }
+static void nc_watchdog(void) { uint64_t t = now_ns(); for (int i = 0; i < MAXWIN; i++) { struct win *w = &wins[i]; if (w->used && w->nc_on && w->nc_wd && t > w->nc_wd) { w->nc_wd = 0; fprintf(stderr, "corona-win: id=%u: no picture from the ring 1.5 s after input: back to frames\n", w->id); nc_tell_off(w, 3); nc_leave(w); } } }
 static void nc_tick(void) {        /* connect (again) to Reims; the hello lists the formats this compositor takes */
 	if (!nc_on_env) return;
 	if (nc_forced_off()) { if (nc_fd >= 0) nc_drop("route switched off"); return; }
+	nc_watchdog();
 	uint64_t t = now_ns();
 	if (nc_fd < 0 && t - nc_last_try > 200000000ull) { nc_last_try = t;
 		int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0); struct sockaddr_un sa = { .sun_family = AF_UNIX }; strncpy(sa.sun_path, nc_path, sizeof sa.sun_path - 1);
