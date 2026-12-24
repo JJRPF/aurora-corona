@@ -1,0 +1,27 @@
+# Resume file for GH-7 (written before the GH-5 kernel reboots; /tmp is cleared by a reboot)
+
+State when written:
+- PR #6 (GH-4) is open and not merged, results in tests/reims/NOTES.md. The VM `macos` (macOS 27.2.1, local account
+  `testtesttest`, password in ~/.local/opt/reims/secret/guest-password, mode 600) is stopped. Never leave it running.
+- This branch (GH-7-OneWindow) was cut from GH-4-ReimsOnAurora and has its scripts (merge GH-4 into it again if GH-4 moved).
+- Issue #7 has the plan, prior art (WSML, x86-64 only, no licence: facts only, no code), and a question for the user.
+
+Tools (the shell loses its environment on reboot):
+- reims-ctl: `ls ~/.local/opt/reims/pkg/*/bin/reims-ctl`; start with `reims-ctl start macos --headless`.
+- Guest over SSH on 127.0.0.1:2222, user testtesttest, password from the file via SSH_ASKPASS (see the `g()` function in
+  scripts/reims-load-test.sh). Guest shutdown: `sudo -S shutdown -h now` over SSH, then `reims-ctl stop macos`.
+- Pointer and keyboard: scripts/vmin.py <qmp.sock> click|drag|key|type|shot; screenshots: `shot FILE.png`.
+  The login window needs the password typed (click 960 940, type @file, Return).
+- Host test web server for the guest: scripts/reims-report-server.py LOG ROOT (guest reaches it as 10.0.2.2:8099).
+- Before every VM start: `free -g` >= 10 GB available, no fio or benchmark running. 8 GB and 4 CPUs.
+- Passwordless sudo is allowed, narrowly, and every use is listed in the report. No reboot by me.
+
+Step 3 order (Endgame comment on #1): (1) one window, read-only; (2) input and focus; (3) resizing from Hyprland;
+(4) popups and menus. Public macOS APIs only (CGWindowList, ScreenCaptureKit, Accessibility), no Apple code,
+no decompiled listings. In this test VM only: grant Screen Recording and Accessibility; keep SIP on. Test in a nested or
+headless Hyprland (never the real session; never touch its lock) with the user's Omarchy tiling settings.
+No Command Line Tools in the guest (no compiler): a guest agent must be JXA/AppleScript/shell or a binary built
+elsewhere without Apple SDK files; check what is possible first.
+
+Open items from GH-4 worth a look when there is time: WebGL page starves beside a compute job (NOTES.md round 2).
+Do not merge anything. Nothing is posted in other people's repositories.
