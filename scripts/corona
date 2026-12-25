@@ -1,8 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # corona: run a macOS app from the guest VM as tiles in the current Wayland session.
-#   corona open APP [--file GUESTPATH] [--clipboard] [fps=N]   start what is needed (VM, helper, tunnel, host client), open APP, show its windows as tiles;
-#                             returns when the last window of APP is closed (or on Ctrl-C). New windows of APP become new tiles.
+#   corona open APP [--fg] [--file GUESTPATH] [--clipboard] [fps=N]   start what is needed (VM, helper, tunnel, host client), open APP, show its windows as tiles;
+#                             detaches once APP is on screen (use --fg to stay attached until the last window is closed or Ctrl-C). New windows of APP become new tiles.
 #   corona open APP nocopy=on    the same, with the pixels of the macOS windows shown without a copy (GH-11, opt in, off by default): see window/README.md.
 #                             It runs the changed Reims (the VM "macos-nocopy", a copy of the macOS disk) instead of the installed one (the VM "macos"),
 #                             stops the other VM first (one macOS VM at a time), and keeps Reims' own window on a hidden workspace.
@@ -12,7 +12,7 @@
 # The helper lives at /private/tmp/winstream because the Screen Recording and Accessibility grants of the test VM are for that path.
 # --clipboard shares plain text both ways between the Linux and the macOS clipboard (off unless asked for; the text is never logged).
 # What it starts it also stops (by pid). The VM is left running unless `corona stop`.
-here=$(cd "$(dirname "$0")" && pwd); root=$here/..; GS=${CORONA_GUEST_SH:-$here/guest.sh}; V="python3 -I $here/vmin.py"
+here=$(cd "$(dirname "$0")" && pwd); root=$here/..; self=$here/$(basename "$0"); [ -x "$self" ] || self=$here/corona; GS=${CORONA_GUEST_SH:-$here/guest.sh}; V="python3 -I $here/vmin.py"
 PORT=${CORONA_PORT:-7077}; S=${CORONA_STATE_DIR:-$HOME/.cache/corona}; mkdir -p "$S"
 REIMS=${REIMS_CTL:-$(ls $HOME/.local/opt/reims/pkg/*/bin/reims-ctl 2>/dev/null | tail -1)}
 VM=macos; NCVM=macos-nocopy; NCPORT=2223        # the VM in use: macos (installed Reims) or, with nocopy=on, its copy run with the changed Reims
@@ -121,45 +121,86 @@ if m:
     print("%dx%d@%d" % (round(m["width"] / s), round(m["height"] / s) + 30, k))      # +30: the guest menu bar takes the top 30 points, so a window as tall as the tile fits' 2>/dev/null)
   fi
 }
+# Close all inherited FDs above stderr in a detached child so subshells/SSH/flock never hang waiting on pipes or locks.
+close_extra_fds() {
+  local fd
+  for fd in /proc/$BASHPID/fd/*; do
+    fd=${fd##*/}
+    case "$fd" in
+      0|1|2) ;;
+      *) [ "$fd" -gt 2 ] 2>/dev/null && eval "exec ${fd}>&-" 2>/dev/null || true ;;
+    esac
+  done
+}
+
+# Shared session teardown (idempotent; teardown order: corona.agent -> corona-win -> tunnel)
+session_cleanup() {
+  [ "${done_clean:-0}" = 1 ] && return; done_clean=1
+  trap '' USR1 INT TERM; trap - EXIT
+  local still_mine=0
+  if [ "${own_session:-0}" = 1 ] && { [ ! -f "$S/open.pid" ] || [ "$(cat "$S/open.pid" 2>/dev/null)" = "$$" ]; }; then still_mine=1; fi
+  if [ "${agent_started:-0}" = 1 ] && [ "$still_mine" = 1 ]; then
+    timeout -k 3 15 "$GS" ssh 'launchctl kill TERM gui/$(id -u)/corona.agent >/dev/null 2>&1 || true; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do launchctl print gui/$(id -u)/corona.agent 2>/dev/null | grep -q "state = running" || break; sleep 0.2; done; true' </dev/null >/dev/null 2>&1 9>&-
+  fi
+  if [ -n "${win_pid:-}" ]; then
+    kill -- -"$win_pid" 2>/dev/null || kill "$win_pid" 2>/dev/null || true
+    for i in $(seq 20); do pid_alive "$win_pid" || break; sleep 0.1; done
+    pid_alive "$win_pid" && { kill -KILL -- -"$win_pid" 2>/dev/null || kill -KILL "$win_pid" 2>/dev/null || true; }
+    [ "$(cat "$S/win.pid" 2>/dev/null)" = "$win_pid" ] && rm -f "$S/win.pid"
+  fi
+  if [ -n "${tun_pid:-}" ]; then
+    kill -- -"$tun_pid" 2>/dev/null || kill "$tun_pid" 2>/dev/null || true
+    for i in $(seq 20); do pid_alive "$tun_pid" || break; sleep 0.1; done
+    pid_alive "$tun_pid" && { kill -KILL -- -"$tun_pid" 2>/dev/null || kill -KILL "$tun_pid" 2>/dev/null || true; }
+    [ "$(cat "$S/tunnel.pid" 2>/dev/null)" = "$tun_pid" ] && rm -f "$S/tunnel.pid"
+  fi
+  kill $(jobs -p) 2>/dev/null || true
+  [ -n "${poll_tmp:-}" ] && rm -f "$poll_tmp"
+  if [ "$still_mine" = 1 ]; then
+    rm -f "$S/open.pid"
+    if [ "${switched:-0}" = 0 ]; then
+      local cvm; cvm=$(active_vm)
+      if [ -n "$cvm" ]; then state_write none "" "$cvm" "$(detect_speed "$cvm")" 0 ""
+      else rm -f "$STATE_FILE"; fi
+    fi
+  fi
+  lock_release; true
+}
+
+watch_loop() {
+  while Gs "launchctl print gui/\$(id -u)/corona.agent 2>/dev/null | grep -q 'state = running'" 2>/dev/null; do
+    if [ -n "${win_pid:-}" ] && ! pid_alive "$win_pid"; then break; fi
+    nap 2
+  done
+  if Gs "grep -q 'every streamed window is gone' ~/$D/agent.log" 2>/dev/null; then say "the last window of $app is closed"; rc=0
+  else say "ERROR: the helper stopped before the last window was closed"; rc=1; Gs "tail -n 8 ~/$D/agent.log" 2>/dev/null | sed 's/^/  /' >&2; fi
+  exit $rc
+}
+
+cmd_watch() {
+  app=$1; VM=$2; speed=$3; win_pid=$4; tun_pid=$5; ready=$6
+  export CORONA_SSH_PORT=$(vm_ssh_port "$VM")
+  agent_started=1; done_clean=0; switched=0; own_session=1; poll_tmp=
+  trap 'switched=1; say "switched to another command"; session_cleanup; exit 0' USR1
+  trap 'session_cleanup; exit 0' INT TERM
+  trap session_cleanup EXIT
+  echo $$ > "$S/open.pid"
+  state_write app "$app" "$VM" "$speed" 0 "$$"
+  if [ -n "$ready" ]; then
+    echo $$ > "$ready.tmp" && mv -f "$ready.tmp" "$ready"
+  fi
+  say "watching $app (pid=$$, vm=$VM, win=${win_pid:-none}, tunnel=${tun_pid:-none})"
+  watch_loop
+}
+
 cmd_open() {
-  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--clipboard] [fps=N] [scale=1|2] [bar=auto|always|off]"; exit 2; }
+  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--fg] [--clipboard] [fps=N] [scale=1|2] [bar=auto|always|off]"; exit 2; }
   [ -n "$WAYLAND_DISPLAY" ] || { say "no WAYLAND_DISPLAY: run it inside the Wayland session whose tiles you want"; exit 1; }
   win_pid=; tun_pid=; agent_started=0; done_clean=0; switched=0; own_session=0; poll_tmp=
-  cleanup() {          # idempotent; stops only what this run started (teardown order: corona.agent -> corona-win -> tunnel)
-    [ $done_clean = 1 ] && return; done_clean=1; trap - EXIT INT TERM USR1
-    local still_mine=0
-    if [ "$own_session" = 1 ] && { [ ! -f "$S/open.pid" ] || [ "$(cat "$S/open.pid" 2>/dev/null)" = "$$" ]; }; then still_mine=1; fi
-    if [ "$agent_started" = 1 ] && [ "$still_mine" = 1 ]; then
-      timeout -k 3 15 "$GS" ssh 'launchctl kill TERM gui/$(id -u)/corona.agent >/dev/null 2>&1 || true; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do launchctl print gui/$(id -u)/corona.agent 2>/dev/null | grep -q "state = running" || break; sleep 0.2; done; true' </dev/null >/dev/null 2>&1 9>&-
-    fi
-    if [ -n "$win_pid" ]; then
-      kill "$win_pid" 2>/dev/null || true
-      for i in $(seq 20); do kill -0 "$win_pid" 2>/dev/null || break; sleep 0.1; done
-      kill -0 "$win_pid" 2>/dev/null && kill -KILL "$win_pid" 2>/dev/null || true
-      [ "$(cat "$S/win.pid" 2>/dev/null)" = "$win_pid" ] && rm -f "$S/win.pid"
-    fi
-    if [ -n "$tun_pid" ]; then
-      kill -- -"$tun_pid" 2>/dev/null || kill "$tun_pid" 2>/dev/null || true
-      for i in $(seq 20); do kill -0 "$tun_pid" 2>/dev/null || break; sleep 0.1; done
-      kill -0 "$tun_pid" 2>/dev/null && { kill -KILL -- -"$tun_pid" 2>/dev/null || kill -KILL "$tun_pid" 2>/dev/null || true; }
-      [ "$(cat "$S/tunnel.pid" 2>/dev/null)" = "$tun_pid" ] && rm -f "$S/tunnel.pid"
-    fi
-    kill $(jobs -p) 2>/dev/null || true
-    [ -n "$poll_tmp" ] && rm -f "$poll_tmp"
-    if [ "$still_mine" = 1 ]; then
-      rm -f "$S/open.pid"
-      if [ "$switched" = 0 ]; then
-        local cvm; cvm=$(active_vm)
-        if [ -n "$cvm" ]; then state_write none "" "$cvm" "$(detect_speed "$cvm")" 0 ""
-        else rm -f "$STATE_FILE"; fi
-      fi
-    fi
-    lock_release; true
-  }
-  trap 'switched=1; say "switched to another command"; cleanup; exit 0' USR1
-  trap 'cleanup; exit 130' INT TERM; trap cleanup EXIT
-  fps=60; clip=0; file=; scale=; nocopy=0; fast=0; nocopy_set=0; bar=${CORONA_BAR:-auto}
-  while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;; nocopy=fast) nocopy=1; fast=1; nocopy_set=1;; nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;; nocopy=*) say "nocopy must be on, fast or off"; exit 2;; fps=*) fps=${1#fps=};; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; bar=*) bar=${1#bar=};; esac; shift; done
+  trap 'switched=1; say "switched to another command"; session_cleanup; exit 0' USR1
+  trap 'session_cleanup; exit 130' INT TERM; trap session_cleanup EXIT
+  fps=60; clip=0; fg=0; file=; scale=; nocopy=0; fast=0; nocopy_set=0; bar=${CORONA_BAR:-auto}
+  while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;; nocopy=fast) nocopy=1; fast=1; nocopy_set=1;; nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;; nocopy=*) say "nocopy must be on, fast or off"; exit 2;; fps=*) fps=${1#fps=};; --fg|--foreground) fg=1;; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; bar=*) bar=${1#bar=};; esac; shift; done
   case $bar in auto|always|off) ;; *) say "bar must be auto, always or off"; exit 1;; esac
   case $scale in ""|1|2|3) ;; *) say "scale must be 1 or 2"; exit 1;; esac; display_arg
   lock_acquire
@@ -182,21 +223,22 @@ cmd_open() {
   reims_moved=0; desktop_window=0
   if [ $nocopy = 1 ] || reims_is_visible; then hide_reims; fi
   ensure_vm
+  pin_vm_pcores "$VM"
   state_write app "$app" "$VM" "$speed" 0 "$$"
   guest_single_window_prefs
   if ! ss -ltn 2>/dev/null | grep -q ":$PORT "; then
     cwin=${CORONA_WIN_BIN:-$root/window/host/corona-win}
     [ -x "$cwin" ] || make -C "$root/window/host" >/dev/null || exit 1
-    CORONA_NOCOPY_OFFFILE=$S/nocopy.off CORONA_NOCOPY_SOCK=$([ $nocopy = 1 ] && echo "$NCSOCK") CORONA_BAR=$bar CORONA_CLIPBOARD=$clip "$cwin" "$PORT" >"$S/win.log" 2>&1 9>&- & win_pid=$!; echo "$win_pid" > "$S/win.pid"
-    for i in $(seq 30); do ss -ltn 2>/dev/null | grep -q ":$PORT " && break; kill -0 "$win_pid" 2>/dev/null || break; nap 0.1; done
-    kill -0 "$win_pid" 2>/dev/null || { say "the host client did not start: $(tail -n 3 "$S/win.log")"; exit 1; }
+    ( close_extra_fds; exec setsid env CORONA_NOCOPY_OFFFILE="$S/nocopy.off" CORONA_NOCOPY_SOCK="$( [ $nocopy = 1 ] && echo "$NCSOCK" )" CORONA_BAR="$bar" CORONA_CLIPBOARD="$clip" "$cwin" "$PORT" ) </dev/null >"$S/win.log" 2>&1 & win_pid=$!; echo "$win_pid" > "$S/win.pid"
+    for i in $(seq 30); do ss -ltn 2>/dev/null | grep -q ":$PORT " && break; pid_alive "$win_pid" || break; nap 0.1; done
+    pid_alive "$win_pid" || { say "the host client did not start: $(tail -n 3 "$S/win.log")"; exit 1; }
   fi
-  if ! pgrep -F "$S/tunnel.pid" >/dev/null 2>&1; then
-    setsid "$GS" tunnel "$PORT" >"$S/tunnel.log" 2>&1 9>&- & tun_pid=$!; echo "$tun_pid" > "$S/tunnel.pid"
+  if ! [ -f "$S/tunnel.pid" ] || ! pid_alive "$(cat "$S/tunnel.pid" 2>/dev/null)"; then
+    ( close_extra_fds; exec setsid "$GS" tunnel "$PORT" ) </dev/null >"$S/tunnel.log" 2>&1 & tun_pid=$!; echo "$tun_pid" > "$S/tunnel.pid"
   fi
   ensure_helper
   if [ -n "$tun_pid" ]; then
-    kill -0 "$tun_pid" 2>/dev/null || { say "the tunnel did not start: $(tail -n 3 "$S/tunnel.log")"; exit 1; }
+    pid_alive "$tun_pid" || { say "the tunnel did not start: $(tail -n 3 "$S/tunnel.log")"; exit 1; }
   fi
   # The guest display's mode list changes while the guest logs in or when Reims' window moves back from desktop mode:
   # a mode taken before that is dropped later (NOCOPY.md 17.8). When the VM was already running in single-window mode
@@ -326,18 +368,39 @@ cmd_open() {
     [ -s "$S/tunnel.log" ] && { say "host tunnel.log tail:"; tail -n 5 "$S/tunnel.log" 2>/dev/null | sed 's/^/  /' >&2; }
     exit 1
   fi
-  state_write app "$app" "$VM" "$speed" 0 "$$"
+  if [ "$fg" = 1 ]; then
+    state_write app "$app" "$VM" "$speed" 0 "$$"
+    lock_release
+    say "$app is on the screen"
+    watch_loop
+  fi
+  local ready=$S/watch.ready.$$ watch_bg watch_pid=
+  rm -f "$ready" "$ready.tmp"
+  ( close_extra_fds; exec setsid "$self" _watch "$app" "$VM" "$speed" "${win_pid:-}" "${tun_pid:-}" "$ready" ) </dev/null >"$S/open.log" 2>&1 &
+  watch_bg=$!
+  for i in $(seq 100); do
+    if [ -s "$ready" ]; then watch_pid=$(cat "$ready" 2>/dev/null); break; fi
+    pid_alive "$watch_bg" || break
+    nap 0.05
+  done
+  rm -f "$ready" "$ready.tmp"
+  if [ -z "$watch_pid" ] || ! pid_alive "$watch_pid"; then
+    kill "$watch_bg" 2>/dev/null || true
+    echo $$ > "$S/open.pid"
+    say "ERROR: background watcher did not start: $(tail -n 5 "$S/open.log" 2>/dev/null)"
+    exit 1
+  fi
+  own_session=0; win_pid=; tun_pid=; agent_started=0; done_clean=1
   lock_release
+  trap - EXIT INT TERM USR1
   say "$app is on the screen"
-  while Gs "launchctl print gui/\$(id -u)/corona.agent 2>/dev/null | grep -q 'state = running'" 2>/dev/null; do nap 2; done
-  if Gs "grep -q 'every streamed window is gone' ~/$D/agent.log" 2>/dev/null; then say "the last window of $app is closed"; rc=0
-  else say "ERROR: the helper stopped before the last window was closed"; rc=1; Gs "tail -n 8 ~/$D/agent.log" 2>/dev/null | sed 's/^/  /' >&2; fi
-  exit $rc
+  exit 0
 }
 case $1 in
   open) shift; cmd_open "$@";;
+  _watch) shift; cmd_watch "$@";;
   desktop) shift; cmd_desktop "$@";;
   status) shift; cmd_status "$@";;
   stop) cmd_stop;;
-  *) echo "usage: corona open APP [fps=N] [nocopy=on|fast|off] | desktop [--fullscreen] [nocopy=fast|on|off] | status [--json] | stop"; exit 2;;
+  *) echo "usage: corona open APP [--fg] [fps=N] [nocopy=on|fast|off] | desktop [--fullscreen] [nocopy=fast|on|off] | status [--json] | stop"; exit 2;;
 esac

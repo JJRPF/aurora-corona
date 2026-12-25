@@ -47,14 +47,22 @@ for c in json.load(sys.stdin):
 }
 proc_audit() {
     local tag=$1
-    local cw tun ag
+    local cw tun wt ag
     cw=$(pgrep -fc "corona-win" 2>/dev/null || echo 0)
     tun=$(pgrep -fc "guest\.sh tunnel" 2>/dev/null || echo 0)
+    wt=$(pgrep -fc "corona _watch" 2>/dev/null || echo 0)
     ag=$(gssh 'pgrep -fc "/private/tmp/winstream" 2>/dev/null || echo 0')
-    say "procs [$tag]: corona-win=$cw tunnel=$tun guest_winstream=${ag:-?}"
+    say "procs [$tag]: corona-win=$cw tunnel=$tun watcher=$wt guest_winstream=${ag:-?}"
 }
 
 fails=0
+pid_alive() {
+    local p=$1 st
+    [ -n "$p" ] && kill -0 "$p" 2>/dev/null || return 1
+    st=$(awk '/^State:/{print $2; exit}' "/proc/$p/status" 2>/dev/null)
+    [ -n "$st" ] && [ "$st" != "Z" ] && [ "$st" != "X" ]
+}
+
 check() {
     local name=$1; shift
     if eval "$@"; then
@@ -103,6 +111,7 @@ PY
     gssh 'cat ~/.corona/agent.log 2>/dev/null || true' > "$OUT/diag-${tag}-agent.log" 2>&1 || true
     gssh 'launchctl print gui/$(id -u)/corona.agent 2>&1 || true' > "$OUT/diag-${tag}-launchctl.txt" 2>&1 || true
     gssh 'ps aux | grep -E "winstream|Safari|Notes" | grep -v grep || true' > "$OUT/diag-${tag}-guest-ps.txt" 2>&1 || true
+    [ -f "$HOME/.cache/corona/open.log" ] && cp "$HOME/.cache/corona/open.log" "$OUT/diag-${tag}-open.log" 2>/dev/null || true
     [ -f "$HOME/.cache/corona/win.log" ] && cp "$HOME/.cache/corona/win.log" "$OUT/diag-${tag}-win.log" 2>/dev/null || true
     [ -f "$HOME/.cache/corona/tunnel.log" ] && cp "$HOME/.cache/corona/tunnel.log" "$OUT/diag-${tag}-tunnel.log" 2>/dev/null || true
     say "  launchctl summary: $(grep -E 'state = (running|not running|waiting|spawn)|last exit|last terminating|reason =' "$OUT/diag-${tag}-launchctl.txt" 2>/dev/null | head -4 | tr '\n' '; ')"
@@ -199,26 +208,24 @@ launch_open() {
     local log="$OUT/open-${tag}.log"
     : > "$log"
     local t0; t0=$(now_s)
-    env -u M2V_NO_FEEDBACK_LOOP -u M2V_LOCAL_READ -u CORONA_AGENT_ARGS -u CORONA_NOCOPY_QEMU \
+    timeout 200 env -u M2V_NO_FEEDBACK_LOOP -u M2V_LOCAL_READ -u CORONA_AGENT_ARGS -u CORONA_NOCOPY_QEMU \
         CORONA_SSH_OPTS="-F /dev/null" \
-        "$CORONA" open "$app" "$@" >"$log" 2>&1 </dev/null &
-    echo $! > "$SP/${tag}.pid"
-    local ok=0
-    for _ in $(seq 800); do  # 200 s: the first open boots the VM
-        if grep -q "is on the screen" "$log" 2>/dev/null; then ok=1; break; fi
-        if grep -q "not starting\|ERROR:" "$log" 2>/dev/null; then break; fi
-        if ! kill -0 "$(cat "$SP/${tag}.pid")" 2>/dev/null; then break; fi
-        sleep 0.25
-    done
+        "$CORONA" open "$app" "$@" >"$log" 2>&1 </dev/null
+    local rc=$?
     local t1; t1=$(now_s)
     SWITCH_DT=$(dt_s "$t0" "$t1")
-    if [ "$ok" != 1 ]; then
-        say "ERROR: corona open $app ($tag) failed in $SWITCH_DT:"
+    local owner_pid=""
+    if [ -f "$HOME/.cache/corona/state.json" ]; then
+        owner_pid=$(jget owner_pid < "$HOME/.cache/corona/state.json" 2>/dev/null || true)
+    fi
+    if [ "$rc" != 0 ] || ! grep -q "is on the screen" "$log" 2>/dev/null || [ -z "$owner_pid" ] || [ "$owner_pid" = "null" ] || ! pid_alive "$owner_pid"; then
+        say "ERROR: corona open $app ($tag) failed (rc=$rc, owner_pid=${owner_pid:-none}) in $SWITCH_DT:"
         tail -n 20 "$log" | sed 's/^/  /'
         diag_dumped=1
         dump_diag "$tag"
         return 1
     fi
+    echo "$owner_pid" > "$SP/${tag}.pid"
     return 0
 }
 
@@ -244,7 +251,23 @@ launch_open open1 Safari nocopy=fast || exit 1
 say "TIMING cold Safari open: $SWITCH_DT"
 sleep 2
 QPID1=$(qemu_pid)
-say "QEMU pid=$QPID1"
+say "QEMU pid=$QPID1 (affinity: $(taskset -cp "$QPID1" 2>/dev/null || echo unavailable))"
+want_pcores=$(bash -c 'S="$1"; . "$2/scripts/corona-mode.sh"; detect_pcores' _ "$HOME/.cache/corona" "$ROOT")
+if [ -n "$want_pcores" ] && command -v taskset >/dev/null 2>&1; then
+    actual_aff=$(python3 -c '
+import subprocess, sys
+out = subprocess.check_output(["taskset", "-cp", sys.argv[1]], text=True).strip().split(":")[-1].strip()
+cpus = []
+for part in out.split(","):
+    if "-" in part:
+        a, b = map(int, part.split("-"))
+        cpus.extend(range(a, b + 1))
+    elif part.isdigit():
+        cpus.append(int(part))
+print(",".join(str(c) for c in sorted(cpus)))
+' "$QPID1" 2>/dev/null)
+    check "QEMU pinned to host P-cores ($want_pcores)" '[ "$actual_aff" = "$want_pcores" ]'
+fi
 say "reims: $(reims_summary)"
 say "tiles: $(tiles_summary)"
 say "guest display: $(gdisp)"
@@ -286,7 +309,7 @@ say "tiles: $(tiles_summary)"
 grim -s 0.5 -o HEADLESS-1 "$OUT/02-notes.png"
 check "VM NOT restarted for Notes (same QEMU pid)" '[ -n "$QPID1" ] && [ "$QPID1" = "$QPID2" ]'
 check "Notes status app=Notes speed=fast" '[ "$(echo "$st2" | jget mode)" = "app" ] && [ "$(echo "$st2" | jget app)" = "Notes" ] && [ "$(echo "$st2" | jget speed)" = "fast" ]'
-check "old Safari open1 exited cleanly" '! kill -0 "$(cat "$SP/open1.pid")" 2>/dev/null'
+check "old Safari open1 exited cleanly" '! pid_alive "$(cat "$SP/open1.pid")"'
 proc_audit "notes"
 
 say "=== 3. Switch from Notes to full macOS desktop ==="
@@ -308,7 +331,7 @@ say "Dock autohide (desktop): $dock_desk"
 grim -s 0.5 -o HEADLESS-1 "$OUT/03-desktop-tiled.png"
 check "corona desktop exited 0" '[ "$rc_d" = "0" ]'
 check "VM NOT restarted for desktop" '[ "$QPID1" = "$QPID3" ]'
-check "old Notes open2 exited cleanly" '! kill -0 "$(cat "$SP/open2.pid")" 2>/dev/null'
+check "old Notes open2 exited cleanly" '! pid_alive "$(cat "$SP/open2.pid")"'
 check "desktop status mode=desktop fullscreen=false" '[ "$(echo "$st3" | jget mode)" = "desktop" ] && [ "$(echo "$st3" | jget fullscreen)" = "false" ]'
 check "Dock autohide restored to 0 in desktop mode" '[ "$dock_desk" = "0" ]'
 proc_audit "desktop-tiled"
@@ -398,7 +421,7 @@ say "TIMING corona stop: $(dt_s "$t0" "$t1") (rc=$rc_stop)"
 st5=$("$CORONA" status --json)
 say "status --json after stop: $st5"
 check "corona stop succeeded and status is stopped" '[ "$rc_stop" = "0" ] && [ "$(echo "$st5" | jget vm_state)" = "stopped" ] && [ "$(echo "$st5" | jget mode)" = "none" ]'
-check "no corona-win or tunnel processes left" '! pgrep -f "corona-win|guest\.sh tunnel" >/dev/null 2>&1'
+check "no corona-win, tunnel, or watcher processes left" '! pgrep -f "corona-win|guest\.sh tunnel|corona _watch" >/dev/null 2>&1'
 check "no QEMU macos-nocopy left" '[ -z "$(qemu_pid)" ]'
 
 say "=== SUMMARY: $fails failures (artifacts in $OUT) ==="

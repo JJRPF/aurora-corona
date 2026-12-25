@@ -37,23 +37,84 @@ except Exception:
 }
 
 state_write() {
-  # state_write MODE APP VMNAME SPEED FULLSCREEN [PID]
+  # state_write MODE APP VMNAME SPEED FULLSCREEN [OWNER_PID]
   local tmp=$STATE_FILE.tmp.$$
   python3 -c '
 import json, sys
 mode, app, vm, speed, fs, pid = sys.argv[1:7]
+p = int(pid) if pid.isdigit() else None
 d = {
     "mode": mode or "none",
     "app": app or None,
     "vm": vm or None,
     "speed": speed or None,
     "fullscreen": fs in ("1", "true", "True"),
-    "pid": int(pid) if pid.isdigit() else None,
+    "owner_pid": p,
+    "pid": p,
 }
 with open(sys.argv[7], "w") as f:
     json.dump(d, f)
     f.write("\n")
 ' "$1" "$2" "$3" "$4" "${5:-0}" "${6:-}" "$tmp" 2>/dev/null && mv -f "$tmp" "$STATE_FILE" || rm -f "$tmp"
+}
+
+# ---- Portable P-core detection & QEMU pinning ----
+# Prints a comma-separated list of the highest-capacity online CPUs (e.g. "4,5,6,7,8,9")
+# when distinct capacity tiers exist; prints nothing on symmetric or non-capacity systems.
+detect_pcores() {
+  local sysfs=${1:-${CORONA_CPU_SYSFS:-/sys/devices/system/cpu}}
+  local d cpu cap max=0 min=0 count=0
+  local -a cpus=() caps=()
+  for d in "$sysfs"/cpu[0-9]*; do
+    [ -f "$d/cpu_capacity" ] || continue
+    cpu=${d##*/cpu}
+    case "$cpu" in ''|*[!0-9]*) continue;; esac
+    if [ -f "$d/online" ] && [ "$(cat "$d/online" 2>/dev/null)" = "0" ]; then continue; fi
+    cap=$(cat "$d/cpu_capacity" 2>/dev/null)
+    case "$cap" in ''|*[!0-9]*) continue;; esac
+    [ "$cap" -gt 0 ] || continue
+    cpus+=("$cpu")
+    caps+=("$cap")
+    if [ "$count" = 0 ]; then
+      max=$cap; min=$cap
+    else
+      [ "$cap" -gt "$max" ] && max=$cap
+      [ "$cap" -lt "$min" ] && min=$cap
+    fi
+    count=$((count + 1))
+  done
+  [ "$count" -ge 2 ] && [ "$max" -gt "$min" ] || return 0
+  local i out=""
+  for i in "${!cpus[@]}"; do
+    [ "${caps[$i]}" = "$max" ] && out+="${cpus[$i]}"$'\n'
+  done
+  printf '%s' "$out" | sort -n | paste -sd, -
+}
+
+vm_qemu_pid() {
+  local v=${1:-$VM} p qdir
+  qdir=$(dirname "${QMP:-$HOME/.local/share/reims-ctl/vms/$v/qmp.sock}")
+  if [ -s "$qdir/qemu.pid" ]; then
+    p=$(cat "$qdir/qemu.pid" 2>/dev/null)
+    case "$p" in ''|*[!0-9]*) p=;; esac
+    if [ -n "$p" ] && pid_alive "$p"; then echo "$p"; return 0; fi
+  fi
+  p=$(pgrep -f "qemu-system-aarch64.*/$v(/|[[:space:]]|$)" 2>/dev/null | head -1)
+  [ -n "$p" ] || p=$(pgrep -f "qemu-system-aarch64.*$v" 2>/dev/null | head -1)
+  [ -n "$p" ] && echo "$p"
+}
+
+pin_vm_pcores() {
+  local v=${1:-$VM} pcores qp
+  command -v taskset >/dev/null 2>&1 || return 0
+  pcores=$(detect_pcores)
+  [ -n "$pcores" ] || return 0
+  qp=$(vm_qemu_pid "$v")
+  [ -n "$qp" ] || return 0
+  if taskset -apc "$pcores" "$qp" >/dev/null 2>&1; then
+    say "pinned VM $v (pid $qp) to P-cores $pcores"
+  fi
+  return 0
 }
 
 active_vm() {
@@ -287,25 +348,32 @@ true
 ' </dev/null >/dev/null 2>&1 9>&-
 }
 
+pid_alive() {
+  local p=$1 st
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null || return 1
+  st=$(awk '/^State:/{print $2; exit}' "/proc/$p/status" 2>/dev/null)
+  [ -n "$st" ] && [ "$st" != "Z" ] && [ "$st" != "X" ]
+}
+
 pid_is_corona() {
   local p=$1
-  [ -n "$p" ] && kill -0 "$p" 2>/dev/null && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q "corona"
+  pid_alive "$p" && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q "corona"
 }
 
 stop_local_client_and_tunnel() {
   local wp tp i
   wp=$(cat "$S/win.pid" 2>/dev/null)
-  if [ -n "$wp" ] && kill -0 "$wp" 2>/dev/null; then
-    kill "$wp" 2>/dev/null || true
-    for i in $(seq 20); do kill -0 "$wp" 2>/dev/null || break; nap 0.1; done
-    kill -0 "$wp" 2>/dev/null && kill -KILL "$wp" 2>/dev/null || true
+  if pid_alive "$wp"; then
+    kill -- -"$wp" 2>/dev/null || kill "$wp" 2>/dev/null || true
+    for i in $(seq 20); do pid_alive "$wp" || break; nap 0.1; done
+    pid_alive "$wp" && { kill -KILL -- -"$wp" 2>/dev/null || kill -KILL "$wp" 2>/dev/null || true; }
   fi
   rm -f "$S/win.pid"
   tp=$(cat "$S/tunnel.pid" 2>/dev/null)
-  if [ -n "$tp" ] && kill -0 "$tp" 2>/dev/null; then
+  if pid_alive "$tp"; then
     kill -- -"$tp" 2>/dev/null || kill "$tp" 2>/dev/null || true
-    for i in $(seq 20); do kill -0 "$tp" 2>/dev/null || break; nap 0.1; done
-    kill -0 "$tp" 2>/dev/null && { kill -KILL -- -"$tp" 2>/dev/null || kill -KILL "$tp" 2>/dev/null || true; }
+    for i in $(seq 20); do pid_alive "$tp" || break; nap 0.1; done
+    pid_alive "$tp" && { kill -KILL -- -"$tp" 2>/dev/null || kill -KILL "$tp" 2>/dev/null || true; }
   fi
   rm -f "$S/tunnel.pid"
 }
@@ -313,17 +381,18 @@ stop_local_client_and_tunnel() {
 stop_session() {
   local clean_handoff=0 old_pid i cur_vm
   old_pid=$(cat "$S/open.pid" 2>/dev/null)
+  [ -n "$old_pid" ] || old_pid=$(state_read owner_pid)
   if [ -n "$old_pid" ] && [ "$old_pid" != "$$" ] && pid_is_corona "$old_pid"; then
     say "stopping the running app session"
     kill -USR1 "$old_pid" 2>/dev/null || true
     for i in $(seq 80); do
-      kill -0 "$old_pid" 2>/dev/null || { clean_handoff=1; break; }
+      pid_alive "$old_pid" || { clean_handoff=1; break; }
       nap 0.1
     done
     if [ "$clean_handoff" = 0 ]; then
       kill -TERM "$old_pid" 2>/dev/null || true
-      for i in $(seq 20); do kill -0 "$old_pid" 2>/dev/null || break; nap 0.1; done
-      kill -0 "$old_pid" 2>/dev/null && kill -KILL "$old_pid" 2>/dev/null || true
+      for i in $(seq 20); do pid_alive "$old_pid" || break; nap 0.1; done
+      pid_alive "$old_pid" && kill -KILL "$old_pid" 2>/dev/null || true
     fi
   fi
   if [ -f "$S/open.pid" ] && [ "$(cat "$S/open.pid" 2>/dev/null)" = "$old_pid" ]; then
@@ -389,6 +458,7 @@ cmd_desktop() {
   stop_session
   started_vm=0; logged_in=0; desktop_window=1
   ensure_vm
+  pin_vm_pcores "$VM"
   guest_desktop_prefs
   if ! show_reims "$fs" "$started_vm"; then
     say "cannot show the macOS desktop: VM $VM has no Reims window (it may have been started headless). Run 'corona stop' and then 'corona desktop', or use nocopy=fast."
@@ -415,7 +485,7 @@ cmd_status() {
   local vm vm_state mode app speed fs tunnel info ws rfs op wp
   vm=$(active_vm)
   fs=0
-  if pgrep -F "$S/tunnel.pid" >/dev/null 2>&1; then tunnel=up; else tunnel=down; fi
+  if [ -f "$S/tunnel.pid" ] && pid_alive "$(cat "$S/tunnel.pid" 2>/dev/null)"; then tunnel=up; else tunnel=down; fi
   if [ -z "$vm" ]; then
     vm_state=stopped; mode=none; app=; speed=; tunnel=down
   else
@@ -431,8 +501,9 @@ cmd_status() {
       mode=desktop; app=; [ "${rfs:-0}" != 0 ] && fs=1
     else
       op=$(cat "$S/open.pid" 2>/dev/null)
+      [ -n "$op" ] || op=$(state_read owner_pid)
       wp=$(cat "$S/win.pid" 2>/dev/null)
-      if { [ -n "$op" ] && pid_is_corona "$op"; } || { [ -n "$wp" ] && kill -0 "$wp" 2>/dev/null; } || ss -ltn 2>/dev/null | grep -q ":$PORT "; then
+      if { [ -n "$op" ] && pid_is_corona "$op"; } || pid_alive "$wp" || ss -ltn 2>/dev/null | grep -q ":$PORT "; then
         mode=app
         app=$(state_read app)
       else

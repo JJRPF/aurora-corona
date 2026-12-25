@@ -23,6 +23,8 @@ open_pids=()
 
 cleanup() {
   for p in "${open_pids[@]:-}"; do [ -n "$p" ] && kill -KILL "$p" 2>/dev/null || true; done
+  [ -f "$tmp/state/open.pid" ] && kill -KILL "$(cat "$tmp/state/open.pid")" 2>/dev/null || true
+  [ -f "$tmp/vm/qemu.pid" ] && kill -KILL "$(cat "$tmp/vm/qemu.pid")" 2>/dev/null || true
   [ -f "$tmp/reims-win.pid" ] && kill -KILL "$(cat "$tmp/reims-win.pid")" 2>/dev/null || true
   [ -f "$tmp/guest/agent.pid" ] && kill -KILL "$(cat "$tmp/guest/agent.pid")" 2>/dev/null || true
   [ -f "$tmp/state/win.pid" ] && kill -KILL "$(cat "$tmp/state/win.pid")" 2>/dev/null || true
@@ -43,8 +45,18 @@ export HYPRLAND_INSTANCE_SIGNATURE=$(ls "$rt/hypr" | head -1)
 for i in $(seq 100); do [ -S "$rt/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock" ] && break; sleep 0.2; done
 hyprctl output create headless >/dev/null 2>&1; sleep 1
 
-# ---- Build mock environment (isolated state dir, mock reims-ctl, mock guest.sh) ----
-mkdir -p "$tmp/state" "$tmp/guest/.corona" "$tmp/bin"
+# ---- Build mock environment (isolated state dir, mock reims-ctl, mock guest.sh, mock taskset) ----
+mkdir -p "$tmp/state" "$tmp/guest/.corona" "$tmp/bin" "$tmp/vm" "$tmp/cpu-asym" "$tmp/cpu-sym"
+for i in 0 1 2 3; do mkdir -p "$tmp/cpu-asym/cpu$i"; echo 522 > "$tmp/cpu-asym/cpu$i/cpu_capacity"; done
+for i in 4 5 6 7 8 9; do mkdir -p "$tmp/cpu-asym/cpu$i"; echo 1024 > "$tmp/cpu-asym/cpu$i/cpu_capacity"; done
+mkdir -p "$tmp/cpu-asym/cpufreq"
+for i in 0 1 2 3 4 5 6 7; do mkdir -p "$tmp/cpu-sym/cpu$i"; echo 1024 > "$tmp/cpu-sym/cpu$i/cpu_capacity"; done
+cat > "$tmp/bin/taskset" <<'MOCKTS'
+#!/bin/bash
+echo "taskset:$*" >> "$MOCK_TMP/events.log"
+exit 0
+MOCKTS
+chmod +x "$tmp/bin/taskset"
 echo "dummy" > "$tmp/pw"
 printf '#!/bin/sh\nexit 0\n' > "$tmp/mock-qemu"
 chmod +x "$tmp/mock-qemu"
@@ -75,9 +87,11 @@ case $cmd in
     echo "$vm" > "$TMP/vm.running"
     n=$(cat "$TMP/start_count"); echo $((n + 1)) > "$TMP/start_count"
     echo "vm_start:$vm:headless=$headless:m2v=${M2V_NO_FEEDBACK_LOOP:-0}" >> "$TMP/events.log"
+    sleep 300 </dev/null >/dev/null 2>&1 9>&- &
+    echo $! > "$TMP/vm/qemu.pid"
     if [ "$headless" = 0 ]; then
       WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_RUNTIME_DIR="$MOCK_RT" \
-        foot --app-id=reims-vgpu sleep 300 >/dev/null 2>&1 &
+        foot --app-id=reims-vgpu sleep 300 </dev/null >/dev/null 2>&1 9>&- &
       echo $! > "$TMP/reims-win.pid"
       sleep 0.8
     fi
@@ -87,6 +101,10 @@ case $cmd in
     if [ -f "$TMP/reims-win.pid" ]; then
       kill "$(cat "$TMP/reims-win.pid")" 2>/dev/null || true
       rm -f "$TMP/reims-win.pid"
+    fi
+    if [ -f "$TMP/vm/qemu.pid" ]; then
+      kill "$(cat "$TMP/vm/qemu.pid")" 2>/dev/null || true
+      rm -f "$TMP/vm/qemu.pid"
     fi
     rm -f "$TMP/vm.running"
     echo "vm_stop:$vm" >> "$TMP/events.log"
@@ -136,7 +154,12 @@ cat > "$tmp/guestbin/sudo" <<'EOF'
 #!/bin/sh
 echo "guest_sudo:$*" >> "$MOCK_TMP/events.log"
 case "$*" in
-  *shutdown*) rm -f "$MOCK_TMP/vm.running" ;;
+  *shutdown*)
+    if [ -f "$MOCK_TMP/vm/qemu.pid" ]; then
+      kill "$(cat "$MOCK_TMP/vm/qemu.pid")" 2>/dev/null || true
+      rm -f "$MOCK_TMP/vm/qemu.pid"
+    fi
+    rm -f "$MOCK_TMP/vm.running" ;;
 esac
 exit 0
 EOF
@@ -236,9 +259,12 @@ chmod +x "$tmp/guestbin/"*
 export MOCK_TMP="$tmp"
 export MOCK_RT="$rt"
 export MOCK_FAKE_GUEST="$FAKE_GUEST"
+export PATH="$tmp/bin:$PATH"
 export REIMS_CTL="$tmp/bin/mock-reims-ctl"
 export CORONA_GUEST_SH="$tmp/bin/mock-guest.sh"
 export CORONA_STATE_DIR="$tmp/state"
+export CORONA_QMP="$tmp/vm/qmp.sock"
+export CORONA_CPU_SYSFS="$tmp/cpu-asym"
 export CORONA_PORT=7091
 export CORONA_NOCOPY_QEMU="$tmp/mock-qemu"
 export CORONA_AGENT_BIN="$tmp/mock-winstream"
@@ -280,6 +306,24 @@ fake_tiles() {
   hyprctl clients -j | python3 -c 'import json,sys; print(sum(1 for c in json.load(sys.stdin) if c.get("class")=="corona.fake"))'
 }
 
+state_get() {
+  [ -f "$tmp/state/state.json" ] || { echo "missing"; return; }
+  jget "$1" < "$tmp/state/state.json"
+}
+
+pid_alive() {
+  local p=$1 st
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null || return 1
+  st=$(awk '/^State:/{print $2; exit}' "/proc/$p/status" 2>/dev/null)
+  [ -n "$st" ] && [ "$st" != "Z" ] && [ "$st" != "X" ]
+}
+
+wait_pid_dead() {
+  local p=$1
+  for i in $(seq 80); do pid_alive "$p" || return 0; sleep 0.1; done
+  return 1
+}
+
 echo "=== 1. Status when stopped ==="
 st=$("$CORONA" status --json)
 echo "  status --json: $st"
@@ -288,30 +332,38 @@ check "stopped mode" '[ "$(echo "$st" | jget mode)" = "none" ]'
 check "stopped app is null" '[ "$(echo "$st" | jget app)" = "null" ]'
 check "stopped speed is null" '[ "$(echo "$st" | jget speed)" = "null" ]'
 
-echo "=== 2. Open Safari nocopy=fast ==="
-"$CORONA" open Safari nocopy=fast >"$tmp/open1.log" 2>&1 &
-p1=$!; open_pids+=("$p1")
-wait_for_log "$tmp/open1.log" "Safari is on the screen"
+echo "=== 2. Detached corona open Safari nocopy=fast (returns 0, window stays open, no pipe hang) ==="
+out1=$("$CORONA" open Safari nocopy=fast 2>&1)
+rc1=$?
+printf '%s\n' "$out1" > "$tmp/open1.log"
 sleep 0.5
+owner1=$(state_get owner_pid)
+qpid=$(cat "$tmp/vm/qemu.pid" 2>/dev/null)
 st=$("$CORONA" status --json)
-echo "  status --json: $st"
+echo "  rc=$rc1 owner_pid=$owner1 status --json: $st"
+check "detached Safari open exited 0 without hanging subshell pipe" '[ "$rc1" = "0" ]'
 check "Safari open logged 'Safari is on the screen' on stderr" 'grep -q "corona: Safari is on the screen" "$tmp/open1.log"'
+check "state.json records live detached owner_pid matching open.pid" '[ -n "$owner1" ] && [ "$owner1" != "null" ] && pid_alive "$owner1" && [ "$(cat "$tmp/state/open.pid" 2>/dev/null)" = "$owner1" ]'
+check "detached watcher runs in its own session (setsid)" '[ "$(ps -o sid= -p "$owner1" 2>/dev/null | tr -d " ")" = "$owner1" ]'
+check "pin_vm_pcores invoked taskset -apc 4,5,6,7,8,9 on QEMU pid" 'grep -q "taskset:-apc 4,5,6,7,8,9 $qpid" "$tmp/events.log"'
 check "Safari tile shown in Hyprland" '[ "$(fake_tiles)" = "1" ]'
 check "Reims window hidden on special:corona" '[ "$(reims_ws)" = "special:corona" ]'
 check "Reims window floating when hidden" '[ "$(reims_flt)" = "1" ]'
 check "Dock autohide saved (0) and enabled (1)" '[ "$(cat "$tmp/guest/.corona/dock-autohide.saved")" = "0" ] && [ "$(cat "$tmp/guest/dock_autohide")" = "1" ]'
 check "status reports app=Safari speed=fast" '[ "$(echo "$st" | jget mode)" = "app" ] && [ "$(echo "$st" | jget app)" = "Safari" ] && [ "$(echo "$st" | jget speed)" = "fast" ]'
 
-echo "=== 3. Switch to Notes without restarting VM (and without repeating nocopy=fast) ==="
+echo "=== 3. Warm switch from same shell: detached corona open Notes (replaces detached owner_pid) ==="
 ev_before=$(wc -l < "$tmp/events.log")
-"$CORONA" open Notes >"$tmp/open2.log" 2>&1 &
-p2=$!; open_pids+=("$p2")
-wait_for_log "$tmp/open2.log" "Notes is on the screen"
+out2=$("$CORONA" open Notes 2>&1)
+rc2=$?
+printf '%s\n' "$out2" > "$tmp/open2.log"
 sleep 0.5
-rc1=99; wait "$p1" 2>/dev/null; rc1=$?
+owner2=$(state_get owner_pid)
 st=$("$CORONA" status --json)
-echo "  status --json: $st (old Safari exit=$rc1)"
-check "old Safari session exited cleanly (0)" '[ "$rc1" = "0" ]'
+echo "  rc=$rc2 owner_pid=$owner2 (prev=$owner1) status --json: $st"
+check "detached Notes open exited 0" '[ "$rc2" = "0" ]'
+check "previous detached Safari watcher exited cleanly" 'wait_pid_dead "$owner1"'
+check "new detached Notes watcher is live and distinct" '[ -n "$owner2" ] && [ "$owner2" != "null" ] && [ "$owner2" != "$owner1" ] && pid_alive "$owner2"'
 check "VM was NOT restarted (start_count still 1)" '[ "$(cat "$tmp/start_count")" = "1" ]'
 check "Notes tile shown in Hyprland" '[ "$(fake_tiles)" = "1" ]'
 check "display settle skipped on app-to-app switch" '! tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "guest_settle_sample"'
@@ -319,16 +371,18 @@ check "agent stopped before tunnel stopped" 'tail -n +$((ev_before + 1)) "$tmp/e
 check "Dock saved value still 0 (not overwritten with 1)" '[ "$(cat "$tmp/guest/.corona/dock-autohide.saved")" = "0" ]'
 check "status reports app=Notes speed=fast" '[ "$(echo "$st" | jget mode)" = "app" ] && [ "$(echo "$st" | jget app)" = "Notes" ] && [ "$(echo "$st" | jget speed)" = "fast" ]'
 
-echo "=== 4. Switch from Notes to full macOS desktop ==="
+echo "=== 4. Switch from detached Notes to full macOS desktop ==="
+ev_before=$(wc -l < "$tmp/events.log")
 "$CORONA" desktop >"$tmp/desk1.log" 2>&1
 rc_d=$?
-rc2=99; wait "$p2" 2>/dev/null; rc2=$?
 sleep 0.5
 st=$("$CORONA" status --json)
-echo "  status --json: $st (desktop rc=$rc_d, old Notes rc=$rc2)"
+echo "  status --json: $st (desktop rc=$rc_d)"
 check "corona desktop returned 0" '[ "$rc_d" = "0" ]'
 check "desktop logged 'macOS desktop is on the screen' on stderr" 'grep -q "corona: macOS desktop is on the screen" "$tmp/desk1.log"'
-check "old Notes session exited cleanly (0)" '[ "$rc2" = "0" ]'
+check "detached Notes watcher exited cleanly" 'wait_pid_dead "$owner2"'
+check "state.json owner_pid cleared in desktop mode" '[ "$(state_get owner_pid)" = "null" ]'
+check "desktop pinned QEMU to P-cores" 'tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "taskset:-apc 4,5,6,7,8,9 $qpid"'
 check "no fake-guest tiles remain" '[ "$(fake_tiles)" = "0" ]'
 check "no corona-win listening on port" '! ss -ltn | grep -q ":$CORONA_PORT "'
 check "Reims window moved to visible workspace" '[ -n "$(reims_ws)" ] && case "$(reims_ws)" in special:*) false;; *) true;; esac'
@@ -353,14 +407,15 @@ check "desktop without --fullscreen unsets fullscreen" '[ "$(reims_fs)" = "0" ]'
 "$CORONA" desktop --fullscreen >"$tmp/desk2c.log" 2>&1
 sleep 0.3
 
-echo "=== 6. Back from desktop to Safari (same VM, still 1 start) ==="
+echo "=== 6. Back from desktop to detached Safari (same VM, still 1 start) ==="
 ev_before=$(wc -l < "$tmp/events.log")
-"$CORONA" open Safari >"$tmp/open3.log" 2>&1 &
-p3=$!; open_pids+=("$p3")
-wait_for_log "$tmp/open3.log" "Safari is on the screen"
+"$CORONA" open Safari >"$tmp/open3.log" 2>&1
+rc3=$?
 sleep 0.5
+owner3=$(state_get owner_pid)
 st=$("$CORONA" status --json)
-echo "  status --json: $st"
+echo "  rc=$rc3 owner_pid=$owner3 status --json: $st"
+check "detached Safari open from desktop exited 0" '[ "$rc3" = "0" ]'
 check "VM still started only once" '[ "$(cat "$tmp/start_count")" = "1" ]'
 check "Reims window hidden back on special:corona, floating, unfullscreened" '[ "$(reims_ws)" = "special:corona" ] && [ "$(reims_flt)" = "1" ] && [ "$(reims_fs)" = "0" ]'
 check "display settle ran after Reims window resized back" 'tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "guest_settle_sample"'
@@ -368,31 +423,42 @@ check "Dock autohide set to 1 again (saved=0)" '[ "$(cat "$tmp/guest/dock_autohi
 check "Safari tile back on screen" '[ "$(fake_tiles)" = "1" ]'
 check "status reports app=Safari" '[ "$(echo "$st" | jget mode)" = "app" ] && [ "$(echo "$st" | jget app)" = "Safari" ]'
 
-echo "=== 7. Stop from app state ==="
+echo "=== 6b. Closing last window lets detached watcher clean up corona-win/tunnel/state ==="
+echo "every streamed window is gone" >> "$tmp/guest/.corona/agent.log"
+if [ -f "$tmp/guest/agent.pid" ]; then
+  kill "$(cat "$tmp/guest/agent.pid")" 2>/dev/null || true
+  rm -f "$tmp/guest/agent.pid"
+fi
+check "detached watcher exited after last window closed" 'wait_pid_dead "$owner3"'
+sleep 0.3
+st_closed=$("$CORONA" status --json)
+echo "  status after last window closed: $st_closed"
+check "watcher logged last window closed to open.log" 'grep -q "the last window of Safari is closed" "$tmp/state/open.log"'
+check "no tiles, listening port, or pid files left after last window close" '[ "$(fake_tiles)" = "0" ] && ! ss -ltn | grep -q ":$CORONA_PORT " && [ ! -f "$tmp/state/open.pid" ] && [ ! -f "$tmp/state/win.pid" ] && [ ! -f "$tmp/state/tunnel.pid" ]'
+check "status after last window close is vm=running mode=none tunnel=down" '[ "$(echo "$st_closed" | jget vm_state)" = "running" ] && [ "$(echo "$st_closed" | jget mode)" = "none" ] && [ "$(echo "$st_closed" | jget tunnel)" = "down" ]'
+check "state.json cleared owner_pid after last window close" '[ "$(state_get mode)" = "none" ] && [ "$(state_get owner_pid)" = "null" ]'
+
+echo "=== 7. Stop from detached app state ==="
+"$CORONA" open Safari >"$tmp/open3b.log" 2>&1
+owner3b=$(state_get owner_pid)
 "$CORONA" stop >"$tmp/stop1.log" 2>&1
-wait "$p3" 2>/dev/null || true
 st=$("$CORONA" status --json)
 echo "  status --json: $st"
+check "stop cleaned up detached watcher" 'wait_pid_dead "$owner3b"'
 check "stop from app shuts VM down" '[ "$(echo "$st" | jget vm_state)" = "stopped" ]'
 check "stop from app restores Dock autohide to 0" '[ "$(cat "$tmp/guest/dock_autohide")" = "0" ]'
 check "no tiles or listening port left" '[ "$(fake_tiles)" = "0" ] && ! ss -ltn | grep -q ":$CORONA_PORT "'
 
 echo "=== 8. Dock autohide preservation: earlier value = 1 (must NOT force 0) and unset ==="
 echo 1 > "$tmp/guest/dock_autohide"
-"$CORONA" open Safari nocopy=fast >"$tmp/open4.log" 2>&1 &
-p4=$!; open_pids+=("$p4")
-wait_for_log "$tmp/open4.log" "Safari is on the screen"
+"$CORONA" open Safari nocopy=fast >"$tmp/open4.log" 2>&1
 "$CORONA" desktop >"$tmp/desk3.log" 2>&1
-wait "$p4" 2>/dev/null || true
 check "Dock autohide=1 preserved in desktop mode" '[ "$(cat "$tmp/guest/dock_autohide")" = "1" ]'
 
 rm -f "$tmp/guest/dock_autohide"
-"$CORONA" open Safari >"$tmp/open5.log" 2>&1 &
-p5=$!; open_pids+=("$p5")
-wait_for_log "$tmp/open5.log" "Safari is on the screen"
+"$CORONA" open Safari >"$tmp/open5.log" 2>&1
 check "unset Dock autohide saved as unset and enabled during app" '[ "$(cat "$tmp/guest/.corona/dock-autohide.saved")" = "unset" ] && [ "$(cat "$tmp/guest/dock_autohide")" = "1" ]'
 "$CORONA" desktop >"$tmp/desk4.log" 2>&1
-wait "$p5" 2>/dev/null || true
 check "unset Dock autohide deleted back to unset in desktop mode" '[ ! -f "$tmp/guest/dock_autohide" ]'
 
 echo "=== 9. Stop from desktop state, then desktop from stopped VM ==="
@@ -406,18 +472,30 @@ check "desktop from stopped VM works and shows Reims window" '[ "$(echo "$st" | 
 check "desktop from stopped VM leaves Dock autohide untouched (0)" '[ "$(cat "$tmp/guest/dock_autohide")" = "0" ]'
 "$CORONA" stop >"$tmp/stop3.log" 2>&1
 
-echo "=== 10. Ctrl-C leaves VM idle, then stop from idle (and app name with spaces) ==="
+echo "=== 10. Foreground --fg mode: stays attached, warm switch from --fg, and Ctrl-C ==="
 python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' \
-  "$CORONA" open "System Settings" nocopy=fast >"$tmp/open6.log" 2>&1 &
+  "$CORONA" open "System Settings" --fg nocopy=fast >"$tmp/open6.log" 2>&1 &
 p6=$!; open_pids+=("$p6")
 wait_for_log "$tmp/open6.log" "System Settings is on the screen"
+sleep 0.4
 st_sp=$("$CORONA" status --json)
+check "--fg stays attached in foreground after window is on screen" 'pid_alive "$p6"'
+check "--fg records its own pid as owner_pid" '[ "$(state_get owner_pid)" = "$p6" ]'
 check "app name with space reported accurately" '[ "$(echo "$st_sp" | jget app)" = "System Settings" ]'
-kill -INT "$p6" 2>/dev/null || true
-wait "$p6" 2>/dev/null || true
+"$CORONA" open Notes >"$tmp/open6_sw.log" 2>&1
+rc_sw=$?
+rc6_sw=99; wait "$p6" 2>/dev/null; rc6_sw=$?
+check "warm switch from --fg to detached Notes succeeded and --fg exited 0" '[ "$rc_sw" = "0" ] && [ "$rc6_sw" = "0" ]'
+
+python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' \
+  "$CORONA" open "System Settings" --fg >"$tmp/open6b.log" 2>&1 &
+p6b=$!; open_pids+=("$p6b")
+wait_for_log "$tmp/open6b.log" "System Settings is on the screen"
+kill -INT "$p6b" 2>/dev/null || true
+wait "$p6b" 2>/dev/null || true
 st=$("$CORONA" status --json)
-echo "  status after Ctrl-C: $st"
-check "after Ctrl-C VM running and mode=none" '[ "$(echo "$st" | jget vm_state)" = "running" ] && [ "$(echo "$st" | jget mode)" = "none" ]'
+echo "  status after --fg Ctrl-C: $st"
+check "after --fg Ctrl-C VM running and mode=none" '[ "$(echo "$st" | jget vm_state)" = "running" ] && [ "$(echo "$st" | jget mode)" = "none" ]'
 "$CORONA" stop >"$tmp/stop4.log" 2>&1
 check "stop from idle shuts VM down and restores Dock" '[ "$("$CORONA" status --json | jget vm_state)" = "stopped" ] && [ "$(cat "$tmp/guest/dock_autohide")" = "0" ]'
 
@@ -428,26 +506,26 @@ check "non-Hyprland desktop exits non-zero with plain message" '[ "$rc_nonhl" !=
 check "non-Hyprland desktop started no VM" '[ "$("$CORONA" status --json | jget vm_state)" = "stopped" ]'
 
 echo "=== 12. Headless macos VM refuses desktop cleanly without killing VM ==="
-"$CORONA" open Safari nocopy=off >"$tmp/open7.log" 2>&1 &
-p7=$!; open_pids+=("$p7")
-wait_for_log "$tmp/open7.log" "Safari is on the screen"
+"$CORONA" open Safari nocopy=off >"$tmp/open7.log" 2>&1
+owner7=$(state_get owner_pid)
 out_hl=$( "$CORONA" desktop 2>&1 ); rc_hl=$?
-wait "$p7" 2>/dev/null || true
 echo "  headless macos desktop output (rc=$rc_hl): $out_hl"
 check "headless macos desktop exits non-zero with plain message" '[ "$rc_hl" != "0" ] && echo "$out_hl" | grep -qi "headless\|no Reims window"'
+check "headless macos detached watcher stopped cleanly" 'wait_pid_dead "$owner7"'
 check "headless macos VM was NOT killed" '[ "$("$CORONA" status --json | jget vm_state)" = "running" ]'
 "$CORONA" stop >/dev/null 2>&1
 
 echo "=== 13. First launchd start refused (OS_REASON_CODESIGNING) retries and recovers ==="
 echo 1 > "$tmp/guest/refuse_left"
-"$CORONA" open Safari nocopy=fast >"$tmp/open8.log" 2>&1 &
-p8=$!; open_pids+=("$p8")
-wait_for_log "$tmp/open8.log" "Safari is on the screen"
+"$CORONA" open Safari nocopy=fast >"$tmp/open8.log" 2>&1
+rc8=$?
 sleep 0.3
+owner8=$(state_get owner_pid)
+check "refused first start retried and exited 0 (detached)" '[ "$rc8" = "0" ] && pid_alive "$owner8"'
 check "refused first start logged actual launchctl reason and retried" 'grep -q "OS_REASON_CODESIGNING" "$tmp/open8.log" && grep -q "retrying" "$tmp/open8.log"'
 check "second start recovered and showed Safari tile" '[ "$(fake_tiles)" = "1" ]'
 "$CORONA" stop >/dev/null 2>&1
-wait "$p8" 2>/dev/null || true
+wait_pid_dead "$owner8" || true
 
 echo "=== 14. Persistent launchd refusal fails promptly with diagnostics ==="
 echo 10 > "$tmp/guest/refuse_left"
@@ -461,7 +539,36 @@ echo "  persistent refusal rc=$rc_ref in ${dt_ref}s:"
 tail -n 6 "$tmp/open9.log" | sed 's/^/    /'
 check "persistent refusal exited non-zero promptly (<25s)" '[ "$rc_ref" != "0" ] && [ "$dt_ref" -lt 25 ]'
 check "persistent refusal printed ERROR and OS_REASON_CODESIGNING" 'grep -q "ERROR: the helper never showed a window" "$tmp/open9.log" && grep -q "OS_REASON_CODESIGNING" "$tmp/open9.log"'
+check "persistent refusal left no orphan win/tunnel/watcher" '! ss -ltn | grep -q ":$CORONA_PORT " && [ ! -f "$tmp/state/open.pid" ] && [ ! -f "$tmp/state/win.pid" ] && [ ! -f "$tmp/state/tunnel.pid" ]'
 "$CORONA" stop >/dev/null 2>&1
+
+echo "=== 15. Portable P-core tier parser & pin_vm_pcores (synthetic capacity tables) ==="
+mkdir -p "$tmp/cpu-numsort" "$tmp/cpu-3tier" "$tmp/cpu-offline" "$tmp/cpu-empty"
+for i in 0 1; do mkdir -p "$tmp/cpu-numsort/cpu$i"; echo 400 > "$tmp/cpu-numsort/cpu$i/cpu_capacity"; done
+for i in 2 3 10 11; do mkdir -p "$tmp/cpu-numsort/cpu$i"; echo 1024 > "$tmp/cpu-numsort/cpu$i/cpu_capacity"; done
+for i in 0 1 2 3; do mkdir -p "$tmp/cpu-3tier/cpu$i"; echo 384 > "$tmp/cpu-3tier/cpu$i/cpu_capacity"; done
+for i in 4 5; do mkdir -p "$tmp/cpu-3tier/cpu$i"; echo 768 > "$tmp/cpu-3tier/cpu$i/cpu_capacity"; done
+for i in 6 7; do mkdir -p "$tmp/cpu-3tier/cpu$i"; echo 1024 > "$tmp/cpu-3tier/cpu$i/cpu_capacity"; done
+cp -a "$tmp/cpu-asym/." "$tmp/cpu-offline/"
+echo 0 > "$tmp/cpu-offline/cpu9/online"
+
+run_detect() {
+  bash -c 'S="$1"; . "$2/scripts/corona-mode.sh"; detect_pcores "$3"' _ "$tmp/state" "$root" "$1"
+}
+check "asymmetric 2-tier (4x522 + 6x1024) -> 4,5,6,7,8,9" '[ "$(run_detect "$tmp/cpu-asym")" = "4,5,6,7,8,9" ]'
+check "asymmetric numeric sort (>10 CPUs) -> 2,3,10,11" '[ "$(run_detect "$tmp/cpu-numsort")" = "2,3,10,11" ]'
+check "asymmetric 3-tier selects highest tier -> 6,7" '[ "$(run_detect "$tmp/cpu-3tier")" = "6,7" ]'
+check "offline P-core excluded -> 4,5,6,7,8" '[ "$(run_detect "$tmp/cpu-offline")" = "4,5,6,7,8" ]'
+check "symmetric table (8x1024) -> empty (no-op)" '[ -z "$(run_detect "$tmp/cpu-sym")" ]'
+check "missing cpu_capacity dir -> empty (no-op)" '[ -z "$(run_detect "$tmp/cpu-empty")" ]'
+
+ev_before=$(wc -l < "$tmp/events.log")
+CORONA_CPU_SYSFS="$tmp/cpu-sym" "$CORONA" open Safari nocopy=fast >"$tmp/open_sym.log" 2>&1
+rc_sym=$?
+check "symmetric host corona open succeeds and skips taskset" '[ "$rc_sym" = "0" ] && ! tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "^taskset:"'
+"$CORONA" stop >/dev/null 2>&1
+
+check "missing taskset in PATH safely no-ops" 'bash -c '\''S="$1"; say() { :; }; . "$2/scripts/corona-mode.sh"; PATH=/nonexistent CORONA_CPU_SYSFS="$3" pin_vm_pcores macos-nocopy'\'' _ "$tmp/state" "$root" "$tmp/cpu-asym"'
 
 echo ""
 echo "SUMMARY: $pass passed, $fails failed"
