@@ -6,6 +6,7 @@
 #   corona open APP nocopy=on    the same, with the pixels of the macOS windows shown without a copy (GH-11, opt in, off by default): see window/README.md.
 #                             It runs the changed Reims (the VM "macos-nocopy", a copy of the macOS disk) instead of the installed one (the VM "macos"),
 #                             stops the other VM first (one macOS VM at a time), and keeps Reims' own window on a hidden workspace.
+#   corona open APP nocopy=fast  the same, on the fixed fast test build with M2V_NO_FEEDBACK_LOOP=1 and sckidle=stop.
 #   corona status | corona stop     (stop = shut the VM down cleanly, whichever of the two runs)
 # The helper lives at /private/tmp/winstream because the Screen Recording and Accessibility grants of the test VM are for that path.
 # --clipboard shares plain text both ways between the Linux and the macOS clipboard (off unless asked for; the text is never logged).
@@ -43,8 +44,13 @@ if m: print("%d %d" % (round(m["width"] / m["scale"]), round(m["height"] / m["sc
   hyprctl eval 'hl.window_rule({name="corona-hide-reims", match={class="^reims.*"}, workspace="special:corona silent"'"${sz:+, float=true, size=\"$sz\"}"'})' >/dev/null 2>&1 \
     || hyprctl keyword windowrulev2 'workspace special:corona silent, class:^reims.*' >/dev/null 2>&1 || say "cannot hide Reims' window: no Hyprland rule could be set"
 }
+FAST_QEMU=$HOME/.local/share/corona-reims-fps-out/qemu/20261225-100534-fps-6b0de5415/bin/qemu-system-aarch64
 nocopy_qemu() {
-  q=${CORONA_NOCOPY_QEMU:-$(cat $NCDIR/built-qemu-path.txt 2>/dev/null)}
+  if [ "${fast:-0}" = 1 ]; then
+    q=${CORONA_NOCOPY_QEMU:-$FAST_QEMU}
+  else
+    q=${CORONA_NOCOPY_QEMU:-$(cat $NCDIR/built-qemu-path.txt 2>/dev/null)}
+  fi
   [ -x "$q" ] || { say "no changed Reims build found (CORONA_NOCOPY_QEMU, or $NCDIR/built-qemu-path.txt): see window/README.md"; exit 1; }
   case $q in $HOME/.local/opt/reims/*) say "refusing to use the installed Reims as the changed one"; exit 1;; esac
 }
@@ -56,8 +62,12 @@ ensure_vm() {
     avail=$(free -g | awk '/^Mem:/{print $7}'); availm=$(free -m | awk '/^Mem:/{print $7}'); [ "${availm:-0}" -ge ${CORONA_MIN_MB:-$([ $nocopy = 1 ] && echo 9000 || echo 11000)} ] || { say "not starting: ${availm} MB of memory available, this VM needs about $([ $nocopy = 1 ] && echo 9000 || echo 11000) MB free ($([ $nocopy = 1 ] && echo "6 GB" || echo "8 GB") for the guest plus the graphics side). Close some apps (browsers, OrcaSlicer ...) and try again; nothing was started or changed."; exit 1; }
     if [ $nocopy = 1 ]; then
       nocopy_qemu; hide_reims; rm -f $NCSOCK      # Reims makes the socket when it starts
-      say "starting the VM $VM with the changed Reims (6 GB, 4 CPUs, no-copy)"
-      WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} REIMS_VGPU_WINDOW_EXPORT=$NCSOCK REIMS_CTL_QEMU=$q reims_env start $VM >/dev/null || exit 1; started_vm=1
+      say "starting the VM $VM with the changed Reims (6 GB, 4 CPUs, no-copy$([ "${fast:-0}" = 1 ] && echo ", fast"))"
+      if [ "${fast:-0}" = 1 ]; then
+        WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} REIMS_VGPU_WINDOW_EXPORT=$NCSOCK REIMS_CTL_QEMU=$q M2V_NO_FEEDBACK_LOOP=${M2V_NO_FEEDBACK_LOOP:-1} reims_env start $VM >/dev/null || exit 1; started_vm=1
+      else
+        WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} REIMS_VGPU_WINDOW_EXPORT=$NCSOCK REIMS_CTL_QEMU=$q reims_env start $VM >/dev/null || exit 1; started_vm=1
+      fi
     else
       say "starting the VM (8 GB, 4 CPUs)"; reims_env start macos --headless >/dev/null || exit 1; started_vm=1
     fi
@@ -122,10 +132,10 @@ cmd_open() {
     kill $(jobs -p) 2>/dev/null; rm -f $S/win.pid; true
   }
   trap 'cleanup; exit 130' INT TERM; trap cleanup EXIT
-  fps=60; clip=0; file=; scale=; nocopy=0; bar=${CORONA_BAR:-auto}; while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1;; nocopy=off|nocopy=0) nocopy=0;; nocopy=*) say "nocopy must be on or off"; exit 2;; fps=*) fps=${1#fps=};; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; bar=*) bar=${1#bar=};; esac; shift; done
+  fps=60; clip=0; file=; scale=; nocopy=0; fast=0; bar=${CORONA_BAR:-auto}; while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1;; nocopy=fast) nocopy=1; fast=1;; nocopy=off|nocopy=0) nocopy=0;; nocopy=*) say "nocopy must be on, fast or off"; exit 2;; fps=*) fps=${1#fps=};; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; bar=*) bar=${1#bar=};; esac; shift; done
   case $bar in auto|always|off) ;; *) say "bar must be auto, always or off"; exit 1;; esac
   case $scale in ""|1|2|3) ;; *) say "scale must be 1 or 2"; exit 1;; esac; display_arg
-  if [ $nocopy = 1 ]; then VM=$NCVM; export CORONA_SSH_PORT=$NCPORT; QMP=${CORONA_QMP:-$HOME/.local/share/reims-ctl/vms/$NCVM/qmp.sock}; CORONA_AGENT_ARGS="$CORONA_AGENT_ARGS nocopy=1"; fi
+  if [ $nocopy = 1 ]; then VM=$NCVM; export CORONA_SSH_PORT=$NCPORT; QMP=${CORONA_QMP:-$HOME/.local/share/reims-ctl/vms/$NCVM/qmp.sock}; CORONA_AGENT_ARGS="$CORONA_AGENT_ARGS nocopy=1"; [ $fast = 1 ] && CORONA_AGENT_ARGS="$CORONA_AGENT_ARGS sckidle=stop"; fi
   started_vm=0; ensure_vm; ensure_helper
   if ! ss -ltn 2>/dev/null | grep -q ":$PORT "; then
     [ -x $root/window/host/corona-win ] || make -C $root/window/host >/dev/null || exit 1
@@ -197,5 +207,5 @@ case $1 in
   open) shift; cmd_open "$@";;
   status) vm_running macos && echo "VM: running (macos, installed Reims)" || { vm_running macos-nocopy && echo "VM: running (macos-nocopy, changed Reims)" || echo "VM: stopped"; }; pgrep -F $S/tunnel.pid >/dev/null 2>&1 && echo "tunnel: up" || echo "tunnel: down";;
   stop) if vm_running macos; then stop_vm macos 2222; fi; if vm_running $NCVM; then stop_vm $NCVM $NCPORT; fi; vm_running $NCVM || rm -f $NCSOCK;;
-  *) echo "usage: corona open APP [fps=N] [nocopy=on] | status | stop"; exit 2;;
+  *) echo "usage: corona open APP [fps=N] [nocopy=on|fast] | status | stop"; exit 2;;
 esac
