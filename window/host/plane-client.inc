@@ -26,6 +26,7 @@ static uint32_t wrel_h[MAXWIN], bufrel_h[NCB]; static uint64_t wnext[MAXWIN]; st
 static struct wl_buffer *nbuf[NCB]; static struct { uint32_t w, h; } nbsz[NCB];
 struct npend { int active, buf, n; uint64_t release_point, t; int idx[MAXWIN]; uint64_t point[MAXWIN]; } npend[16];
 static uint64_t nc_shows, nc_gaveback, nc_forced;
+static uint64_t nc_stat_t, nc_stat_shows, nc_stat_back, nc_stat_forced;
 static volatile uint8_t *pmap[NCB]; static uint32_t pstride[NCB];       /* probe only: the buffers read by the CPU, to tell whether the picture changed */
 static uint64_t nc_crop_hash(struct win *w) {      /* every 3rd row of the window's crop; a change of a few text lines is hit */
 	uint64_t h = 1469598103934665603ull; if (!pmap[w->nc_buf]) return 0;
@@ -104,12 +105,15 @@ static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
 	else if (tag == PL_BUFFER && nfds == 2 && n >= (ssize_t)sizeof(struct pl_buffer)) {
 		struct pl_buffer b; memcpy(&b, m, sizeof b); b.id %= NCB;
 		struct zwp_linux_buffer_params_v1 *p = zwp_linux_dmabuf_v1_create_params(dmabuf);
-		zwp_linux_buffer_params_v1_add(p, fds[0], 0, b.parts[0], b.parts[1], b.modifier >> 32, (uint32_t)b.modifier);
+		uint32_t np = b.planes && b.planes <= 4 ? b.planes : 1;
+		for (uint32_t k = 0; k < np; k++)
+			zwp_linux_buffer_params_v1_add(p, fds[0], k, b.parts[k * 2], b.parts[k * 2 + 1], b.modifier >> 32, (uint32_t)b.modifier);
 		if (nbuf[b.id]) wl_buffer_destroy(nbuf[b.id]);
 		nbuf[b.id] = zwp_linux_buffer_params_v1_create_immed(p, b.width, b.height, b.fourcc, 0); zwp_linux_buffer_params_v1_destroy(p);
 		nbsz[b.id].w = b.width; nbsz[b.id].h = b.height; drmSyncobjFDToHandle(drmfd, fds[1], &bufrel_h[b.id]);
-		if (probe_on) { void *mp = mmap(0, (size_t)b.parts[1] * b.height + b.parts[0], PROT_READ, MAP_SHARED, fds[0], 0); pmap[b.id] = mp == MAP_FAILED ? 0 : (volatile uint8_t *)mp + b.parts[0]; pstride[b.id] = b.parts[1]; }
-		fprintf(stderr, "corona-win: no-copy: buffer %u %ux%u modifier 0x%llx\n", b.id, b.width, b.height, (unsigned long long)b.modifier);
+		if (probe_on && b.modifier == 0) { void *mp = mmap(0, (size_t)b.parts[1] * b.height + b.parts[0], PROT_READ, MAP_SHARED, fds[0], 0); pmap[b.id] = mp == MAP_FAILED ? 0 : (volatile uint8_t *)mp + b.parts[0]; pstride[b.id] = b.parts[1]; }
+		else { pmap[b.id] = 0; pstride[b.id] = 0; }
+		fprintf(stderr, "corona-win: no-copy: buffer %u %ux%u modifier 0x%llx planes %u\n", b.id, b.width, b.height, (unsigned long long)b.modifier, np);
 	} else if (tag == PL_SHOW && n >= (ssize_t)sizeof(struct pl_show) && nc_have_tl) {
 		struct pl_show s; memcpy(&s, m, sizeof s); s.id %= NCB;
 		struct npend *pp = 0; for (int i = 0; i < 16; i++) if (!npend[i].active) { pp = &npend[i]; break; }
@@ -120,7 +124,7 @@ static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
 		if (!pp->n) { nc_give_back(s.id, s.release_point); goto out; }
 		pp->active = 1; nc_shows++; nc_ready();
 	} else if (tag == PL_DETACH) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on) { fprintf(stderr, "corona-win: id=%u: Reims detached plane: back to frames\n", wins[i].id); nc_tell_off(&wins[i], 4); nc_leave(&wins[i]); } }
-	else if (tag == PL_FORGET && n >= (ssize_t)sizeof(struct pl_forget)) { struct pl_forget f; memcpy(&f, m, sizeof f); f.id %= NCB; if (nbuf[f.id]) { wl_buffer_destroy(nbuf[f.id]); nbuf[f.id] = 0; } }
+	else if (tag == PL_FORGET && n >= (ssize_t)sizeof(struct pl_forget)) { struct pl_forget f; memcpy(&f, m, sizeof f); f.id %= NCB; if (nbuf[f.id]) { wl_buffer_destroy(nbuf[f.id]); nbuf[f.id] = 0; } pmap[f.id] = 0; pstride[f.id] = 0; }
 out:
 	for (int i = 0; i < nfds; i++) close(fds[i]);
 }
@@ -149,6 +153,19 @@ static void nc_tick(void) {        /* connect (again) to Reims; the hello lists 
 			for (uint32_t i = 0; i < xr24_n; i++) hm.f[i] = (struct pl_format){ 0x34325258, 0, xr24_mod[i] };
 			nc_send(&hm, __builtin_offsetof(__typeof__(hm), f) + xr24_n * sizeof(struct pl_format)); fprintf(stderr, "corona-win: no-copy: connected to Reims\n"); } }
 	nc_ready();
+	if (!probe_on) {
+		if (!nc_stat_t) nc_stat_t = t;
+		else if (t - nc_stat_t >= 2000000000ull) {
+			if (nc_shows != nc_stat_shows || nc_gaveback != nc_stat_back || nc_forced != nc_stat_forced) {
+				double dt = (t - nc_stat_t) / 1e9;
+				fprintf(stderr, "corona-win: no-copy: ring shows %.1f/s, given back %.1f/s, forced %llu\n",
+					(nc_shows - nc_stat_shows) / dt, (nc_gaveback - nc_stat_back) / dt,
+					(unsigned long long)(nc_forced - nc_stat_forced));
+				nc_stat_shows = nc_shows; nc_stat_back = nc_gaveback; nc_stat_forced = nc_forced;
+			}
+			nc_stat_t = t;
+		}
+	}
 }
 static int nc_anybuf(void) { for (int i = 0; i < NCB; i++) if (nbuf[i]) return i; return -1; }
 /* the guest agent's rectangle for a window (or none) */
