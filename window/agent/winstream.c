@@ -826,6 +826,51 @@ static int display_setup(const char *want, int list) {
 	CFTypeRef cur = CopyCur(id); if (cur && mw(cur) > 0) { sc = (int)((pw(cur) + mw(cur) / 2) / mw(cur)); if (sc < 1) sc = 1; if (sc > 3) sc = 3; { double (*rr)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetRefreshRate"); printf("display: %lux%lu points, %lux%lu pixels, scale %d, refresh %.1f Hz\n", mw(cur), mh(cur), pw(cur), ph(cur), sc, rr ? rr(cur) : -1.0); } }
 	return 1;
 }
+static int ns_screen_bounds(struct CGRect *fr, struct CGRect *vf) {
+	if (!objc_msgSend_p || !objc_getClass || !sel_registerName) return 0;
+	id cls = objc_getClass("NSScreen"); if (!cls) return 0;
+	id s = m0(cls, "mainScreen");
+	if (!s) { id arr = m0(cls, "screens"); if (arr && mcount(arr, "count") > 0) s = ((id (*)(id, SEL, unsigned long))objc_msgSend_p)(arr, sel_registerName("objectAtIndex:"), 0); }
+	if (!s) return 0;
+	*fr = ((struct CGRect (*)(id, SEL))objc_msgSend_p)(s, sel_registerName("frame"));
+	*vf = ((struct CGRect (*)(id, SEL))objc_msgSend_p)(s, sel_registerName("visibleFrame"));
+	return fr->w > 0 && fr->h > 0;
+}
+/* Ensure Dock auto-hide is active inside the Aqua login session via CoreDock so WindowServer clears its Dock visibleFrame
+ * margin (defaults write + killall Dock over SSH visually hides the Dock but can leave WindowServer's visibleFrame reserving
+ * the Dock height, which causes Safari to clamp its window height short of the bottom of the tile). Zero TCC prompts. */
+static void dock_ensure_autohide(void) {
+	Boolean (*get_ah)(void) = dlsym(ax, "CoreDockGetAutoHideEnabled");
+	void (*set_ah)(Boolean) = dlsym(ax, "CoreDockSetAutoHideEnabled");
+	if (!get_ah || !set_ah) {
+		void *hi = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices", 2);
+		if (hi) { if (!get_ah) get_ah = dlsym(hi, "CoreDockGetAutoHideEnabled"); if (!set_ah) set_ah = dlsym(hi, "CoreDockSetAutoHideEnabled"); }
+	}
+	if (!get_ah || !set_ah) { printf("dock: CoreDock auto-hide symbols not available\n"); return; }
+	if (!objc_lib) objc_lib = dlopen("/usr/lib/libobjc.A.dylib", 2);
+	if (objc_lib) {
+		if (!objc_msgSend_p) objc_msgSend_p = dlsym(objc_lib, "objc_msgSend");
+		if (!objc_getClass) LOAD(objc_lib, objc_getClass);
+		if (!sel_registerName) LOAD(objc_lib, sel_registerName);
+	}
+	dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", 2);
+	if (!CFRunLoopRunInMode) LOAD(cf, CFRunLoopRunInMode);
+	if (!kRunLoopMode) { CFTypeRef *pm = dlsym(cf, "kCFRunLoopDefaultMode"); kRunLoopMode = pm ? *pm : 0; }
+	struct CGRect fr = { 0, 0, 0, 0 }, vf = { 0, 0, 0, 0 };
+	int before = get_ah() ? 1 : 0, have_vf = ns_screen_bounds(&fr, &vf);
+	int inset = have_vf && (vf.y > 4.0 || vf.x > 4.0 || vf.w < fr.w - 4.0);
+	printf("dock: autohide=%d frame=%.0fx%.0f visible=%.0f,%.0f %.0fx%.0f\n", before, fr.w, fr.h, vf.x, vf.y, vf.w, vf.h);
+	if (!before || inset) {
+		if (before && inset) { set_ah(0); usleep(200000); }   /* force CoreDock to recompute visibleFrame when autohide already read 1 */
+		set_ah(1);
+		for (int i = 0; i < 30; i++) {
+			if (CFRunLoopRunInMode && kRunLoopMode) CFRunLoopRunInMode(kRunLoopMode, 0.05, 0); else usleep(50000);
+			have_vf = ns_screen_bounds(&fr, &vf);
+			if (get_ah() && (!have_vf || (vf.y <= 4.0 && vf.x <= 4.0 && vf.w >= fr.w - 4.0))) break;
+		}
+		printf("dock: after autohide=%d visible=%.0f,%.0f %.0fx%.0f\n", get_ah() ? 1 : 0, vf.x, vf.y, vf.w, vf.h);
+	}
+}
 int main(int argc, char **argv) {
 	if (argc == 2 && argv[1][0] == '@') {      /* arguments from a file, one line: lets a fixed LaunchAgent plist run with changing arguments */
 		int f = open(argv[1] + 1, 0); long n = f >= 0 ? read(f, argbuf, sizeof argbuf - 1) : 0; if (n < 0) n = 0; argbuf[n] = 0; argc = 1; argvv[0] = argv[0];
@@ -857,6 +902,7 @@ int main(int argc, char **argv) {
 		return axmenu_dump_main(argc, argv);
 	}
 	{ const char *dw = 0; for (int i = 1; i < argc; i++) if (!memcmp(argv[i], "display=", 8)) dw = argv[i] + 8; display_setup(dw, 0); }
+	dock_ensure_autohide();
 	LOAD(ax, AXUIElementCreateApplication); LOAD(ax, AXUIElementCopyAttributeValue); LOAD(ax, AXUIElementSetAttributeValue); LOAD(ax, AXValueCreate); LOAD(ax, AXValueGetValue); LOAD(ax, AXIsProcessTrusted);
 	LOAD(cf, CFArrayGetCount); LOAD(cf, CFArrayGetValueAtIndex); LOAD(cf, CFDictionaryGetValue); LOAD(cf, CFStringGetCString); LOAD(cf, CFNumberGetValue);
 	LOAD(cf, CFStringCreateWithCString); LOAD(cf, CFRelease); LOAD(cf, CFRetain); LOAD(cf, CFDataGetBytePtr); LOAD(cf, CFDataGetLength);
