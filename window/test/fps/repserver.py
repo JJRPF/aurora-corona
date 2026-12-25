@@ -3,7 +3,8 @@
 import http.server, sys, time, os
 port, log = int(sys.argv[1]), sys.argv[2]
 class H(http.server.SimpleHTTPRequestHandler):
-    def log_message(self, *a): pass
+    def log_message(self, fmt, *a):
+        with open(log + '.http', 'a') as f: f.write(f"{time.time_ns()} {fmt % a}\n")
     def do_GET(self):
         if self.path.startswith('/rep?'):
             with open(log, 'a') as f: f.write(f"{time.time_ns()} {self.path[5:]}\n")

@@ -365,3 +365,14 @@ Not the pacing of the hidden window's frame callbacks (hypothesis of the Desk): 
 Fix (Reims fork, branch `fps-passes`, commit 6b0de5415): a screen with no pixels is never taken as the one the window is on; the last one is kept (the log says so). Regression test `window/test/fps/grim-lock-test.sh`: one grim, then the page's rAF 2-7 s later must be within 10% of before. Result with the fix: 71.8 before, 71.8 after, PASS; before the fix the same steps gave 72 then 30.0 (pace-7 and pace-8, and a dozen earlier sessions).
 
 Open: the half-rate itself (a 60 Hz display gives a 30/s page, 144 Hz gives 72): on a Mac Safari follows the display's rate; here it takes half. It matters for the goal: the user's screen at 60 Hz would give a 30/s page whatever the GPU does, so 60/s needs a display of 120 Hz or more, or the cause of the halving found (guest vblank/answer timing: take-to-answer is 2 refreshes). Void sessions (0 presents while the page's rAF stops about 10 s after the load, `pace/rep-ad-noloop-1-void.log`) happen in both arms now (ad-noloop-1, ad-loop-2; before: ac-loop-1..3, ab-loop-2): not the loop path. Valid runs after the fix: loop 22.3/21.2/21.4 presents/s at 36-38 ms (ad-loop-1); input attachments 25.1/28.8/42.0 at 24.3/24.6/17.9 ms (ad-noloop-2), the last leg is not one of three equal legs: the state moves inside a session too.
+
+### 17.5 Void sessions were the harness; first A/B with 3 valid sessions per arm
+
+AGY's trace of the 7 void runs (all presents answered, VBLANK unbroken) pointed at the harness: the fallback that typed the address over a page that already ran (osascript is refused, -1743). `fps-expA.sh` now opens the page with `open -a Safari URL` over ssh (no keys; `FPS_OSASCRIPT=1` brings the old way back) and `repserver.py` logs each request (`rep.log.http`). Result: **6 sessions in a row valid, none void** (ae-*).
+
+Same state, 1512x982 (3024x1964 at scale 2), full.html, two legs per session, window fix build (6b0de5415). Presents/s and GPU ms per frame:
+- loop: s1 9.0/81.5 and 9.1/87.0 (slow session), s2 22.6/38.3 and 21.7/39.8, s3 19.8/38.4 and 19.5/41.0
+- input attachments (M2V_NO_FEEDBACK_LOOP=1): s1 30.4/25.3 and 32.0/23.7, s2 34.3/21.0 and 39.2/20.5, s3 17.4/48.5 and 16.9/50.1
+Medians: loop ~20/s, input attachments ~32/s, but one input-attachment session (s3) was as slow as loop with 48-50 ms GPU, and one loop session (s1) far slower: the spread between sessions (not within) is still there and not the reload. Not yet checked: image comparison, torn/stale.
+
+REIMS_ANSWER_AT_SHOW=1 (answer each present at its show, hack ignoring in-flight reads, not safe): light page rAF 71.9 unchanged vs 72.0; full.html 58.5 vs 70.6 rAF. The page's rate did not depend on the answer time. A session with the nested output at 144 Hz gave a page rAF of 139.7 with 66.8 presents/s (hz60 run; the 60 Hz mode did not apply): the page can run at the full refresh, so the halving is not fixed.

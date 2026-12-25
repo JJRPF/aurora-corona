@@ -22,7 +22,7 @@ cleanup() { say "clean stop"; for f in corona hold kbd http; do [ -f $SP/$f.pid 
 trap 'cleanup; exit 130' INT TERM
 cd $ROOT
 # --- the nested session at 4K scale 1.5, VM with the trace
-HL_MODE=3840x2160@144 HL_SCALE=1.5 window/test/nocopy-hl.sh start || exit 1
+HL_MODE=${FPS_HL_MODE:-3840x2160@144} HL_SCALE=1.5 window/test/nocopy-hl.sh start || exit 1
 . ~/.cache/corona-nocopy/env; export XDG_RUNTIME_DIR WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 hyprctl dispatch "hl.dsp.focus({ monitor = 'HEADLESS-1' })" >/dev/null
 (setsid python3 window/test/fps/repserver.py 8099 $OUT/rep.log >/dev/null 2>&1 & echo $! > $SP/http.pid)
@@ -67,7 +67,11 @@ close window 2
 end repeat
 set URL of document 1 to "http://10.0.2.2:8099/'$PAGE'"
 end tell'
+  # `open -a Safari URL` over ssh (no Apple Events permission, no typed keys: the fallback that typed the address over a page that already ran made 7 of 14 sessions void, see NOCOPY.md 17.5)
+  if [ -z "${FPS_OSASCRIPT:-}" ]; then CORONA_SSH_PORT=2223 scripts/guest.sh ssh "open -a Safari http://10.0.2.2:8099/$PAGE" > $OUT/open-url-$d.log 2>&1; sleep 14
+  else
   if CORONA_SSH_PORT=2223 scripts/guest.sh ssh "osascript -e '$(printf %s "$as" | sed "s/'/'\\\\''/g")'" > $OUT/osascript-$d.log 2>&1; then sleep 8; else say "osascript failed ($(head -c 150 $OUT/osascript-$d.log)), typing the address"; $INJ move 5 5; $INJ move 600 400; goto $PAGE; fi; sleep 6
+  fi
   opened=1; [ -n "${FPS_HOLD:-}" ] && { say "holding: touch $OUT/continue to go on"; while [ ! -e $OUT/continue ]; do sleep 2; done; }; else sleep 3; fi
   python3 - <<PY >/dev/null 2>&1
 import socket,json,time
