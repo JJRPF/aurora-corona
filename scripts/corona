@@ -136,6 +136,15 @@ cmd_open() {
     setsid "$GS" tunnel $PORT >$S/tunnel.log 2>&1 & tun_pid=$!; echo $tun_pid > $S/tunnel.pid; nap 2
     kill -0 $tun_pid 2>/dev/null || { say "the tunnel did not start: $(tail -n 3 $S/tunnel.log)"; exit 1; }
   fi
+  # The guest display's mode list changes while the guest logs in (Reims' window is floated to the screen's size, modes above it go): a mode the helper takes
+  # before that is dropped later and the guest falls to another scale, 1-9 s after the app opened (Safari's tiles follow the scale, NOCOPY.md 17.8). Wait until the main screen is the same
+  # for 6 samples in a row (at most 60 s) before the helper takes its mode and the app opens. CORONA_NO_SETTLE=1 skips it.
+  if [ -z "$CORONA_NO_SETTLE" ] && [ -n "$dispspec" ]; then
+    prev=; same=0; for i in $(seq 60); do
+      cur=$(G ssh 'osascript -l JavaScript -e "ObjC.import(\"AppKit\");var s=\$.NSScreen.mainScreen;s.frame.size.width+\"x\"+s.frame.size.height+\"@\"+s.backingScaleFactor"' 2>/dev/null | tail -n 1)
+      if [ -n "$cur" ] && [ "$cur" = "$prev" ]; then same=$((same+1)); else same=0; fi; prev=$cur; [ $same -ge 6 ] && break; sleep 1; done
+    say "the guest display has settled at ${prev:-?}"
+  fi
   say "opening $app"
   args="app=${app// /\\ } fps=$fps host=127.0.0.1 port=$PORT secs=86400 ${dispspec:+display=$dispspec} $CORONA_AGENT_ARGS"; [ $clip = 1 ] && args="$args clip=1"
   agent_started=1
