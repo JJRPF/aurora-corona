@@ -7,7 +7,8 @@ function f(t){const w=c.width,h=c.height;
  const gr=g.createLinearGradient(0,0,w,h);gr.addColorStop(0,'hsl('+((t/10)%360)+',90%,50%)');gr.addColorStop(1,'hsl('+((t/10+180)%360)+',90%,40%)');
  g.fillStyle=gr;g.fillRect(0,0,w,h);
  for(let i=0;i<40;i++){g.fillStyle='hsla('+((i*9+t/5)%360)+',80%,60%,.5)';g.fillRect((i*97+t/3)%w,(i*53+t/4)%h,200,120)}
- if(t-lastt>=1000){fps=(n-lastn)*1000/(t-lastt);lastn=n;lastt=t;(new Image).src='/rep?page=full&fps='+fps.toFixed(1)+'&t='+Date.now()}n++;
+ if(t-lastt>=1000){fps=(n-lastn)*1000/(t-lastt);lastn=n;lastt=t;(new Image).src='/rep?page=full&fps='+fps.toFixed(1)+'&dpr='+devicePixelRatio+'&iw='+innerWidth+'&ih='+innerHeight+'&ow='+outerWidth+'&sw='+screen.width+'&vv='+(window.visualViewport?visualViewport.scale:0)+'&t='+Date.now()}n++;
  g.fillStyle='#000';g.fillRect(10,10,420,50);g.fillStyle='#fff';g.font='28px sans-serif';g.fillText('every pixel changes, page fps '+fps.toFixed(1),20,46);requestAnimationFrame(f)}
 requestAnimationFrame(f);
+(function p(k){(new Image).src='/rep?page=full&ev=load'+k+'&dpr='+devicePixelRatio+'&iw='+innerWidth+'&ih='+innerHeight+'&ow='+outerWidth+'&oh='+outerHeight+'&sw='+screen.width+'&sh='+screen.height+'&t='+Date.now();if(k<20)setTimeout(function(){p(k+1)},500)})(0);
 </script>

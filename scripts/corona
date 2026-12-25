@@ -139,13 +139,22 @@ cmd_open() {
   say "opening $app"
   args="app=${app// /\\ } fps=$fps host=127.0.0.1 port=$PORT secs=86400 ${dispspec:+display=$dispspec} $CORONA_AGENT_ARGS"; [ $clip = 1 ] && args="$args clip=1"
   agent_started=1
-  G ssh ": > ~/$D/agent.log; printf '%s\n' '$args' > ~/$D/args; open -a '$app' $([ -n "$file" ] && printf "'%s'" "$file")" >/dev/null || { say "cannot start the helper"; exit 1; }
+  # The guest display's mode is set by the helper at its start; an app opened before that lays its page out at the old mode and scale (Safari's tiles: 512 or 1024 by luck, twice
+  # the GPU work in the slow case, NOCOPY.md 17.7/17.8). So the helper starts first, and the app is opened once the mode is set (CORONA_OPEN_LAST=1: this order, off by default: the helper then found no window in a first try).
+  G ssh ": > ~/$D/agent.log; printf '%s\n' '$args' > ~/$D/args" >/dev/null || { say "cannot start the helper"; exit 1; }
+  openapp() { G ssh "open -a '$app' $([ -n "$file" ] && printf "'%s'" "$file")" >/dev/null || { say "cannot open $app"; exit 1; }; }
+  [ -z "$CORONA_OPEN_LAST" ] && openapp
   # launchd starts the helper; if it dies at once with a code-signing reason, start it again (twice at most), then report
   for try in 1 2 3; do
     G ssh "launchctl kickstart -k gui/\$(id -u)/corona.agent" >/dev/null 2>&1; nap 2.5
     G ssh "launchctl print gui/\$(id -u)/corona.agent 2>&1 | grep -q 'state = running'" 2>/dev/null && break
     say "the helper's first start was refused (code signing check on a new file), starting it again"
   done
+  if [ -n "$CORONA_OPEN_LAST" ]; then
+    [ -n "$dispspec" ] && for i in $(seq 20); do G ssh "grep -q '^display:' ~/$D/agent.log" 2>/dev/null && break; nap 1; done
+    G ssh "grep -m2 '^display:' ~/$D/agent.log" 2>/dev/null | while read -r l; do say "helper: $l"; done
+    nap 2; openapp
+  fi
   # the helper must announce its first window; a helper that dies before that is an error, with its reason
   up=0; for i in $(seq 60); do
     out=$(G ssh "grep -m1 -E 'window [0-9]+ \(slot|no window found' ~/$D/agent.log; launchctl print gui/\$(id -u)/corona.agent | grep -E 'state = |last exit|reason' | head -4" 2>/dev/null)
