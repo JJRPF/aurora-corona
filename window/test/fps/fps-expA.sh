@@ -87,7 +87,8 @@ cmd({"execute":"qmp_capabilities"})
 cmd({"execute":"qom-set","arguments":{"path":"/machine/peripheral/gfx","property":"x-write-counts","value":True}})
 PY
   rm -f $OUT/passes.txt.on; [ $timed = 1 ] && touch $OUT/passes.txt.on
-  if [ -n "${FPS_SCROLL:-}" ]; then $INJ click 600 350 >/dev/null 2>&1; sleep 0.5; (setsid bash -c 'i=0; k=108; while sleep 0.05; do i=$((i+1)); [ $((i % 120)) = 0 ] && { [ $k = 108 ] && k=103 || k=108; }; '"$INJ"' key $k $k $k >/dev/null 2>&1; done' & echo $! > $SP/scroll.pid); fi
+  if [ "${FPS_SCROLL:-}" = "cont" ]; then $INJ click 600 350 >/dev/null 2>&1; sleep 0.5; (setsid bash -c 'dir=-12; while true; do '"$INJ"' scroll $((INJECT_W/2)) $((INJECT_H/2)) $dir 160 16 >/dev/null 2>&1; [ $dir = -12 ] && dir=12 || dir=-12; done' & echo $! > $SP/scroll.pid)
+  elif [ -n "${FPS_SCROLL:-}" ]; then $INJ click 600 350 >/dev/null 2>&1; sleep 0.5; (setsid bash -c 'i=0; k=108; while sleep 0.05; do i=$((i+1)); [ $((i % 120)) = 0 ] && { [ $k = 108 ] && k=103 || k=108; }; '"$INJ"' key $k $k $k >/dev/null 2>&1; done' & echo $! > $SP/scroll.pid); fi
   s=$(date +%s%N); g0=$(gpu_active); sleep 10.5
   python3 - <<PY >/dev/null 2>&1
 import socket,json
@@ -107,6 +108,7 @@ PY
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$d-$PAGE$([ $mode != plain ] && echo -$mode)" $((W*2)) $((H*2)) "$s" "$e" "$pace" >> $OUT/legs.tsv
   [ -n "${FPS_SHOT:-}" ] && grim -s 0.25 -o HEADLESS-1 $OUT/leg-$d.png 2>/dev/null  # a screenshot (wlr-screencopy) of the nested output locks the guest page at 30 fps until Safari restarts (NOCOPY.md 17.3): off unless FPS_SHOT=1
 done
+cp ~/.cache/corona/win.log "$OUT/win.log" 2>/dev/null || true
 cleanup
 python3 window/test/fps/fps-summary.py $OUT | tee $OUT/summary.txt
 xz -9 -T2 $OUT/trace 2>/dev/null; say "done: $OUT"

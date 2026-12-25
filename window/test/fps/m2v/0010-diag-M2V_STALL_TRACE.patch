@@ -1,0 +1,426 @@
+diff --git i/crates/metal2vulkan-runtime/src/complete.rs w/crates/metal2vulkan-runtime/src/complete.rs
+index b15eaf14b..d48df043c 100644
+--- i/crates/metal2vulkan-runtime/src/complete.rs
++++ w/crates/metal2vulkan-runtime/src/complete.rs
+@@ -1097,6 +1097,23 @@ pub(crate) fn run(core: Arc<Core>) {
+                     spans: &spans,
+                     expects: !early,
+                 };
++                let trace_item = if crate::stall_trace::enabled() {
++                    let val = retiree.value;
++                    let held_v = retiree.held.unwrap_or(0);
++                    Some(match &retiree.item {
++                        Item::Upload(u) => {
++                            let (tag, num, ent, z_cnt, z_copy, z_bytes, w) = u.stall_info();
++                            (0u8, val, tag, num, ent, z_cnt, z_copy, z_bytes, w, 0u64, 0u64, held_v)
++                        }
++                        Item::CopyIn(_) => (1, val, 0, 0, 0, 0, 0, 0, 0, 0, 0, held_v),
++                        Item::Command { cb, .. } => {
++                            (2, val, 0, 0, 0, 0, 0, 0, 0, cb.queue.number, cb.kernel_start(), held_v)
++                        }
++                        Item::Part => (3, val, 0, 0, 0, 0, 0, 0, 0, 0, 0, held_v),
++                    })
++                } else {
++                    None
++                };
+                 // Its GPU span joins those the later ones' spans lie under: a command buffer's as
+                 // placed, an upload's or a copy-in's by the calibration as it stands.
+                 let (own, recycle) = retiree.retire(&core, completion);
+@@ -1109,6 +1126,7 @@ pub(crate) fn run(core: Arc<Core>) {
+                         end,
+                     });
+                 }
++                let own_run = own.map(|(start, end)| core.ticks.span(start, end));
+                 let own = own
+                     .zip(calibration.as_ref())
+                     .map(|((start, end), calibration)| {
+@@ -1117,6 +1135,36 @@ pub(crate) fn run(core: Arc<Core>) {
+                             calibration.at(&core.ticks, end),
+                         )
+                     });
++                if let Some((kind, val, tag, num, ent, z_cnt, z_copy, z_bytes, w, q, ks, held_v)) =
++                    trace_item
++                {
++                    match kind {
++                        0 => {
++                            let (gs, ge) = own.unwrap_or((0, 0));
++                            let run = own_run.unwrap_or(0);
++                            crate::stall_trace::write(format_args!(
++                                "U val={val} tag={tag} num={num} ent={ent} z={z_cnt}/{z_copy}/{z_bytes} w={w} gs={gs} ge={ge} run={run} seen={seen}"
++                            ));
++                        }
++                        1 => {
++                            let (gs, ge) = own.unwrap_or((0, 0));
++                            let run = own_run.unwrap_or(0);
++                            crate::stall_trace::write(format_args!(
++                                "I val={val} gs={gs} ge={ge} run={run} seen={seen}"
++                            ));
++                        }
++                        2 => {
++                            let (gs, ge) = times.unwrap_or((0, 0));
++                            let run = gpu_run.unwrap_or(0);
++                            crate::stall_trace::write(format_args!(
++                                "C val={val} q={q} ks={ks} gs={gs} ge={ge} run={run} seen={seen} held={held_v}"
++                            ));
++                        }
++                        _ => {
++                            crate::stall_trace::write(format_args!("P val={val} seen={seen}"));
++                        }
++                    }
++                }
+                 if let Some(span) = own.or(times) {
+                     spans.push(span);
+                 }
+@@ -1152,6 +1200,7 @@ pub(crate) fn run(core: Arc<Core>) {
+         }
+         drop(fired);
+         if state.stop && state.flight.is_empty() {
++            crate::stall_trace::flush();
+             break;
+         }
+         if state.lost || (state.flight.is_empty() && state.watched.is_empty()) {
+diff --git i/crates/metal2vulkan-runtime/src/lib.rs w/crates/metal2vulkan-runtime/src/lib.rs
+index fdc31313d..2e43af37e 100644
+--- i/crates/metal2vulkan-runtime/src/lib.rs
++++ w/crates/metal2vulkan-runtime/src/lib.rs
+@@ -72,6 +72,7 @@ mod sampler;
+ mod shadow;
+ mod stage;
+ mod staging;
++mod stall_trace;
+ mod submit;
+ mod submit_calls;
+ mod surface;
+diff --git i/crates/metal2vulkan-runtime/src/release.rs w/crates/metal2vulkan-runtime/src/release.rs
+index c7d92dbd7..cb20fd501 100644
+--- i/crates/metal2vulkan-runtime/src/release.rs
++++ w/crates/metal2vulkan-runtime/src/release.rs
+@@ -215,6 +215,18 @@ pub(crate) fn waits(
+         let Some(file) = aliases.release.take() else {
+             continue;
+         };
++        if crate::stall_trace::enabled() {
++            let mut pfd = libc::pollfd {
++                fd: file.as_raw_fd(),
++                events: libc::POLLIN,
++                revents: 0,
++            };
++            // SAFETY: `pfd` is a valid stack pollfd for one open sync_file fd.
++            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
++            if ready == 0 {
++                crate::stall_trace::note_unsignaled_release();
++            }
++        }
+         match import(core, sync_files, file) {
+             Ok(semaphore) => {
+                 semaphores.push(semaphore);
+diff --git i/crates/metal2vulkan-runtime/src/submit.rs w/crates/metal2vulkan-runtime/src/submit.rs
+index 0a5602629..ae068b60a 100644
+--- i/crates/metal2vulkan-runtime/src/submit.rs
++++ w/crates/metal2vulkan-runtime/src/submit.rs
+@@ -466,6 +466,12 @@ pub(crate) struct Upload {
+     /// release point imported (`crate::release`, on Linux), destroyed once it retires
+     /// ([`answer`](Self::answer)).
+     waits: Vec<vk::Semaphore>,
++    /// Diagnostic tag for `M2V_STALL_TRACE` (0 normal, 1 make, 2 acquire, 3 release, 4 sides).
++    tag: u8,
++    /// Diagnostic zeroing counts recorded by `Upload::home` for `M2V_STALL_TRACE`.
++    z_cnt: u32,
++    z_copy: u32,
++    z_bytes: u64,
+ }
+ 
+ /// A zero fill's buffer and its range of bytes.
+@@ -587,9 +593,26 @@ impl Upload {
+             leading: None,
+             stamps: times::begin_own(core, command),
+             waits: Vec::new(),
++            tag: 0,
++            z_cnt: 0,
++            z_copy: 0,
++            z_bytes: 0,
+         }
+     }
+ 
++    /// Diagnostic fields for `M2V_STALL_TRACE`.
++    pub(crate) fn stall_info(&self) -> (u8, u64, usize, u32, u32, u64, usize) {
++        (
++            self.tag,
++            self.number,
++            self.entries,
++            self.z_cnt,
++            self.z_copy,
++            self.z_bytes,
++            self.waits.len(),
++        )
++    }
++
+     /// Ends the upload's command buffer, its end timestamp the last command
+     /// ([`times::end_own`], [`record::end_own`]).
+     fn end(&self, core: &Core) -> Result<(), vk::Result> {
+@@ -664,6 +687,11 @@ impl Upload {
+             // the transfer destination layout.
+             unsafe { zeroing.record(device, self.command, zeros) };
+             core.counters.texture_cleared(zeroing.bytes);
++            self.z_cnt = self.z_cnt.saturating_add(1);
++            if matches!(zeroing.zero, crate::texture::Zero::Copy { .. }) {
++                self.z_copy = self.z_copy.saturating_add(1);
++            }
++            self.z_bytes = self.z_bytes.saturating_add(zeroing.bytes);
+         }
+         let moves: Vec<_> = zeroings.iter().map(|zeroing| zeroing.home).collect();
+         barrier(moves.as_slice(), &[]);
+@@ -803,7 +831,12 @@ impl Upload {
+             None => core.recorders.take(&core.device)?,
+         };
+         let command = record::next_own(core, hands.insert(recorder))?;
+-        let upload = Upload::recording(core, 0, command, None);
++        let mut upload = Upload::recording(core, 0, command, None);
++        upload.tag = match hand {
++            Hand::Make => 1,
++            Hand::Acquire => 2,
++            Hand::Release => 3,
++        };
+         let device = &core.device;
+         let acquire = hand == Hand::Acquire;
+         let mut barriers = 0;
+@@ -3314,6 +3347,7 @@ pub(crate) fn run(core: Arc<Core>) {
+             core.done.end_all(&core, ended);
+             // The last command buffers this thread ends went to the completion thread first, so
+             // it retires them before it ends.
++            crate::stall_trace::flush();
+             core.done.stop(&core);
+             return;
+         }
+@@ -3677,6 +3711,18 @@ fn submit(
+         lost,
+         ..
+     } = batch;
++    let trace_on = crate::stall_trace::enabled();
++    let t_enter = if trace_on { times::host_time() } else { 0 };
++    let mut t_home0 = 0u64;
++    let mut t_home1 = 0u64;
++    let mut home_imgs = 0usize;
++    let mut home_z_cnt = 0u32;
++    let mut home_z_copy = 0u32;
++    let mut home_z_bytes = 0u64;
++    let mut home_restores = 0usize;
++    let n_ov = overs.len();
++    let n_bk = backs.len();
++    let n_ci = copy_ins.len();
+     let device = &core.device;
+     // What the uploads owe their makings to that still lives (`Work::create`), whatever else they
+     // record.
+@@ -3704,9 +3750,15 @@ fn submit(
+         }
+     }
+     match (sides && kept.is_empty(), empty) {
+-        (true, Some(upload)) => kept.push(upload),
++        (true, Some(mut upload)) => {
++            upload.tag = 4;
++            kept.push(upload);
++        }
+         (true, None) => match record::retried(core, || Upload::begin(core, 0)) {
+-            Ok(upload) => kept.push(upload),
++            Ok(mut upload) => {
++                upload.tag = 4;
++                kept.push(upload);
++            }
+             Err(loss) => ok = ok.and(Err(loss)),
+         },
+         (false, Some(upload)) => {
+@@ -3737,7 +3789,18 @@ fn submit(
+         // The moves home its taking left it (`WorkState::take_uploads`), recorded here, off the
+         // work lock, after its calls' commands.
+         let homes = std::mem::take(&mut last.homing);
++        if trace_on {
++            t_home0 = times::host_time();
++            home_imgs = homes.len();
++            home_restores = homes.iter().filter(|h| h.restore.is_some()).count();
++        }
+         let recorded = last.home(core, &homes);
++        if trace_on {
++            t_home1 = times::host_time();
++            home_z_cnt = last.z_cnt;
++            home_z_copy = last.z_copy;
++            home_z_bytes = last.z_bytes;
++        }
+         core.counters.count_by(Metric::SubmitBarriers, recorded);
+         for upload in earlier {
+             // The upload's command buffer was recording under the work lock, which `close` took
+@@ -3904,6 +3967,12 @@ fn submit(
+     let mut points: Vec<(vk::CommandBuffer, Vec<vk::SemaphoreSubmitInfo<'static>>)> = Vec::new();
+     #[cfg(target_os = "linux")]
+     let mut waited = Vec::new();
++    let t_pts0 = if trace_on {
++        let _ = crate::stall_trace::take_unsignaled_releases();
++        times::host_time()
++    } else {
++        0
++    };
+     let mut parts = self::parts(
+         segments,
+         ahead,
+@@ -3963,6 +4032,18 @@ fn submit(
+             Some(command)
+         },
+     );
++    let t_pts1 = if trace_on { times::host_time() } else { 0 };
++    let n_pts_unsig = if trace_on {
++        crate::stall_trace::take_unsignaled_releases()
++    } else {
++        0
++    };
++    #[cfg(target_os = "linux")]
++    let n_pts: usize = points.iter().map(|(_, w)| w.len()).sum();
++    #[cfg(not(target_os = "linux"))]
++    let n_pts: usize = 0;
++    let n_hands = hands.len();
++    let has_made = u8::from(made.is_some());
+     #[cfg(target_os = "linux")]
+     if !points.is_empty() {
+         for staged in parts.iter_mut().flat_map(|(_, part)| part) {
+@@ -4040,7 +4121,8 @@ fn submit(
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         (core.work.asking).store(true, Ordering::SeqCst);
+         let mut queue = lock(&core.queue);
+-        (core.counters).queue_lock_wait(times::host_time().saturating_sub(asked));
++        let t_lock1 = times::host_time();
++        (core.counters).queue_lock_wait(t_lock1.saturating_sub(asked));
+         // A bind of an import over several dma-bufs since the last submission: this one waits for
+         // it, and every later command, in this submission and after it, is ordered after that
+         // wait (`crate::import::Sparse`).
+@@ -4049,6 +4131,7 @@ fn submit(
+         // No such import on any other host.
+         #[cfg(not(unix))]
+         let owed: Option<(vk::Semaphore, u64)> = None;
++        let has_sparse = u8::from(owed.is_some());
+         if let Some((timeline, value)) = owed {
+             if let Some(first) = parts.first_mut().and_then(|(_, part)| part.first_mut()) {
+                 first.waits.push(
+@@ -4067,6 +4150,7 @@ fn submit(
+             timed = Some(timing);
+             DeviceLoss::of("vkQueueSubmit2")(result)
+         };
++        let t_call0 = if trace_on { times::host_time() } else { 0 };
+         match calls(core, &queue, &parts, 0) {
+             Ok(()) => {}
+             Err((_, result, timing)) if !short_of_memory(result) => ok = Err(lost(result, timing)),
+@@ -4111,7 +4195,37 @@ fn submit(
+                 }
+             }
+         }
++        let t_call1 = if trace_on { times::host_time() } else { 0 };
+         drop(queue);
++        if trace_on {
++            let n_parts = parts.len();
++            let n_infos: usize = parts.iter().map(|(_, p)| infos(p).len()).sum();
++            let n_waits: usize = parts
++                .iter()
++                .flat_map(|(_, p)| p.iter())
++                .map(|s| s.waits.len())
++                .sum();
++            let mut seqs = String::new();
++            let mut qs = String::new();
++            for (i, (cb, pending, _)) in finished.iter().enumerate() {
++                if i > 0 {
++                    seqs.push(',');
++                    qs.push(',');
++                }
++                let _ = std::fmt::Write::write_fmt(&mut seqs, format_args!("{}", pending.seq));
++                let _ = std::fmt::Write::write_fmt(&mut qs, format_args!("{}", cb.queue.number));
++            }
++            if seqs.is_empty() {
++                seqs.push('-');
++                qs.push('-');
++            }
++            crate::stall_trace::write(format_args!(
++                "S val={value} enter={t_enter} home={t_home0}..{t_home1} pts={t_pts0}..{t_pts1} lock={asked}..{t_lock1} call={t_call0}..{t_call1} up={} ci={n_ci} hand={n_hands} made={has_made} rpts={n_pts}/{n_pts_unsig} waits={n_waits} sparse={has_sparse} z={home_z_cnt}/{home_z_copy}/{home_z_bytes} rst={home_restores} himg={home_imgs} ov={n_ov} bk={n_bk} parts={n_parts} infos={n_infos} held={} alone={} q={qs} seq={seqs}",
++                uploads.len(),
++                u8::from(held),
++                alone.unwrap_or(0),
++            ));
++        }
+     }
+     // A command buffer withdrawn from the submission sent none of its commands, so its pair of
+     // timestamps wrote no query (`Pending::stamps_written`), at a loss too.
+diff --git 1/crates/metal2vulkan-runtime/src/stall_trace.rs 2/crates/metal2vulkan-runtime/src/stall_trace.rs
+new file mode 100644
+index 000000000..82d7a731c
+--- /dev/null
++++ 2/crates/metal2vulkan-runtime/src/stall_trace.rs
+@@ -0,0 +1,74 @@
++//! Opt-in submit/completion timestamp trace (`M2V_STALL_TRACE=<path>`), off by default.
++//!
++//! When `M2V_STALL_TRACE` names a file, logs one line per submission (`S`), retired upload (`U`),
++//! retired copy-in (`I`), retired command buffer (`C`), and retired part (`P`), all on
++//! `times::host_time()` nanoseconds, to pinpoint host and GPU waits with timestamps on both sides.
++
++use std::cell::Cell;
++use std::fmt;
++use std::fs::File;
++use std::io::{BufWriter, Write};
++use std::sync::{Mutex, OnceLock};
++
++struct State {
++    out: BufWriter<File>,
++    lines: u32,
++}
++
++static LOG: OnceLock<Option<Mutex<State>>> = OnceLock::new();
++
++thread_local! {
++    static UNSIGNALED_RELEASE_WAITS: Cell<u32> = const { Cell::new(0) };
++}
++
++fn state() -> Option<&'static Mutex<State>> {
++    LOG.get_or_init(|| {
++        let path = std::env::var_os("M2V_STALL_TRACE")?;
++        if path.is_empty() {
++            return None;
++        }
++        let file = File::create(path).ok()?;
++        Some(Mutex::new(State {
++            out: BufWriter::with_capacity(64 * 1024, file),
++            lines: 0,
++        }))
++    })
++    .as_ref()
++}
++
++#[inline]
++pub(crate) fn enabled() -> bool {
++    state().is_some()
++}
++
++pub(crate) fn write(args: fmt::Arguments<'_>) {
++    let Some(lock) = state() else {
++        return;
++    };
++    if let Ok(mut guard) = lock.lock() {
++        let _ = guard.out.write_fmt(args);
++        let _ = guard.out.write_all(b"\n");
++        guard.lines = guard.lines.wrapping_add(1);
++        if guard.lines % 64 == 0 {
++            let _ = guard.out.flush();
++        }
++    }
++}
++
++pub(crate) fn flush() {
++    let Some(lock) = state() else {
++        return;
++    };
++    if let Ok(mut guard) = lock.lock() {
++        let _ = guard.out.flush();
++    }
++}
++
++#[allow(dead_code)]
++pub(crate) fn note_unsignaled_release() {
++    UNSIGNALED_RELEASE_WAITS.with(|c| c.set(c.get().saturating_add(1)));
++}
++
++pub(crate) fn take_unsignaled_releases() -> u32 {
++    UNSIGNALED_RELEASE_WAITS.with(|c| c.replace(0))
++}
