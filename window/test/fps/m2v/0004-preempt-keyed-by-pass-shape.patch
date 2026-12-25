@@ -1,7 +1,7 @@
 From e520d2ad1a89e61b04a6d94683462205a1eb10ad Mon Sep 17 00:00:00 2001
 From: Justin Pfister <git@jjrpf.com>
 Date: Thu, 24 Dec 2026 20:35:42 -0500
-Subject: [PATCH 4/4] preempt keyed by pass shape
+Subject: [PATCH 4/5] preempt keyed by pass shape
 
 ---
  crates/metal2vulkan-runtime/src/pass.rs          | 16 ++++++++++++++++

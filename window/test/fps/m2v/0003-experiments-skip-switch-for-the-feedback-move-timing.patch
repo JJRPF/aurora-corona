@@ -1,7 +1,7 @@
 From daca0922f5de50e432993b9cc96244cd8f1eed65 Mon Sep 17 00:00:00 2001
 From: Justin Pfister <git@jjrpf.com>
 Date: Thu, 24 Dec 2026 20:08:14 -0500
-Subject: [PATCH 3/4] experiments: skip switch for the feedback move (timing
+Subject: [PATCH 3/5] experiments: skip switch for the feedback move (timing
  bound, wrong pictures), preempt: begin a pass in the feedback layout for
  textures an earlier pass had to move (off by default)
 

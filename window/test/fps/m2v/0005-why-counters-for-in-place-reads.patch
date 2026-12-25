@@ -1,0 +1,127 @@
+From 3e314ccf71759df445b3a0ed556f3b285f3e3855 Mon Sep 17 00:00:00 2001
+From: Justin Pfister <git@jjrpf.com>
+Date: Thu, 24 Dec 2026 21:15:17 -0500
+Subject: [PATCH 5/5] why counters for in-place reads
+
+---
+ .../metal2vulkan-runtime/src/pass_timing.rs   | 21 ++++++
+ .../src/render_encoder.rs                     | 67 +++++++++++++------
+ 2 files changed, 68 insertions(+), 20 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass_timing.rs b/crates/metal2vulkan-runtime/src/pass_timing.rs
+index d920116eb..14af74d2e 100644
+--- a/crates/metal2vulkan-runtime/src/pass_timing.rs
++++ b/crates/metal2vulkan-runtime/src/pass_timing.rs
+@@ -293,3 +293,24 @@ pub(crate) unsafe fn after(device: &ash::Device, command: vk::CommandBuffer) {
+ pub(crate) fn skip_feedback_moves() -> bool {
+     with(|s| s.skip).unwrap_or(false)
+ }
++
++static IN_PLACE_WHY: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
++
++/// EXPERIMENT: counts why a texture slot read of an attachment was or was not read in place (0 = in place,
++/// 1 not the fragment table, 2 written, 3 the word does not say own pixel, 4/5/6 attachment lookup, 7 pass is not
++/// of the own inputs form, 8 colour not an input, 9 image/level mismatch, 10 format/swizzle, 11 type/samples),
++/// written to `<M2V_PASS_TIMES>.why` about every 20000 calls.
++pub(crate) fn note_in_place(why: usize) {
++    use std::sync::atomic::Ordering::Relaxed;
++    let Some(file) = std::env::var_os("M2V_PASS_TIMES") else {
++        return;
++    };
++    let total: u64 = IN_PLACE_WHY.iter().map(|c| c.load(Relaxed)).sum();
++    IN_PLACE_WHY[why.min(11)].fetch_add(1, Relaxed);
++    if total % 20000 == 19999 {
++        let counts: Vec<u64> = IN_PLACE_WHY.iter().map(|c| c.load(Relaxed)).collect();
++        let mut path = std::path::PathBuf::from(file);
++        path.as_mut_os_string().push(".why");
++        let _ = std::fs::write(path, format!("{counts:?}\n"));
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 060d8d950..a1caee642 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -5889,33 +5889,60 @@ impl RenderCommandEncoder {
+         (table, slot, access): (usize, u32, Access),
+         texture: &Arc<TextureInner>,
+     ) -> Option<u32> {
+-        if table != FRAGMENT
+-            || access.writes()
+-            || draws.in_place_textures.binary_search(&slot).is_err()
+-        {
+-            return None;
++        let (found, why) = self.in_place_color_why(draws, (table, slot, access), texture);
++        crate::pass_timing::note_in_place(why);
++        found
++    }
++
++    fn in_place_color_why(
++        &self,
++        draws: &Draws,
++        (table, slot, access): (usize, u32, Access),
++        texture: &Arc<TextureInner>,
++    ) -> (Option<u32>, usize) {
++        if table != FRAGMENT {
++            return (None, 1);
++        }
++        if access.writes() {
++            return (None, 2);
++        }
++        if draws.in_place_textures.binary_search(&slot).is_err() {
++            return (None, 3);
+         }
+         let hazard = texture.hazard_id();
+         let mut shared = (self.pass.targets()).filter(|t| t.texture.hazard_id() == hazard);
+-        let target = shared.next()?;
++        let Some(target) = shared.next() else {
++            return (None, 4);
++        };
+         if shared.next().is_some() {
+-            return None;
++            return (None, 5);
+         }
+-        let color = (self.pass.colors.iter().take(IN_PLACE_COLORS as usize))
+-            .position(|t| t.as_ref().is_some_and(|t| std::ptr::eq(t, target)))?;
++        let Some(color) = (self.pass.colors.iter().take(IN_PLACE_COLORS as usize))
++            .position(|t| t.as_ref().is_some_and(|t| std::ptr::eq(t, target)))
++        else {
++            return (None, 6);
++        };
+         let a = &target.attachment;
+         let d = texture.descriptor();
+-        let same = self.own_inputs()
+-            && crate::render_pass::own_input(target)
+-            && !texture.texels()
+-            && texture.image() == a.image
+-            && texture.base() == [a.level, a.layer]
+-            && texture.format() == a.format
+-            && texture.emulation() == FormatEmulation::Direct
+-            && !texture.swizzled()
+-            && d.texture_type == crate::TextureType::Type2D
+-            && d.sample_count == 1;
+-        same.then_some(color as u32)
++        if !self.own_inputs() {
++            return (None, 7);
++        }
++        if !crate::render_pass::own_input(target) {
++            return (None, 8);
++        }
++        if texture.texels() || texture.image() != a.image || texture.base() != [a.level, a.layer] {
++            return (None, 9);
++        }
++        if texture.format() != a.format
++            || texture.emulation() != FormatEmulation::Direct
++            || texture.swizzled()
++        {
++            return (None, 10);
++        }
++        if d.texture_type != crate::TextureType::Type2D || d.sample_count != 1 {
++            return (None, 11);
++        }
++        (Some(color as u32), 0)
+     }
+ 
+     /// The part of a draw that each draw that reaches an attachment of its pass through a texture,
+-- 
+2.98.0
+
