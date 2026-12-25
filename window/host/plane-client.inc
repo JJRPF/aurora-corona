@@ -119,7 +119,7 @@ static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
 			if (probe_on) { uint64_t hh = nc_crop_hash(&wins[i]); wins[i].pr_shows++; if (hh != wins[i].pr_hash) { wins[i].pr_hash = hh; wins[i].pr_changed++; { uint64_t tn = now_ns(); if (wins[i].pr_lastchg && wins[i].pr_gk < 512) { uint64_t g = (tn - wins[i].pr_lastchg) / 1000; wins[i].pr_gap[wins[i].pr_gk++] = g > 0xffffffffu ? 0xffffffffu : (uint32_t)g; } wins[i].pr_lastchg = tn; } probe_hit(&wins[i]); } } } }
 		if (!pp->n) { nc_give_back(s.id, s.release_point); goto out; }
 		pp->active = 1; nc_shows++; nc_ready();
-	} else if (tag == PL_DETACH) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on) { nc_tell_off(&wins[i], 1); nc_leave(&wins[i]); } }
+	} else if (tag == PL_DETACH) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on) { fprintf(stderr, "corona-win: id=%u: Reims detached plane: back to frames\n", wins[i].id); nc_tell_off(&wins[i], 4); nc_leave(&wins[i]); } }
 	else if (tag == PL_FORGET && n >= (ssize_t)sizeof(struct pl_forget)) { struct pl_forget f; memcpy(&f, m, sizeof f); f.id %= NCB; if (nbuf[f.id]) { wl_buffer_destroy(nbuf[f.id]); nbuf[f.id] = 0; } }
 out:
 	for (int i = 0; i < nfds; i++) close(fds[i]);

@@ -388,7 +388,7 @@ static void on_geom(const uint8_t *b, size_t n) {
 	w->inflight = 0;
 	fprintf(stderr, "corona-win: geom id=%u guest has %dx%d (wanted %dx%d)\n", g.id, g.w, g.h, w->sent_w, w->sent_h);
 	/* the app took MORE than we asked for: that is its minimum. Announce it (xdg_toplevel hint); the AX API has no such attribute. */
-	if (w->tl && (g.w > w->sent_w || g.h > w->sent_h)) {
+	if (w->tl && !w->fs && (g.w > w->sent_w || g.h > w->sent_h)) {
 		if (g.w > w->sent_w && g.w > w->minw) w->minw = g.w;
 		if (g.h > w->sent_h && g.h > w->minh) w->minh = g.h;
 		xdg_toplevel_set_min_size(w->tl, w->minw, w->minh); wl_surface_commit(w->surf);
