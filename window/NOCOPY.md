@@ -376,3 +376,12 @@ Same state, 1512x982 (3024x1964 at scale 2), full.html, two legs per session, wi
 Medians: loop ~20/s, input attachments ~32/s, but one input-attachment session (s3) was as slow as loop with 48-50 ms GPU, and one loop session (s1) far slower: the spread between sessions (not within) is still there and not the reload. Not yet checked: image comparison, torn/stale.
 
 REIMS_ANSWER_AT_SHOW=1 (answer each present at its show, hack ignoring in-flight reads, not safe): light page rAF 71.9 unchanged vs 72.0; full.html 58.5 vs 70.6 rAF. The page's rate did not depend on the answer time. A session with the nested output at 144 Hz gave a page rAF of 139.7 with 66.8 presents/s (hz60 run; the 60 Hz mode did not apply): the page can run at the full refresh, so the halving is not fixed.
+
+### 17.6 Answering presents earlier (AGY's patch `REIMS_ANSWER_EARLY`, reviewed): no gain, stays off
+
+The patch (reviewed line by line: `drain_ready` keeps the `reading` hold, so a present is never answered while a window draw may still read the surface it frees; `late` answers only when a refresh passed since the take; off by default) is in the Reims fork's working tree, not committed. 144 Hz nested, input attachments, full.html at 3024x1964, 3 sessions per arm (two legs each), presents/s and GPU ms per frame, page rAF median:
+- off: 24.5/25.5 + 31.6/23.9 (rAF 69), 42.2/19.5 + 40.8/19.9 (72), 41.9/19.4 + 39.8/20.3 (72)
+- late: 11.7/57 (rAF 37), 11.5/58 (36), 17.5/46 (47)
+- show: 41.8/20.1 + 39.4/20.5 (72), 17.2/46 + 16.8/48 (48), 22.3/29 + 22.5/28 (56)
+Torn check (`tear.html` whole page one pure color per frame, 40 `grim` shots per session, `tear-check.py`): 0 torn of 40 in all 9 sessions (two sessions' shots found no page color: window not in the shot). Weak: a cheap page, no GPU load; a stale-frame check is not done.
+Result: the session-to-session spread (GPU ms per frame 19..59 in the same arm, same state) is larger than any effect of the answer time; `show` is no better than `off` (41, 17, 22 vs 24-31, 41, 41), `late` is worse. A wrong picture was not seen, but there is no speed to buy: the patch stays off. The cost that decides is the GPU ms per frame, and it varies by session with the same build and settings: next to look at (host GPU clock/power state per session).

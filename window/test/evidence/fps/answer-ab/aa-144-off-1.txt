@@ -1,0 +1,3 @@
+leg                            Mpx presents gpu/frame heavy n/s heavy ms  passes/s barriers/s
+1512x982-full.html            5.94     24.5      25.5     36.9      6.6      1524       3144
+1512x982-full.html            5.94     31.6      23.9     47.7      6.5      1758       3642

@@ -1,0 +1,6 @@
+<!DOCTYPE html><meta charset=utf-8><body style="margin:0"><canvas id=c></canvas><script>
+// Whole viewport is ONE color per frame, from a 6-color cycle: a screenshot with two colors in it is a torn frame.
+var c=document.getElementById('c'),x=c.getContext('2d'),f=0,cols=['#f00','#0f0','#00f','#ff0','#0ff','#f0f'];
+function r(){c.width=innerWidth;c.height=innerHeight;}r();onresize=r;
+(function t(){x.fillStyle=cols[f++%6];x.fillRect(0,0,c.width,c.height);requestAnimationFrame(t);})();
+</script>
