@@ -1,0 +1,42 @@
+From bf86c489b587edc1d7bf6f51a37bae5465bd8abe Mon Sep 17 00:00:00 2001
+From: Justin Pfister <git@jjrpf.com>
+Date: Fri, 25 Dec 2026 07:44:18 -0500
+Subject: [PATCH] experiment M2V_EXP_LAYOUT (narrow|none), measuring only
+
+---
+ crates/metal2vulkan-runtime/src/pass.rs | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 0151b93ab..fb9b7ea8d 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -972,10 +972,23 @@ pub(crate) fn layout_barrier(
+     old: vk::ImageLayout,
+     new: vk::ImageLayout,
+ ) -> vk::ImageMemoryBarrier2<'static> {
++    // EXPERIMENT (GH-11, measuring only): M2V_EXP_LAYOUT=narrow orders attachment output and fragment
++    // work only, none orders no stage (wrong pictures possible).
++    use vk::PipelineStageFlags2 as S;
++    static EXP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    let (s, d) = match *EXP.get_or_init(|| match std::env::var("M2V_EXP_LAYOUT").as_deref() {
++        Ok("narrow") => 1,
++        Ok("none") => 2,
++        _ => 0,
++    }) {
++        1 => (S::COLOR_ATTACHMENT_OUTPUT | S::FRAGMENT_SHADER | S::LATE_FRAGMENT_TESTS, S::FRAGMENT_SHADER | S::COLOR_ATTACHMENT_OUTPUT | S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS),
++        2 => (S::COLOR_ATTACHMENT_OUTPUT, S::COLOR_ATTACHMENT_OUTPUT),
++        _ => (S::ALL_COMMANDS, S::ALL_COMMANDS),
++    };
+     vk::ImageMemoryBarrier2::default()
+-        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
++        .src_stage_mask(s)
+         .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+-        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
++        .dst_stage_mask(d)
+         .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+         .old_layout(old)
+         .new_layout(new)
+-- 
+2.98.0
+

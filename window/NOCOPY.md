@@ -435,3 +435,7 @@ Sessions agree within a few percent (evidence/fps/tile/ao-*-summary.txt). Scroll
 - Each pass starts and ends with a barrier ALL_COMMANDS -> ALL_COMMANDS (+ layout moves for the full-size images).
 - Experiment `M2V_EXP_BARRIER` (record.rs, measuring only; `none` can give wrong pictures): narrowing (`narrow`) or removing (`none`) the memory barriers the passes owe changed nothing (scroll, input attachments, 2 sessions each): off 16.1/17.3 pres/s 32.7/32.3 ms, narrow 14.2/15.7 33.9/31.6 ms, none 15.3/11.6 33.2/35.6 ms. The memory barriers are not the lever. Layout barriers (image barriers with ALL_COMMANDS) were not changed by it, and are the next suspect, together with the per-pass cost of Metal-style encoders on the tile GPU (~0.37 ms per pass in total).
 - Not yet answered: whether Safari or WindowServer's composite causes the repeated full-screen passes.
+
+### 17.14 Layout barriers (ab18): no lever either
+
+`M2V_EXP_LAYOUT=narrow|none` (pass.rs `layout_barrier`, measuring only) on scroll.html, input attachments, 2 sessions per arm: off 16.7/14.4 presents/s (33.8/34.1 ms GPU per frame), narrow 11.9/14.6 (38.1/31.9 ms), none 9.5/10.2 (33.8/34.9 ms). No gain (`none` is worse, probably a mix of noise and wrong ordering). Together with 17.13 (memory barriers: no gain) the stage masks of the barriers are not the cost of the gaps between passes. Open: the per-pass cost of the guest's ~86 encoders per frame, ~20 of them full-screen LOAD passes.
