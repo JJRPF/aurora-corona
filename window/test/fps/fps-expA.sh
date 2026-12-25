@@ -17,7 +17,7 @@ mkdir -p "$OUT"; SP=$OUT/pids; mkdir -p $SP; exec > >(tee -a "$OUT/log.txt") 2>&
 LEGS=${LEGS:-"1512x982 1264x708 1896x1062 2528x1416 1512x982:timed"}      # points at scale 2 (these are modes the 4K scale 1.5 session offers); px = 2 x
 PAGE=${PAGE:-full.html}
 say() { echo "[$(date +%T)] $*"; }
-cleanup() { say "clean stop"; for f in corona hold kbd http; do [ -f $SP/$f.pid ] && kill $(cat $SP/$f.pid) 2>/dev/null; done; sleep 3
+cleanup() { say "clean stop"; [ -f $SP/sampler.pid ] && kill $(cat $SP/sampler.pid) 2>/dev/null; for f in corona hold kbd http; do [ -f $SP/$f.pid ] && kill $(cat $SP/$f.pid) 2>/dev/null; done; sleep 3
   (cd $ROOT && ./scripts/corona stop >/dev/null 2>&1; window/test/nocopy-hl.sh stop >/dev/null 2>&1); sleep 2; say "stopped"; }
 trap 'cleanup; exit 130' INT TERM
 cd $ROOT
@@ -25,6 +25,7 @@ cd $ROOT
 HL_MODE=${FPS_HL_MODE:-3840x2160@144} HL_SCALE=1.5 window/test/nocopy-hl.sh start || exit 1
 . ~/.cache/corona-nocopy/env; export XDG_RUNTIME_DIR WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 hyprctl dispatch "hl.dsp.focus({ monitor = 'HEADLESS-1' })" >/dev/null
+(setsid window/test/fps/host-sampler.sh $OUT/host.csv >/dev/null 2>&1 & echo $! > $SP/sampler.pid)
 (setsid python3 window/test/fps/repserver.py 8099 $OUT/rep.log >/dev/null 2>&1 & echo $! > $SP/http.pid)
 export REIMS_VGPU_TRACE=$OUT/trace M2V_PASS_TIMES=$OUT/passes.txt CORONA_NOCOPY_QEMU=${CORONA_NOCOPY_QEMU:-$(cat $HOME/.local/share/corona-reims-fps-out/qemu-path.txt)}
 note() { echo "## $*" >> $OUT/host-notes.txt; }
