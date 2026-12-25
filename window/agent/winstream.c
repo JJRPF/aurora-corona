@@ -296,18 +296,24 @@ static void publish(struct gw *g, const unsigned char *base, int bpr, int x0, in
 	for (int y = 0; y < h; y++) memcpy(g->sbuf + (size_t)y * w * 4, base + (size_t)(y0 + y) * bpr + (size_t)x0 * 4, (size_t)w * 4);
 	g->sw = w; g->sh = h; g->sfresh = 1; __atomic_store_n(&g->slock, 0, __ATOMIC_RELEASE);
 }
-static int excl_mode = 1, noshadow, noexcl = 1; static id top_stream, pop_stream; static unsigned long long disp_seq[2];
+static int excl_mode = 1, noshadow, noexcl = 1, sck_idle, sck_throttled; static id top_stream, pop_stream; static unsigned long long disp_seq[2];
+static int disp_w = 1920, disp_h = 1080; static int nocopy_on;
 /* runs on SCK's queue: cut the new frame into the windows' hand-over buffers and wake the main loop.
  * Two streams of the whole display, each with a filter that INCLUDES only certain windows: the top-level windows (and their sheets),
  * and the popups. So other windows (notification banners, other apps) never show, areas outside a window's shape are transparent
  * (rounded corners), and a menu keeps its own alpha instead of showing the window it covers. */
 static void process_frame(int which, CFTypeRef sb, unsigned long long my) {
 	unsigned long long a = now_ns();
+	if (nocopy_on && sck_idle > 0) {
+		int need = 0;
+		for (int i = 0; i < MAXW; i++) { struct gw *k = &gws[i]; if (k->dead || !k->added_ok || (!excl_mode && k->is_popup != which)) continue; if (!k->nc_en) { need = 1; break; } }
+		if (!need) return;
+	}
 	CFTypeRef pb = CMSampleBufferGetImageBuffer(sb); if (!pb) return;       /* idle frames carry no image */
 	unsigned long long l0 = now_ns(); CVPixelBufferLockBaseAddress(pb, 1); unsigned long long l1 = now_ns(); __atomic_fetch_add(&acc_lock_ns, l1 - l0, __ATOMIC_RELAXED);
 	int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb), bpr = (int)CVPixelBufferGetBytesPerRow(pb); const unsigned char *base = CVPixelBufferGetBaseAddress(pb);
 	if (base && w > 0 && h > 0) {
-		for (int i = 0; i < MAXW; i++) { struct gw *k = &gws[i]; if (k->dead || !k->added_ok || (!excl_mode && k->is_popup != which)) continue;
+		for (int i = 0; i < MAXW; i++) { struct gw *k = &gws[i]; if (k->dead || !k->added_ok || (nocopy_on && sck_idle > 0 && k->nc_en) || (!excl_mode && k->is_popup != which)) continue;
 			int x0 = (k->ox < 0 ? 0 : k->ox) * sc, y0 = (k->oy < 0 ? 0 : k->oy) * sc, cw = k->cw * sc, ch = k->ch * sc; if (x0 + cw > w) cw = w - x0; if (y0 + ch > h) ch = h - y0; publish(k, base, bpr, x0, y0, cw, ch, my); }
 		__atomic_fetch_add(&acc_pub_ns, now_ns() - l1, __ATOMIC_RELAXED);
 		static int dbg; if (dbg++ % 200 == 5) printf("dbg: stream %d lock %.1f ms (%dx%d)\n", which, (l1 - l0) / 1e6, w, h);
@@ -345,12 +351,17 @@ static void out_cb(id self, SEL cmd, id stream, CFTypeRef sb, long type) {
 	int at = (ring_head + ring_n) % RING; ring[at].sb = CFRetain(sb); ring[at].which = which; ring[at].my = my; ring_n++;
 	__atomic_store_n(&ring_lock, 0, __ATOMIC_RELEASE); dispatch_semaphore_signal(work_sem);
 }
-static int disp_w = 1920, disp_h = 1080; static int nocopy_on;
 static id make_config(int fps) {
 	id conf = m0(m0(objc_getClass("SCStreamConfiguration"), "alloc"), "init");
 	mu(conf, "setWidth:", (unsigned long)disp_w * sc); mu(conf, "setHeight:", (unsigned long)disp_h * sc); mu(conf, "setPixelFormat:", 0x42475241 /* 'BGRA' */); mu(conf, "setShowsCursor:", 0); mu(conf, "setQueueDepth:", 8);
 	if (noshadow && ((char (*)(id, SEL, SEL))objc_msgSend_p)(conf, sel_registerName("respondsToSelector:"), sel_registerName("setIgnoreShadowsDisplay:"))) mu(conf, "setIgnoreShadowsDisplay:", 1);
 	struct cmtime iv = { 1, fps, 1, 0 }; ((void (*)(id, SEL, struct cmtime))objc_msgSend_p)(conf, sel_registerName("setMinimumFrameInterval:"), iv);
+	return conf;
+}
+static id make_idle_config(void) {
+	id conf = m0(m0(objc_getClass("SCStreamConfiguration"), "alloc"), "init");
+	mu(conf, "setWidth:", 16); mu(conf, "setHeight:", 16); mu(conf, "setPixelFormat:", 0x42475241 /* 'BGRA' */); mu(conf, "setShowsCursor:", 0); mu(conf, "setQueueDepth:", 3);
+	struct cmtime iv = { 60, 1, 1, 0 }; ((void (*)(id, SEL, struct cmtime))objc_msgSend_p)(conf, sel_registerName("setMinimumFrameInterval:"), iv);
 	return conf;
 }
 static int sck_init(void) {
@@ -388,7 +399,13 @@ static id filter_for(const int *ids, int n) {
 	disp_w = (int)mcount(d0, "width"); disp_h = (int)mcount(d0, "height");
 	return ((id (*)(id, SEL, id, id))objc_msgSend_p)(m0(objc_getClass("SCContentFilter"), "alloc"), sel_registerName("initWithDisplay:includingWindows:"), d0, arr);
 }
-static void stop_stream(id *st) { if (!*st) return; id old = *st; *st = 0; g_err = 0; ((void (*)(id, SEL, void *))objc_msgSend_p)(old, sel_registerName("stopCaptureWithCompletionHandler:"), mkblock((void *)start_done)); wait_sem(2000); }
+static void stop_stream(id *st) { if (!*st) return; id old = *st; *st = 0; if (st == &top_stream) sck_throttled = 0; g_err = 0; ((void (*)(id, SEL, void *))objc_msgSend_p)(old, sel_registerName("stopCaptureWithCompletionHandler:"), mkblock((void *)start_done)); wait_sem(2000); }
+static int update_stream_config(id st, id conf) {
+	if (!st) return 0; g_err = 0; while (dispatch_semaphore_wait(sem_done, 0) == 0) { }
+	((void (*)(id, SEL, id, void *))objc_msgSend_p)(st, sel_registerName("updateConfiguration:completionHandler:"), conf, mkblock((void *)start_done));
+	if (!wait_sem(2000) || g_err) { printf("sck: config update failed: %s\n", errtext(g_err)); return 0; }
+	return 1;
+}
 /* make the stream show exactly these windows: start it, or change its filter */
 static int apply_filter(id *st, const int *ids, int n) {
 	if (n == 0) { stop_stream(st); return 1; }
@@ -408,8 +425,17 @@ static void sck_sync(void) {
 		if (nocopy_on) {       /* every window on the no-copy route: nothing is captured, and the capture costs the guest a copy per frame (measured in the guest log: 20 to 50 ms each); the stream comes back when a window needs frames */
 			static unsigned long long idle_since; int need = 0, any = 0;
 			for (int i = 0; i < MAXW; i++) { struct gw *g = &gws[i]; if (g->dead) continue; any = 1; if (!g->nc_en) need = 1; }
-			if (any && !need) { if (!idle_since) idle_since = now_ns(); /* the capture stream is left running: stopping it saved nothing measurable and starting it again cost about 2 s on the first input after a fall back */ (void)idle_since; return; }
-			idle_since = 0; }
+			if (any && !need) {
+				if (!idle_since) idle_since = now_ns();
+				if (top_stream && now_ns() - idle_since > 1000000000ull) {
+					if (sck_idle == 2 && !sck_throttled) { unsigned long long a = now_ns(); if (update_stream_config(top_stream, make_idle_config())) { sck_throttled = 1; printf("sck: display stream throttled (%llu ms)\n", (now_ns() - a) / 1000000); } }
+					else if (sck_idle == 3) { unsigned long long a = now_ns(); stop_stream(&top_stream); printf("sck: display stream stopped (%llu ms)\n", (now_ns() - a) / 1000000); }
+				}
+				return;
+			}
+			idle_since = 0;
+			if (top_stream && sck_throttled) { unsigned long long a = now_ns(); if (update_stream_config(top_stream, make_config(g_fps))) { sck_throttled = 0; printf("sck: display stream resumed (%llu ms)\n", (now_ns() - a) / 1000000); } }
+		}
 		if (!top_stream && now_ns() >= next_try[0]) { int dummy = 0; unsigned long long a = now_ns(); if (apply_filter(&top_stream, &dummy, 1)) printf("sck: display stream started (%llu ms)\n", (now_ns() - a) / 1000000); else next_try[0] = now_ns() + 1000000000ull; }
 		return; }
 	int tid[MAXTOP + 8], nt = 0, pid[MAXW], np = 0;
@@ -727,7 +753,7 @@ int main(int argc, char **argv) {
 	if (argc < 2) { printf("usage: winstream OWNER|#ID... [fps=5] [host=10.0.2.2] [port=7077] [secs=60]\n"); return 2; }
 	int fps = 5, port = 7077, secs = 60; unsigned char ip[4] = { 10, 0, 2, 2 }; const char *want[MAXW]; int nwant = 0;
 	for (int i = 1; i < argc; i++) {
-		if (!strcmp(argv[i], "nocopy=1")) nocopy_on = 1; else if (!strcmp(argv[i], "nosend=1")) nosend_px = 1; else if (!memcmp(argv[i], "workers=", 8)) nwork = atoi(argv[i] + 8); else if (!memcmp(argv[i], "inflight=", 9)) max_inflight = atoi(argv[i] + 9); else if (!strcmp(argv[i], "dumpnc=1")) dumpnc = 1; else if (!strcmp(argv[i], "clip=1")) clip_on = 1; else if (!strcmp(argv[i], "filt=exclude")) { excl_mode = 1; noexcl = 0; } else if (!strcmp(argv[i], "filt=include")) { excl_mode = 0; noexcl = 0; } else if (!memcmp(argv[i], "radius=", 7)) corner_r = atoi(argv[i] + 7); else if (!strcmp(argv[i], "filt=none")) { excl_mode = 1; noexcl = 1; } else if (!strcmp(argv[i], "noshadow=1")) noshadow = 1; else if (!memcmp(argv[i], "sck=", 4)) use_sck = argv[i][4] != '0'; else if (!memcmp(argv[i], "app=", 4)) app_name = argv[i] + 4; else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
+		if (!strcmp(argv[i], "nocopy=1")) nocopy_on = 1; else if (!strcmp(argv[i], "sckidle=old")) sck_idle = 0; else if (!strcmp(argv[i], "sckidle=skip")) sck_idle = 1; else if (!strcmp(argv[i], "sckidle=throttle")) sck_idle = 2; else if (!strcmp(argv[i], "sckidle=stop")) sck_idle = 3; else if (!strcmp(argv[i], "nosend=1")) nosend_px = 1; else if (!memcmp(argv[i], "workers=", 8)) nwork = atoi(argv[i] + 8); else if (!memcmp(argv[i], "inflight=", 9)) max_inflight = atoi(argv[i] + 9); else if (!strcmp(argv[i], "dumpnc=1")) dumpnc = 1; else if (!strcmp(argv[i], "clip=1")) clip_on = 1; else if (!strcmp(argv[i], "filt=exclude")) { excl_mode = 1; noexcl = 0; } else if (!strcmp(argv[i], "filt=include")) { excl_mode = 0; noexcl = 0; } else if (!memcmp(argv[i], "radius=", 7)) corner_r = atoi(argv[i] + 7); else if (!strcmp(argv[i], "filt=none")) { excl_mode = 1; noexcl = 1; } else if (!strcmp(argv[i], "noshadow=1")) noshadow = 1; else if (!memcmp(argv[i], "sck=", 4)) use_sck = argv[i][4] != '0'; else if (!memcmp(argv[i], "app=", 4)) app_name = argv[i] + 4; else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "secs=", 5)) secs = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "display=", 8)) { }
 		else if (!memcmp(argv[i], "host=", 5)) { const char *s = argv[i] + 5; for (int k = 0; k < 4; k++) { ip[k] = (unsigned char)atoi(s); while (*s && *s != '.') s++; if (*s) s++; } }
@@ -788,7 +814,7 @@ int main(int argc, char **argv) {
 	unsigned long long t0 = now_ns(), last_perf = t0;
 	while ((now_ns() - t0) / 1000000000ull < (unsigned long long)secs) {
 		unsigned long long ts = now_ns(); int alive = 0;
-		scan_windows(); for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead) send_menus(&gws[k]); fs_poll(); if (use_sck) sck_sync(); clip_poll(); nc_update();
+		scan_windows(); for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead) send_menus(&gws[k]); fs_poll(); if (sck_idle >= 2) { nc_update(); if (use_sck) sck_sync(); } else { if (use_sck) sck_sync(); nc_update(); } clip_poll();
 		for (int i = 0; i < ngw; i++) { if (gws[i].dead) continue; if (!gws[i].is_popup) alive++; if (nocopy_on && gws[i].nc_en) continue; if (!(use_sck ? stream_sck(&gws[i]) : stream_one(&gws[i]))) goto done; }
 		if (!alive && app_name) {      /* an app can close a start-up window and open the real one: wait a little before ending */
 			if (!empty_since) empty_since = now_ns(); if (now_ns() - empty_since > (total_sent ? 4000000000ull : 60000000000ull)) { printf("every streamed window is gone\n"); break; }
