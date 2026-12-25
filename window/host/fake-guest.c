@@ -67,10 +67,20 @@ static struct cw_rect clip(struct fw *w, int x, int y, int bw, int bh) {
 	int x1 = x + bw, y1 = y + bh; if (x < 0) x = 0; if (y < 0) y = 0; if (x1 > w->w) x1 = w->w; if (y1 > w->h) y1 = w->h;
 	return (struct cw_rect){ x, y, x1 > x ? x1 - x : 0, y1 > y ? y1 - y : 0 };
 }
+static int g_scale = 1;
 static void send_add(struct fw *w, int px, int py) {
 	const char *app = "corona.fake"; char title[64]; snprintf(title, sizeof title, w->kind == CW_KIND_POPUP ? "popup" : (w->id == 1 ? "Fake window one" : "Fake window two (min 400x300)"));
-	struct cw_win_add a = { w->id, w->kind, w->parent, w->w, w->h, 1000, w->minw, w->minh, 0, 0, px, py, (uint16_t)strlen(app), (uint16_t)strlen(title) };
+	struct cw_win_add a = { w->id, w->kind, w->parent, w->w, w->h, (uint32_t)(g_scale * 1000), w->minw, w->minh, 0, 0, px, py, (uint16_t)strlen(app), (uint16_t)strlen(title) };
 	char x[256]; memcpy(x, app, a.applen); memcpy(x + a.applen, title, a.titlelen); sendm(CW_WIN_ADD, &a, sizeof a, x, a.applen + a.titlelen);
+}
+static void send_nc_rect(struct fw *w, int x, int y, int dw, int dh) {
+	int rw = w->w * g_scale, rh = w->h * g_scale;
+	if (x + rw > dw) rw = dw - x;
+	if (y + rh > dh) rh = dh - y;
+	if (rw < 1) rw = 1;
+	if (rh < 1) rh = 1;
+	struct cw_nc_rect r = { w->id, x, y, rw, rh, 1, dw, dh };
+	sendm(CW_NC_RECT, &r, sizeof r, NULL, 0);
 }
 static void send_title(struct fw *w, const char *t) {
 	struct cw_win_title m = { w->id, (uint16_t)strlen(t), 0 }; sendm(CW_WIN_TITLE, &m, sizeof m, t, m.titlelen);
@@ -166,12 +176,16 @@ static void handle_fake_menu_act(const uint8_t *b, size_t n) {
 }
 int main(int argc, char **argv) {
 	int port = 7077, n = 2, fps = 60, W = 640, H = 400, menu_mode = 0; double secs = 10; int die = 0;
+	int nc_mode = 0, nc_x = 0, nc_y = 0, disp_w = 3024, disp_h = 1964;
 	for (int i = 1; i < argc; i++) {
 		if (!strchr(argv[i], '=')) { if (i == 1) port = atoi(argv[i]); else if (i == 2) secs = atof(argv[i]); else if (i == 3) n = atoi(argv[i]); continue; }
 		if (!strncmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5); else if (!strncmp(argv[i], "secs=", 5)) secs = atof(argv[i] + 5);
 		else if (!strncmp(argv[i], "n=", 2)) n = atoi(argv[i] + 2); else if (!strncmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4);
 		else if (!strcmp(argv[i], "mode=die")) die = 1; else if (!strcmp(argv[i], "menus=host")) menu_mode = 1; else if (!strcmp(argv[i], "menus=old")) menu_mode = 2;
 		else if (!strncmp(argv[i], "clockoff=", 9)) clock_off = (int64_t)(atof(argv[i] + 9) * 1e9); else if (!strncmp(argv[i], "size=", 5)) sscanf(argv[i] + 5, "%dx%d", &W, &H);
+		else if (!strncmp(argv[i], "scale=", 6)) { g_scale = atoi(argv[i] + 6); if (g_scale < 1) g_scale = 1; }
+		else if (!strncmp(argv[i], "ncrect=", 7)) { if (sscanf(argv[i] + 7, "%d,%d", &nc_x, &nc_y) == 2) nc_mode = 1; }
+		else if (!strncmp(argv[i], "disp=", 5)) sscanf(argv[i] + 5, "%dx%d", &disp_w, &disp_h);
 	}
 	if (n < 1 || n > 6) n = 2;
 	if (fps < 1) fps = 60;
@@ -185,6 +199,7 @@ int main(int argc, char **argv) {
 		ws[i] = (struct fw){ .id = (uint32_t)i + 1, .w = W, .h = H, .live = 1, .sqx = -100, .sqy = -100 }; if (i == 1) { ws[i].minw = 400; ws[i].minh = 300; }
 		background(&ws[i]); send_add(&ws[i], 0, 0);
 		struct cw_rect all = { 0, 0, ws[i].w, ws[i].h }; send_frame(&ws[i], &all, 1);
+		if (nc_mode) send_nc_rect(&ws[i], nc_x, nc_y, disp_w, disp_h);
 		if (menu_mode > 0) {
 			const char *ms = "FakeApp\nFile\nEdit\nView\nTall\nEmpty\n";
 			struct cw_menus mm = { ws[i].id, 6, (uint32_t)strlen(ms) };
@@ -252,10 +267,12 @@ int main(int argc, char **argv) {
 		for (int i = 0; i < n; i++) if (ws[i].live && ws[i].want_w && now() >= ws[i].apply_at) {   /* the app "redraws" a little later */
 			struct fw *w = &ws[i]; int nw2 = w->want_w < w->minw ? w->minw : w->want_w, nh = w->want_h < w->minh ? w->minh : w->want_h;
 			w->w = nw2; w->h = nh; w->want_w = w->want_h = 0; background(w); w->barx = 0; w->sqx = w->sqy = -100;
-			struct cw_win_geom g = { w->id, nw2, nh, 1000 }; sendm(CW_WIN_GEOM, &g, sizeof g, NULL, 0);
-			struct cw_rect all = { 0, 0, nw2, nh }; send_frame(w, &all, 1); fprintf(stderr, "fake-guest: id=%u now %dx%d\n", w->id, nw2, nh);
+			struct cw_win_geom g = { w->id, nw2, nh, (uint32_t)(g_scale * 1000) }; sendm(CW_WIN_GEOM, &g, sizeof g, NULL, 0);
+			if (nc_mode) send_nc_rect(w, nc_x, nc_y, disp_w, disp_h);
+			else { struct cw_rect all = { 0, 0, nw2, nh }; send_frame(w, &all, 1); }
+			fprintf(stderr, "fake-guest: id=%u now %dx%d\n", w->id, nw2, nh);
 		}
-		if (t - last >= 1.0 / fps) {
+		if (!nc_mode && t - last >= 1.0 / fps) {
 			last = t;
 			for (int i = 0; i < n; i++) if (ws[i].live) {
 				struct fw *w = &ws[i]; int by = w->h / 2 - 10; struct cw_rect old = clip(w, w->barx, by, 40, 20); restore(w, w->barx, by, 40, 20);

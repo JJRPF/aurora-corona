@@ -24,7 +24,7 @@ static unsigned dev_major, dev_minor; static struct zwp_linux_dmabuf_feedback_v1
 static uint32_t xr24_n; static uint64_t xr24_mod[16];
 static struct { uint32_t fmt, pad; uint64_t mod; } *ftable; static size_t nftable;
 static uint32_t wrel_h[MAXWIN], bufrel_h[NCB]; static uint64_t wnext[MAXWIN]; static struct wp_linux_drm_syncobj_timeline_v1 *rel_tl[MAXWIN], *acq_tl;
-static struct wl_buffer *nbuf[NCB]; static struct { uint32_t w, h; } nbsz[NCB];
+static struct wl_buffer *nbuf[NCB], *nc_dmg_buf; static struct { uint32_t w, h; } nbsz[NCB];
 struct npend { int active, buf, n; uint64_t release_point, t, t_replaced; int idx[MAXWIN]; uint64_t point[MAXWIN]; } npend[16];
 static uint64_t nc_shows, nc_gaveback, nc_forced, nc_detaches, nc_recoveries, nc_detach_ns;
 static uint64_t nc_stat_t, nc_stat_shows, nc_stat_back, nc_stat_forced;
@@ -72,9 +72,62 @@ static int nc_init(void) {
 	fprintf(stderr, "corona-win: no-copy route on, socket %s, compositor device %u:%u, %u XR24 modifiers, release=%s\n", nc_path, dev_major, dev_minor, xr24_n, nc_use_evfd ? "eventfd" : "poll");
 	nc_on_env = 1; return 1;
 }
+/* Hyprland 0.57.2 CWLSurface::computeDamage() intersects buffer damage with viewport.source without subtracting
+ * viewport.source.pos(), leaving top (sy>0) or left (sx>0) strips undamaged until cursor crossover. A synced 1x1
+ * transparent subsurface with destination=(dest_w, dest_h) and NO viewport source (hasSource == false) commits
+ * atomically with w->surf and emits full-tile damage starting at (tile_x, tile_y). */
+static int nc_dmg_ensure(struct win *w) {
+	if (!subc || !vpr || !shm || !w->surf || w->kind != CW_KIND_TOPLEVEL) return 0;
+	if (!nc_dmg_buf) {
+		int fd = memfd_create("corona-nc-dmg", MFD_CLOEXEC);
+		if (fd < 0 || ftruncate(fd, 4) < 0) { if (fd >= 0) close(fd); return 0; }
+		struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, 4);
+		nc_dmg_buf = wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, WL_SHM_FORMAT_ARGB8888);
+		wl_shm_pool_destroy(pool); close(fd);
+		if (!nc_dmg_buf) return 0;
+	}
+	if (!w->nc_dmg_s) {
+		w->nc_dmg_s = wl_compositor_create_surface(comp);
+		w->nc_dmg_sub = wl_subcompositor_get_subsurface(subc, w->nc_dmg_s, w->surf);
+		wl_subsurface_set_sync(w->nc_dmg_sub);
+		wl_subsurface_set_position(w->nc_dmg_sub, 0, 0);
+		wl_subsurface_place_above(w->nc_dmg_sub, w->surf);
+		struct wl_region *empty = wl_compositor_create_region(comp);
+		wl_surface_set_input_region(w->nc_dmg_s, empty);
+		wl_surface_set_opaque_region(w->nc_dmg_s, empty);
+		wl_region_destroy(empty);
+		w->nc_dmg_vp = wp_viewporter_get_viewport(vpr, w->nc_dmg_s);
+		w->nc_dmg_att = 0;
+	}
+	return w->nc_dmg_s && w->nc_dmg_vp;
+}
+static void nc_dmg_hide(struct win *w) {
+	if (!w->nc_dmg_s || !w->nc_dmg_att) return;
+	wl_surface_attach(w->nc_dmg_s, NULL, 0, 0);
+	wl_surface_commit(w->nc_dmg_s);
+	w->nc_dmg_att = 0;
+}
+static void nc_dmg_destroy(struct win *w) {
+	if (w->nc_dmg_vp) { wp_viewport_destroy(w->nc_dmg_vp); w->nc_dmg_vp = NULL; }
+	if (w->nc_dmg_sub) { wl_subsurface_destroy(w->nc_dmg_sub); w->nc_dmg_sub = NULL; }
+	if (w->nc_dmg_s) { wl_surface_destroy(w->nc_dmg_s); w->nc_dmg_s = NULL; }
+	w->nc_dmg_att = 0;
+}
+static void nc_dmg_sync(struct win *w) {
+	if (w->nc_live && (w->nc_sx > 0 || w->nc_sy > 0) && w->nc_dst_w > 0 && w->nc_dst_h > 0) {
+		if (!nc_dmg_ensure(w)) return;
+		wl_surface_attach(w->nc_dmg_s, nc_dmg_buf, 0, 0);
+		w->nc_dmg_att = 1;
+		wp_viewport_set_destination(w->nc_dmg_vp, w->nc_dst_w, w->nc_dst_h);
+		wl_surface_damage(w->nc_dmg_s, 0, 0, w->nc_dst_w, w->nc_dst_h);
+		wl_surface_commit(w->nc_dmg_s);
+	} else {
+		nc_dmg_hide(w);
+	}
+}
 static void nc_send(const void *m, size_t n) { if (nc_fd >= 0) send(nc_fd, m, n, MSG_DONTWAIT | MSG_NOSIGNAL); }
 /* back to shared-memory frames: the compositor refuses a buffer without sync points on a surface that has a sync object, so the object goes first */
-static void nc_detach(struct win *w) { w->nc_on = w->nc_live = w->nc_leaving = 0; w->nc_buf = -1; w->nc_pt = 0; if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; } }
+static void nc_detach(struct win *w) { nc_dmg_hide(w); w->nc_on = w->nc_live = w->nc_leaving = 0; w->nc_buf = -1; w->nc_pt = 0; if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; } }
 static void nc_leave(struct win *w) { nc_detach(w); w->dirty = w->shadow != NULL; w->dx0 = w->dy0 = 0; w->dx1 = w->fw; w->dy1 = w->fh; }
 static void nc_tell_off(struct win *w, uint32_t why) { use(w); struct cw_nc_off o = { w->id, why }; send_msg(CW_NC_OFF, &o, sizeof o); }
 static void nc_give_back(int buf, uint64_t pt) { drmSyncobjTimelineSignal(drmfd, &bufrel_h[buf], &pt, 1); nc_gaveback++; }
@@ -138,10 +191,11 @@ static int nc_source(struct win *w, int buf, int *sx, int *sy, int *sw, int *sh)
 	if (rx + aw > w->nc_dw) aw = w->nc_dw - rx;
 	if (ry + ah > w->nc_dh) ah = w->nc_dh - ry;
 	if (aw <= 0 || ah <= 0) return 0;
-	int tw = w->pend_w > 0 ? w->pend_w : (aw + q - 1) / q;
-	int th = w->pend_h > 0 ? w->pend_h : (ah + q - 1) / q;
-	int cw = fit_scale ? aw : (tw * q < aw ? tw * q : aw);
-	int ch = fit_scale ? ah : (th * q < ah ? th * q : ah);
+	int tw = w->pend_w > 0 ? w->pend_w : to_host_pt((aw + q - 1) / q);
+	int th = w->pend_h > 0 ? w->pend_h : to_host_pt((ah + q - 1) / q);
+	int gtw = to_guest_pt(tw), gth = to_guest_pt(th);
+	int cw = fit_scale ? aw : (gtw * q < aw ? gtw * q : aw);
+	int ch = fit_scale ? ah : (gth * q < ah ? gth * q : ah);
 	if (!fit_scale) { if (cw >= q) cw = (cw / q) * q; if (ch >= q) ch = (ch / q) * q; }
 	if (cw <= 0 || ch <= 0) return 0;
 	/* the rectangle is in the guest screen's pixels; the ring may be another size (Reims scales the screen to its window: a 4K screen at scale 1.5), so the same part, in the ring's pixels */
@@ -162,6 +216,7 @@ static int nc_attach(struct win *w, int buf, uint64_t acq, uint64_t *pt) {
 	wl_surface_attach(w->surf, nbuf[buf], 0, 0); wl_surface_damage_buffer(w->surf, sx, sy, sw, sh);
 	wp_linux_drm_syncobj_surface_v1_set_acquire_point(w->nc_ss, acq_tl, acq >> 32, (uint32_t)acq);
 	wp_linux_drm_syncobj_surface_v1_set_release_point(w->nc_ss, rel_tl[idx], *pt >> 32, (uint32_t)*pt);
+	nc_dmg_sync(w);
 	wl_surface_commit(w->surf); w->dirty = 0; w->commits++; stats_on_commit(w, now_ns(), 1);
 	if (nc_use_evfd && nc_evfd >= 0) {
 		struct drm_syncobj_eventfd ev = { .handle = wrel_h[idx], .flags = 0, .point = *pt, .fd = nc_evfd, .pad = 0 };
@@ -323,12 +378,13 @@ static void nc_rect(const uint8_t *b, size_t n) {
 		int sx, sy, sw, sh;
 		if (nc_source(w, w->nc_buf, &sx, &sy, &sw, &sh)) {
 			w->nc_sx = sx; w->nc_sy = sy; w->nc_sw = sw; w->nc_sh = sh;
-			fit(w); wl_surface_commit(w->surf);
+			fit(w); nc_dmg_sync(w); wl_surface_commit(w->surf);
 		}
 	}
 }
 static void nc_win_gone(struct win *w) {      /* the window is destroyed: its release points will never be signalled by the compositor, so we do it */
-	int idx = (int)(w - wins); if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; }
+	int idx = (int)(w - wins); nc_dmg_destroy(w);
+	if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; }
 	if (nc_on_env && wnext[idx]) { uint64_t pt = wnext[idx]; drmSyncobjTimelineSignal(drmfd, &wrel_h[idx], &pt, 1); }
 }
 static void nc_stats(void) { if (nc_on_env) fprintf(stderr, "corona-win: no-copy: %llu shows, %llu buffers given back, %llu forced\n", (unsigned long long)nc_shows, (unsigned long long)nc_gaveback, (unsigned long long)nc_forced); }

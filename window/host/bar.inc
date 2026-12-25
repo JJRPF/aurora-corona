@@ -81,7 +81,7 @@ static const struct wl_buffer_listener bar_buf_l = { bar_release };
 static void bar_draw(struct win *w) {
 	struct bar *b = bar_of(w); if (!b->vis || w->kind != CW_KIND_TOPLEVEL || !w->surf || !subc) return;
 	int sc = w->sc > 0 ? w->sc : 1, cw = 0, ch = 0; win_content_pts(w, &cw, &ch);
-	int tw = w->pend_w > 0 ? w->pend_w : cw; if (tw < 120) return;
+	int tw = w->pend_w > 0 ? w->pend_w : to_host_pt(cw); if (tw < 120) return;
 	if (!b->s) { b->s = wl_compositor_create_surface(comp); b->sub = wl_subcompositor_get_subsurface(subc, b->s, w->surf); wl_subsurface_set_position(b->sub, 0, 0); wl_subsurface_set_desync(b->sub); b->owner = w; }
 	b->w_pts = tw; int pw = tw * sc, ph = BAR_H * sc, stride = pw * 4; size_t size = (size_t)stride * (size_t)ph;
 	int fd = memfd_create("corona-bar", MFD_CLOEXEC); if (fd < 0 || ftruncate(fd, (off_t)size) < 0) { if (fd >= 0) close(fd); return; }
@@ -124,6 +124,7 @@ static void bar_hide(struct win *w) {
 	if (!b->vis || !b->s) { b->vis = 0; return; }
 	b->vis = 0; b->hover = 0;
 	if (bar_ptr == b) bar_ptr = NULL;
+	wl_surface_set_opaque_region(b->s, NULL);
 	wl_surface_attach(b->s, NULL, 0, 0); wl_surface_commit(b->s);
 }
 static void bar_destroy(struct win *w) { struct bar *b = bar_of(w); if (bar_ptr == b) bar_ptr = NULL; if (b->sub) wl_subsurface_destroy(b->sub); if (b->s) wl_surface_destroy(b->s); memset(b, 0, sizeof *b); }
@@ -149,7 +150,7 @@ static void bar_tick(void) {
 		if (!wins[i].used || wins[i].kind != CW_KIND_TOPLEVEL) continue;
 		struct bar *b = &bars[i]; struct win *w = &wins[i];
 		if (bar_mode == BAR_ALWAYS && !b->vis && w->configured && w->fw > 0) { bar_show(w); continue; }
-		if (b->vis) { int cw = 0, ch = 0; win_content_pts(w, &cw, &ch); int tw = w->pend_w > 0 ? w->pend_w : cw; if (tw != b->w_pts) { b->ign_ns = t + 300000000ull; bar_draw(w); if (bar_ptr == b) bar_motion(b, b->px); } }      /* the tile was resized (full screen, floating): lay the bar out again, its buttons moved */
+		if (b->vis) { int cw = 0, ch = 0; win_content_pts(w, &cw, &ch); int tw = w->pend_w > 0 ? w->pend_w : to_host_pt(cw); if (tw != b->w_pts) { b->ign_ns = t + 300000000ull; bar_draw(w); if (bar_ptr == b) bar_motion(b, b->px); } }      /* the tile was resized (full screen, floating): lay the bar out again, its buttons moved */
 		if (b->rest_ns && t - b->rest_ns >= BAR_REST_NS) bar_show(w);
 		if (bar_mode == BAR_ALWAYS) continue;
 		if (b->hold_ns && t > b->hold_ns) b->hold_ns = 0;

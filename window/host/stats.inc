@@ -111,8 +111,8 @@ static void stats_draw_win(struct win *w, uint64_t now) {
 	int sc = w->sc > 0 ? w->sc : 1;
 	int cw = 0, ch = 0;
 	win_content_pts(w, &cw, &ch);
-	int tw = w->pend_w > 0 ? w->pend_w : cw;
-	int th = w->pend_h > 0 ? w->pend_h : ch;
+	int tw = w->pend_w > 0 ? w->pend_w : to_host_pt(cw);
+	int th = w->pend_h > 0 ? w->pend_h : to_host_pt(ch);
 	if (tw < 160 || th < 100) { stats_hide_win(w); return; }
 
 	/* Gather 2 s rolling window metrics */
