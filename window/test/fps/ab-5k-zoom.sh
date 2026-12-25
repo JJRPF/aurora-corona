@@ -46,10 +46,10 @@ REIMS_RING_ASYNC_FENCE="${REIMS_RING_ASYNC_FENCE:-1}"
 REIMS_RING_TILED_MOD="${REIMS_RING_TILED_MOD:-1}"
 REIMS_ANSWER_EARLY="${REIMS_ANSWER_EARLY:-late}"
 REIMS_RING_SLOTS="${REIMS_RING_SLOTS:-8}"
-M2V_NO_IMPLICIT_SRGB_MUTABLE="${M2V_NO_IMPLICIT_SRGB_MUTABLE:-1}"
-M2V_LOCAL_READ_TRUST_CLEAR="${M2V_LOCAL_READ_TRUST_CLEAR:-1}"
-M2V_SCOPED_RENDER_AREA="${M2V_SCOPED_RENDER_AREA:-1}"
-REIMS_NO_SPLIT="${REIMS_NO_SPLIT:-1}"
+M2V_NO_IMPLICIT_SRGB_MUTABLE="${M2V_NO_IMPLICIT_SRGB_MUTABLE:-0}"
+M2V_LOCAL_READ_TRUST_CLEAR="${M2V_LOCAL_READ_TRUST_CLEAR:-0}"
+M2V_SCOPED_RENDER_AREA="${M2V_SCOPED_RENDER_AREA:-0}"
+REIMS_NO_SPLIT="${REIMS_NO_SPLIT:-0}"
 AGENT_ARGS="${CORONA_AGENT_ARGS:-sckidle=stop}"
 
 # Explicitly keep all diagnostic probes OFF for clean timing.
@@ -641,7 +641,7 @@ print('%d %d' % (w[-1]['at'][0] + w[-1]['size'][0]//2, w[-1]['at'][1] + 60) if l
   local mods planes rel_mode
   mods=$(grep -aoE 'modifier 0x[0-9a-fA-F]+' "$WL" 2>/dev/null | awk '{print $2}' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
   planes=$(grep -aoE 'planes[ =][0-9]+' "$WL" 2>/dev/null | sed 's/planes[ =]//' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
-  rel_mode=$(grep -aoE 'release=(eventfd|poll)' "$WL" 2>/dev/null | sort -u | tr '\n' ',' | sed 's/,$//' || true)
+  rel_mode=$(grep -aoE 'release=(eventfd|poll)' "$WL" 2>/dev/null | sed 's/^release=//' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
   say "  negotiated ring so far: modifier=${mods:-none} planes=${planes:-?} release=${rel_mode:-unknown}"
 
   # --- Phase 1: scroll.html (downward-first continuous scroll, 2.5s warmup + 12s measured) ---
@@ -720,13 +720,15 @@ print('%d %d' % (w[-1]['at'][0] + w[-1]['size'][0]//2, w[-1]['at'][1] + 60) if l
   # Re-extract final modifiers/planes, release mode, PL_DETACH, forced releases, and guest buffer size vs host output size.
   mods=$(grep -aoE 'modifier 0x[0-9a-fA-F]+' "$adir/win.log" 2>/dev/null | awk '{print $2}' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
   planes=$(grep -aoE 'planes[ =][0-9]+' "$adir/win.log" 2>/dev/null | sed 's/planes[ =]//' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
-  rel_mode=$(grep -aoE 'release=(eventfd|poll)' "$adir/win.log" 2>/dev/null | sort -u | tr '\n' ',' | sed 's/,$//' || true)
+  rel_mode=$(grep -aoE 'release=(eventfd|poll)' "$adir/win.log" 2>/dev/null | sed 's/^release=//' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
   local pl_detach forced_exit nc_exit guest_buf host_out
-  pl_detach=$(grep -aEc 'PL_DETACH|the plane is detached' "$adir/qemu.log" 2>/dev/null || echo 0)
+  pl_detach=$(grep -aEc 'PL_DETACH|the plane is detached' "$adir/qemu.log" 2>/dev/null || true)
+  pl_detach=${pl_detach:-0}
   nc_exit=$(grep -a "corona-win: no-copy: [0-9]* shows," "$adir/win.log" 2>/dev/null | tail -n 1 | sed 's/^corona-win: no-copy: //' || true)
   forced_exit=$(echo "${nc_exit:-}" | sed -n 's/.*\([0-9][0-9]*\) forced.*/\1/p')
   if [ -z "$forced_exit" ]; then
-    forced_exit=$(grep -aEc 'not released in 2 s' "$adir/win.log" 2>/dev/null || echo 0)
+    forced_exit=$(grep -aEc 'not released in 2 s' "$adir/win.log" 2>/dev/null || true)
+    forced_exit=${forced_exit:-0}
   fi
   [ -z "$nc_exit" ] && nc_exit="-"
   guest_buf=$(grep -aE '^[[:space:]]*display:' "$adir/agent.log" 2>/dev/null | tail -n 1 | sed -n 's/.* \([0-9][0-9]*x[0-9][0-9]*\) pixels.*/\1/p')

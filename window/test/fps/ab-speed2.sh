@@ -6,6 +6,12 @@
 #   Arm 2 (scoped_nosplit): M2V_LOCAL_READ=1, SRGB_MUTABLE=1, TRUST_CLEAR=1, DEFER_OWN_INPUTS=0, SCOPED_RENDER_AREA=1, REIMS_NO_SPLIT=1
 #   Arm 3 (defer_inputs):   M2V_LOCAL_READ=0, SRGB_MUTABLE=1, TRUST_CLEAR=0, DEFER_OWN_INPUTS=1, SCOPED_RENDER_AREA=1, REIMS_NO_SPLIT=1
 #   Arm 4 (rt_on):          same as scoped_nosplit + macOS Reduce Transparency ON via guest winstream set-rt 1 (restored to 0 on cleanup/trap)
+# Single-factor bisect arms (opt-in via ARMS="..."):
+#   srgb_only:    LR=1 SRGB_MUT=1 TRUST_CLR=0 DEFER=0 SCOPED=0 NOSPLIT=0 RT=keep
+#   nosplit_only: LR=1 SRGB_MUT=0 TRUST_CLR=0 DEFER=0 SCOPED=0 NOSPLIT=1 RT=keep
+#   scoped_only:  LR=1 SRGB_MUT=0 TRUST_CLR=0 DEFER=0 SCOPED=1 NOSPLIT=0 RT=keep
+#   trust_only:   LR=1 SRGB_MUT=0 TRUST_CLR=1 DEFER=0 SCOPED=0 NOSPLIT=0 RT=keep
+#   rt_off:       LR=1 SRGB_MUT=0 TRUST_CLR=0 DEFER=0 SCOPED=0 NOSPLIT=0 RT=off
 #
 # Optional subset override: ARMS="base_comp scoped_nosplit" ./window/test/fps/ab-speed2.sh
 #
@@ -51,8 +57,8 @@ PCORES=$(bash -c 'S="$1"; . "$2/scripts/corona-mode.sh"; detect_pcores' _ "$HOME
 # Validate ARMS selection up front.
 for arm in $ARMS; do
   case "$arm" in
-    base_comp|scoped_nosplit|defer_inputs|rt_on) ;;
-    *) say "REFUSING: unknown arm '$arm' (valid: base_comp scoped_nosplit defer_inputs rt_on)"; exit 2 ;;
+    base_comp|scoped_nosplit|defer_inputs|rt_on|srgb_only|nosplit_only|scoped_only|trust_only|rt_off) ;;
+    *) say "REFUSING: unknown arm '$arm' (valid: base_comp scoped_nosplit defer_inputs rt_on srgb_only nosplit_only scoped_only trust_only rt_off)"; exit 2 ;;
   esac
 done
 
@@ -122,7 +128,7 @@ set_guest_rt() {
       if [ -x "$p" ]; then W="$p"; break; fi
     done
     [ -n "$W" ] || { echo "NO_WINSTREAM"; exit 1; }
-    if ! strings "$W" 2>/dev/null | grep -q "set-rt"; then
+    if ! grep -qa "set-rt" "$W" 2>/dev/null; then
       echo "NO_SET_RT_SUBCMD:$W"
       exit 2
     fi
@@ -628,6 +634,24 @@ run_arm() {
       rt_mode=0
     fi
     say "  macOS Reduce Transparency check: rt_mode=$rt_mode (NSWorkspace=$rv)"
+  elif [ "$want_rt" = "off" ]; then
+    set_guest_rt 0 || true
+    sleep 1.5
+    local rv
+    rv=$(rt_val)
+    if [ "$rv" != "false" ]; then
+      say "  retrying set-rt 0 (NSWorkspace=${rv:-?})"
+      set_guest_rt 0 || true
+      sleep 1.5
+      rv=$(rt_val)
+    fi
+    if [ "$rv" = "false" ]; then
+      rt_mode=0
+    else
+      [ "$rv" = "true" ] && rt_mode=1 || rt_mode=0
+      say "  WARNING: set-rt 0 verification expected false, got NSWorkspace=${rv:-?}"
+    fi
+    say "  macOS Reduce Transparency check: rt_mode=$rt_mode (NSWorkspace=${rv:-?}, want=off)"
   else
     local rv
     rv=$(rt_val)
@@ -703,7 +727,7 @@ print('%d %d' % (w[-1]['at'][0] + w[-1]['size'][0]//2, w[-1]['at'][1] + 60) if l
   local mods planes rel_mode
   mods=$(grep -aoE 'modifier 0x[0-9a-fA-F]+' "$WL" 2>/dev/null | awk '{print $2}' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
   planes=$(grep -aoE 'planes[ =][0-9]+' "$WL" 2>/dev/null | sed 's/planes[ =]//' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
-  rel_mode=$(grep -aoE 'release=(eventfd|poll)' "$WL" 2>/dev/null | sort -u | tr '\n' ',' | sed 's/,$//' || true)
+  rel_mode=$(grep -aoE 'release=(eventfd|poll)' "$WL" 2>/dev/null | sed 's/^release=//' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
   say "  negotiated ring so far: modifier=${mods:-none} planes=${planes:-?} release=${rel_mode:-unknown}"
 
   # --- Phase 1: scroll.html (downward-first continuous scroll, 2.5s warmup + 12s measured) ---
@@ -782,9 +806,10 @@ print('%d %d' % (w[-1]['at'][0] + w[-1]['size'][0]//2, w[-1]['at'][1] + 60) if l
   # Re-extract final modifiers/planes, release mode, PL_DETACH count, and exit nc_stats.
   mods=$(grep -aoE 'modifier 0x[0-9a-fA-F]+' "$adir/win.log" 2>/dev/null | awk '{print $2}' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
   planes=$(grep -aoE 'planes[ =][0-9]+' "$adir/win.log" 2>/dev/null | sed 's/planes[ =]//' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
-  rel_mode=$(grep -aoE 'release=(eventfd|poll)' "$adir/win.log" 2>/dev/null | sort -u | tr '\n' ',' | sed 's/,$//' || true)
+  rel_mode=$(grep -aoE 'release=(eventfd|poll)' "$adir/win.log" 2>/dev/null | sed 's/^release=//' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
   local pl_detach
-  pl_detach=$(grep -aEc 'PL_DETACH|the plane is detached' "$adir/qemu.log" 2>/dev/null || echo 0)
+  pl_detach=$(grep -aEc 'PL_DETACH|the plane is detached' "$adir/qemu.log" 2>/dev/null || true)
+  pl_detach=${pl_detach:-0}
   local nc_exit
   nc_exit=$(grep -a "corona-win: no-copy: [0-9]* shows," "$adir/win.log" 2>/dev/null | tail -n 1 | sed 's/^corona-win: no-copy: //' || true)
   [ -z "$nc_exit" ] && nc_exit="-"
@@ -828,6 +853,11 @@ for arm in $ARMS; do
     scoped_nosplit) run_arm scoped_nosplit 1 1 1 0 1 1 0 ;;
     defer_inputs)   run_arm defer_inputs   0 1 0 1 1 1 0 ;;
     rt_on)          run_arm rt_on          1 1 1 0 1 1 1 ;;
+    srgb_only)      run_arm srgb_only      1 1 0 0 0 0 keep ;;
+    nosplit_only)   run_arm nosplit_only   1 0 0 0 0 1 keep ;;
+    scoped_only)    run_arm scoped_only    1 0 0 0 1 0 keep ;;
+    trust_only)     run_arm trust_only     1 0 1 0 0 0 keep ;;
+    rt_off)         run_arm rt_off         1 0 0 0 0 0 off ;;
   esac
 done
 
