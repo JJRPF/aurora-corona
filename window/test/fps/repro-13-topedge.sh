@@ -134,6 +134,7 @@ name, wp, ap = sys.argv[1], sys.argv[2], sys.argv[3]
 wtxt = open(wp, errors="replace").read()
 atxt = open(ap, errors="replace").read()
 bars = len(re.findall(r"bar of id=\d+ shown", wtxt))
+hmenus = len(re.findall(r"host menu \d+ of id=\d+ opened", wtxt))
 back_w = len(re.findall(r"back to frames|no-copy not possible", wtxt))
 back_a = len(re.findall(r"back to frames|host cannot use the no-copy", atxt))
 popups = re.findall(r"popup \d+ appeared:.*", atxt)
@@ -149,7 +150,7 @@ med_p50 = sorted(p50s)[len(p50s)//2] if p50s else 0.0
 max_p95 = max(p95s) if p95s else 0.0
 avg_diff = sum(r[1] for r in rates) / len(rates) if rates else 0.0
 print(
-    f"PHASE {name:16s} | bar_shown={bars:2d} route_drops(win/ag)={back_w}/{back_a} popups={len(popups):2d} forced_rel={forced} "
+    f"PHASE {name:16s} | bar_shown={bars:2d} host_menus={hmenus:2d} route_drops(win/ag)={back_w}/{back_a} popups={len(popups):2d} forced_rel={forced} "
     f"| diff_fps={avg_diff:4.1f}/s p50_med={med_p50:5.1f}ms p95_max={max_p95:5.1f}ms longest_max={max_long:6.1f}ms over50ms={over50}/{len(longs)}"
 )
 if longs:
@@ -217,7 +218,7 @@ if [ "$FAKE" = 1 ]; then
   : > "$WL"
   CORONA_BAR=auto "$ROOT/window/host/corona-win" 7098 >"$WL" 2>&1 & echo $! > "$SP/fakewin.pid"
   sleep 0.5
-  "$ROOT/window/host/fake-guest" port=7098 secs=90 n=1 fps=30 >"$OUT/fake-guest.log" 2>&1 & echo $! > "$SP/fakeguest.pid"
+  "$ROOT/window/host/fake-guest" port=7098 secs=90 n=1 fps=30 menus=host >"$OUT/fake-guest.log" 2>&1 & echo $! > "$SP/fakeguest.pid"
   sleep 2
 else
   (setsid python3 window/test/fps/repserver.py 8099 "$OUT/rep.log" >/dev/null 2>&1 & echo $! > "$SP/http.pid")
