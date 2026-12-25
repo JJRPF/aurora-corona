@@ -14,6 +14,7 @@ start) mkdir -p $S; rt=$(mktemp -d /tmp/cnc-hl.XXXXXX); chmod 700 $rt
     [ -n "$HL_SCALE" ] && { hyprctl eval "hl.monitor({output=\"HEADLESS-1\", mode=\"${HL_MODE:-1920x1080@60}\", position=\"0x0\", scale=$HL_SCALE})" >/dev/null 2>&1; sleep 1; }
     echo "export XDG_RUNTIME_DIR=$rt WAYLAND_DISPLAY=$WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE=$HYPRLAND_INSTANCE_SIGNATURE" > $S/env )
   echo started;;
-stop) [ -f $S/hypr.pid ] && kill $(cat $S/hypr.pid) 2>/dev/null; sleep 1; rt=$(sed -n 's/.*XDG_RUNTIME_DIR=\([^ ]*\).*/\1/p' $S/env); [ -n "$rt" ] && rm -rf "$rt"; rm -rf $S; echo stopped;;
+# KILL, not TERM: Hyprland's own shutdown crashes in aquamarine (CDRMBackend teardown) in a nested headless session, one crash notice each time.
+stop) h=$(cat $S/hypr.pid 2>/dev/null); [ -n "$h" ] && grep -qz hyprland-test.lua /proc/$h/cmdline 2>/dev/null && kill -KILL $h; sleep 1; rt=$(sed -n 's/.*XDG_RUNTIME_DIR=\([^ ]*\).*/\1/p' $S/env); [ -n "$rt" ] && rm -rf "$rt"; rm -rf $S; echo stopped;;
 env) cat $S/env;;
 esac

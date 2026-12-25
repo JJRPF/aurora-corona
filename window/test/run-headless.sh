@@ -7,8 +7,9 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd); host="$here/../host"; out=${1:?outdir}; mkdir -p "$out"; fails=0
 rt=$(mktemp -d /tmp/corona-hl.XXXXXX); chmod 700 "$rt"
 export XDG_RUNTIME_DIR="$rt" AQ_BACKENDS=headless LIBSEAT_BACKEND=noop; unset HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY
-pids=""; cleanup() { for p in $pids; do kill "$p" 2>/dev/null; done; sleep 1; rm -rf "$rt"; }; trap cleanup EXIT
-Hyprland --config "$here/hyprland-test.lua" >"$out/hyprland.log" 2>&1 & pids="$!"
+# Hyprland gets KILL: its own shutdown crashes in aquamarine in a nested headless session (one crash notice each time).
+pids=""; hypr=""; cleanup() { for p in $pids; do kill "$p" 2>/dev/null; done; sleep 0.5; [ -n "$hypr" ] && kill -KILL "$hypr" 2>/dev/null; sleep 0.5; rm -rf "$rt"; }; trap cleanup EXIT
+Hyprland --config "$here/hyprland-test.lua" >"$out/hyprland.log" 2>&1 & hypr=$!
 for i in $(seq 100); do ls "$rt" | grep -q '^wayland-[0-9]*$' && break; sleep 0.2; done
 export WAYLAND_DISPLAY=$(ls "$rt" | grep '^wayland-[0-9]*$' | head -1); export HYPRLAND_INSTANCE_SIGNATURE=$(ls "$rt/hypr" | head -1)
 for i in $(seq 100); do [ -S "$rt/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock" ] && break; sleep 0.2; done

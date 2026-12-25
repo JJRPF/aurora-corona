@@ -17,6 +17,8 @@ start) mkdir -p $S; rt=$(mktemp -d /tmp/corona-hl.XXXXXX); chmod 700 $rt
     echo "export XDG_RUNTIME_DIR=$rt WAYLAND_DISPLAY=$WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE=$HYPRLAND_INSTANCE_SIGNATURE" > $S/env
     setsid nohup "$host/inject" key hold >/dev/null 2>&1 & echo $! > $S/kbd.pid; sleep 0.5; setsid nohup "$host/inject" pointer hold 0 0 >/dev/null 2>&1 & echo $! > $S/ptr.pid; sleep 0.3   # a keyboard on the seat, or Hyprland gives no keyboard focus
     setsid nohup "$host/corona-win" ${PORT:-7077} >$S/corona-win.log 2>&1 & echo $! > $S/win.pid ); echo started;;
-stop) for f in win kbd ptr hypr; do [ -f $S/$f.pid ] && kill $(cat $S/$f.pid) 2>/dev/null; done; sleep 1; rm -rf $S /tmp/corona-hl.*; echo stopped;;
+# KILL, not TERM: Hyprland's own shutdown crashes in aquamarine (CDRMBackend teardown) in a nested headless session, one crash notice each time.
+stop) for f in win kbd ptr; do [ -f $S/$f.pid ] && kill $(cat $S/$f.pid) 2>/dev/null; done; sleep 0.5
+  h=$(cat $S/hypr.pid 2>/dev/null); [ -n "$h" ] && grep -qz hyprland-test.lua /proc/$h/cmdline 2>/dev/null && kill -KILL $h; sleep 0.5; rm -rf $S /tmp/corona-hl.*; echo stopped;;
 env) cat $S/env;;
 esac
