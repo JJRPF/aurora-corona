@@ -7,8 +7,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 B="$HOME/.local/share/corona-reims-fps-out"
 QEMU="${CORONA_NOCOPY_QEMU:-$B/qemu/20261225-100534-fps-6b0de5415/bin/qemu-system-aarch64}"
-TAG="${1:-pcore-1}"
-OUT="$B/$TAG"
+case "${1:-pcore-1}" in /*) OUT="$1" ;; *) OUT="$B/${1:-pcore-1}" ;; esac
 mkdir -p "$OUT"
 cd "$ROOT"
 

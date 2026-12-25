@@ -6,8 +6,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$ROOT"
 B="$HOME/.local/share/corona-reims-fps-out"
-TAG="${1:-at-full-stall-probe-1}"
-O="$B/$TAG"
+case "${1:-at-full-stall-probe-1}" in /*) O="$1" ;; *) O="$B/${1:-at-full-stall-probe-1}" ;; esac
 QEMU="${CORONA_NOCOPY_QEMU:-$(cat "$B/qemu-path.txt" 2>/dev/null)}"
 PAGE="${PAGE:-full.html}"
 SCROLL="${FPS_SCROLL:-}"
