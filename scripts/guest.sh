@@ -8,9 +8,9 @@ PW=${REIMS_PW_FILE:-$HOME/.local/opt/reims/secret/guest-password}; U=testtesttes
 d=$(mktemp -d); printf '#!/bin/sh\ncat %s\n' "$PW" > $d/ap; chmod 700 $d/ap
 trap 'rm -rf $d' EXIT INT TERM
 export SSH_ASKPASS=$d/ap SSH_ASKPASS_REQUIRE=force
-O="$CORONA_SSH_OPTS -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+O="$CORONA_SSH_OPTS -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 m=$1; shift
-if [ "$m" = tunnel ]; then ssh $O -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -p ${CORONA_SSH_PORT:-2222} -R "$1:127.0.0.1:$1" $U@127.0.0.1; r=$?
+if [ "$m" = tunnel ]; then ssh $O -N -o ExitOnForwardFailure=yes -p ${CORONA_SSH_PORT:-2222} -R "$1:127.0.0.1:$1" $U@127.0.0.1; r=$?
 elif [ "$m" = ssh ]; then ssh $O -p ${CORONA_SSH_PORT:-2222} $U@127.0.0.1 "$@"; r=$?
 else args=(); for a in "$@"; do case $a in :*) args+=("$U@127.0.0.1$a");; *) args+=("$a");; esac; done; scp $O -P ${CORONA_SSH_PORT:-2222} "${args[@]}"; r=$?; fi
 rm -rf $d; exit $r
