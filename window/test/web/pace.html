@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>pace</title><body style="margin:0;background:#222"><canvas id=c width=200 height=100></canvas>
+<script>
+// a light page: one small moving square; reports its requestAnimationFrame rate and the worst interval to the host once a second (/rep?page=pace...)
+const g=document.getElementById('c').getContext('2d');let n=0,last=0,t0=0,worst=0,prev=0;
+function f(t){if(prev)worst=Math.max(worst,t-prev);prev=t;n++;if(t-last>=1000){const fps=n*1000/(t-last);(new Image).src='/rep?page=pace&fps='+fps.toFixed(1)+'&worst='+worst.toFixed(1)+'&t='+Date.now();n=0;worst=0;last=t}
+g.fillStyle='#222';g.fillRect(0,0,200,100);g.fillStyle='#fc0';g.fillRect((t/10)%180,40,20,20);requestAnimationFrame(f)}
+requestAnimationFrame(f)
+</script>

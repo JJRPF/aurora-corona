@@ -25,7 +25,7 @@ cd $ROOT
 HL_MODE=3840x2160@144 HL_SCALE=1.5 window/test/nocopy-hl.sh start || exit 1
 . ~/.cache/corona-nocopy/env; export XDG_RUNTIME_DIR WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 hyprctl dispatch "hl.dsp.focus({ monitor = 'HEADLESS-1' })" >/dev/null
-(cd window/test/web && setsid python3 -m http.server 8099 --bind 127.0.0.1 >/dev/null 2>&1 & echo $! > $SP/http.pid)
+(setsid python3 window/test/fps/repserver.py 8099 $OUT/rep.log >/dev/null 2>&1 & echo $! > $SP/http.pid)
 export REIMS_VGPU_TRACE=$OUT/trace M2V_PASS_TIMES=$OUT/passes.txt CORONA_NOCOPY_QEMU=${CORONA_NOCOPY_QEMU:-$(cat $HOME/.local/share/corona-reims-fps-out/qemu-path.txt)}
 note() { echo "## $*" >> $OUT/host-notes.txt; }
 note "platform profile: $(cat /sys/class/platform-profile/*/profile 2>/dev/null | tr '\n' ' ') (choices: $(cat /sys/class/platform-profile/*/choices 2>/dev/null | tr '\n' ' '))"
@@ -98,7 +98,7 @@ PY
   echo "ring: $(grep -a 'ring shows' ~/.cache/corona/win.log | tail -1 | cut -c26-130)" >> $OUT/host-notes.txt
   note "leg $d: gpu runtime_active_time delta $((g1-g0)) us over $(( (e-s)/1000 )) us wall; cpu mhz $(cpu_mhz); guest: $(grep -a 'display:' $OUT/open-$d.log | tail -1)"
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$d-$PAGE$([ $mode != plain ] && echo -$mode)" $((W*2)) $((H*2)) "$s" "$e" "$pace" >> $OUT/legs.tsv
-  grim -s 0.25 -o HEADLESS-1 $OUT/leg-$d.png 2>/dev/null
+  [ -n "${FPS_SHOT:-}" ] && grim -s 0.25 -o HEADLESS-1 $OUT/leg-$d.png 2>/dev/null  # a screenshot (wlr-screencopy) of the nested output locks the guest page at 30 fps until Safari restarts (NOCOPY.md 17.3): off unless FPS_SHOT=1
 done
 cleanup
 python3 window/test/fps/fps-summary.py $OUT | tee $OUT/summary.txt
