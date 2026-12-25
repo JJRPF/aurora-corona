@@ -154,28 +154,35 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><title>GH15-INIT</tit
          background: repeating-linear-gradient(180deg, #e8eef7 0, #e8eef7 80px, #d2dff2 80px, #d2dff2 160px);
          padding: 20px; font-size: 28px; }
 </style></head><body>
-<textarea id="box" autofocus placeholder="type here"></textarea>
+<textarea id="box" autocomplete="off" autofocus placeholder="type here"></textarea>
 <div class="pad">Scrollable area for GH-15 verification</div>
 <script>
   const box = document.getElementById('box');
+  const run = new URLSearchParams(location.search).get('run') || '';
   let clicks = 0;
+  let dirty = false;
   function focusEnd() {
     box.focus();
     const n = box.value.length;
     box.setSelectionRange(n, n);
   }
+  function resetIfFresh() {
+    if (!dirty) box.value = '';
+    focusEnd();
+  }
   function report(ev) {
     const y = Math.round(window.scrollY);
     document.title = 'GH15:' + box.value + '|Y=' + y + '|C=' + clicks;
     fetch('/report?' + new URLSearchParams({
-      ev, val: box.value, y: String(y), clicks: String(clicks),
+      ev, run, val: box.value, y: String(y), clicks: String(clicks),
       w: String(window.innerWidth), h: String(window.innerHeight), dpr: String(window.devicePixelRatio)
     })).catch(() => {});
   }
-  box.addEventListener('input', () => report('input'));
+  box.addEventListener('input', () => { dirty = true; report('input'); });
   window.addEventListener('click', () => { clicks++; focusEnd(); report('click'); });
   window.addEventListener('scroll', () => report('scroll'));
-  window.addEventListener('load', () => { focusEnd(); report('load'); });
+  window.addEventListener('pageshow', () => { resetIfFresh(); report('pageshow'); });
+  window.addEventListener('load', () => { resetIfFresh(); report('load'); });
 </script></body></html>"""
 
 logf = open(sys.argv[2], "a", buffering=1)
@@ -183,10 +190,11 @@ logf = open(sys.argv[2], "a", buffering=1)
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
-        if u.path == "/gh15.html":
+        if u.path in ("/", "/gh15.html"):
             b = HTML.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(b)))
             self.end_headers()
             self.wfile.write(b)
@@ -286,9 +294,10 @@ check "Safari status app=Safari speed=fast" '[ "$(echo "$st1" | jget mode)" = "a
 check "Dock autohide enabled in single-window mode" '[ "$dock_now" = "1" ]'
 proc_audit "safari-1"
 
-# Open our test page in Safari and type unsaved text into the textarea
-gssh "open -a Safari http://10.0.2.2:18915/gh15.html"
-for _ in $(seq 30); do grep -q "ev=load" "$OUT/page-events.log" 2>/dev/null && break; sleep 0.3; done
+# Open our test page in Safari with a unique query string so Safari never restores stale form state
+RUN_ID="$$-$(date +%s)"
+gssh "open -a Safari 'http://10.0.2.2:18915/gh15.html?run=$RUN_ID'"
+for _ in $(seq 30); do grep -q "ev=load.*run=$RUN_ID" "$OUT/page-events.log" 2>/dev/null && break; sleep 0.3; done
 sleep 1
 "$INJ" click 756 260 >/dev/null 2>&1; sleep 0.4
 # Type "gh15" (evdev: 34=g, 35=h, 2=1, 6=5)
