@@ -747,6 +747,7 @@ static void nc_update(void) {
 	}
 }
 static char hostbuf[CW_CLIP_MAX + 64];
+#include "axmenu.inc"
 
 /* messages from the host: 0 = the host closed or asked to stop */
 static int handle_host(void) {
@@ -770,6 +771,8 @@ static int handle_host(void) {
 		}
 		if (hd.type == CW_ACK) { if (inflight > 0) inflight--; inflight_ns = now_ns(); continue; }
 		if (hd.type == CW_MENU && hd.len >= sizeof(struct cw_menu) && g) { open_menu(g, ((const struct cw_menu *)buf)->index); continue; }
+		if (hd.type == CW_MENU_GET && hd.len >= sizeof(struct cw_menu_get) && g) { axmenu_enqueue_get(g, (const struct cw_menu_get *)buf); continue; }
+		if (hd.type == CW_MENU_ACT && hd.len >= sizeof(struct cw_menu_act) && g) { axmenu_enqueue_act(g, (const struct cw_menu_act *)buf, buf + sizeof(struct cw_menu_act), hd.len - (uint32_t)sizeof(struct cw_menu_act)); continue; }
 		if (hd.type == CW_CLOSE) { if (g && !g->is_popup) close_window(g); }
 		else if (hd.type == CW_POPUP_DONE) { if (g && g->is_popup) { printf("popup %u: dismissed by the host, sending Escape\n", id); key_tap(53); } }
 		else if (hd.type == CW_POINTER && hd.len >= sizeof(struct cw_pointer) && g) do_pointer(g, (const void *)buf);
@@ -832,7 +835,7 @@ int main(int argc, char **argv) {
 	if (argc < 2) { printf("usage: winstream OWNER|#ID... [fps=5] [host=10.0.2.2] [port=7077] [secs=60]\n"); return 2; }
 	int fps = 5, port = 7077, secs = 60; unsigned char ip[4] = { 10, 0, 2, 2 }; const char *want[MAXW]; int nwant = 0;
 	for (int i = 1; i < argc; i++) {
-		if (!strcmp(argv[i], "nocopy=1")) nocopy_on = 1; else if (!strcmp(argv[i], "sckidle=old")) sck_idle = 0; else if (!strcmp(argv[i], "sckidle=skip")) sck_idle = 1; else if (!strcmp(argv[i], "sckidle=throttle")) sck_idle = 2; else if (!strcmp(argv[i], "sckidle=stop")) sck_idle = 3; else if (!strcmp(argv[i], "nosend=1")) nosend_px = 1; else if (!memcmp(argv[i], "workers=", 8)) nwork = atoi(argv[i] + 8); else if (!memcmp(argv[i], "inflight=", 9)) max_inflight = atoi(argv[i] + 9); else if (!strcmp(argv[i], "dumpnc=1")) dumpnc = 1; else if (!strcmp(argv[i], "clip=1")) clip_on = 1; else if (!strcmp(argv[i], "filt=exclude")) { excl_mode = 1; noexcl = 0; } else if (!strcmp(argv[i], "filt=include")) { excl_mode = 0; noexcl = 0; } else if (!memcmp(argv[i], "radius=", 7)) corner_r = atoi(argv[i] + 7); else if (!strcmp(argv[i], "filt=none")) { excl_mode = 1; noexcl = 1; } else if (!strcmp(argv[i], "noshadow=1")) noshadow = 1; else if (!memcmp(argv[i], "sck=", 4)) use_sck = argv[i][4] != '0'; else if (!memcmp(argv[i], "app=", 4)) app_name = argv[i] + 4; else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
+		if (!strcmp(argv[i], "nocopy=1")) nocopy_on = 1; else if (!strcmp(argv[i], "hostmenus=0")) host_menus = 0; else if (!strcmp(argv[i], "menudbg=1")) menu_dbg = 1; else if (!strcmp(argv[i], "sckidle=old")) sck_idle = 0; else if (!strcmp(argv[i], "sckidle=skip")) sck_idle = 1; else if (!strcmp(argv[i], "sckidle=throttle")) sck_idle = 2; else if (!strcmp(argv[i], "sckidle=stop")) sck_idle = 3; else if (!strcmp(argv[i], "nosend=1")) nosend_px = 1; else if (!memcmp(argv[i], "workers=", 8)) nwork = atoi(argv[i] + 8); else if (!memcmp(argv[i], "inflight=", 9)) max_inflight = atoi(argv[i] + 9); else if (!strcmp(argv[i], "dumpnc=1")) dumpnc = 1; else if (!strcmp(argv[i], "clip=1")) clip_on = 1; else if (!strcmp(argv[i], "filt=exclude")) { excl_mode = 1; noexcl = 0; } else if (!strcmp(argv[i], "filt=include")) { excl_mode = 0; noexcl = 0; } else if (!memcmp(argv[i], "radius=", 7)) corner_r = atoi(argv[i] + 7); else if (!strcmp(argv[i], "filt=none")) { excl_mode = 1; noexcl = 1; } else if (!strcmp(argv[i], "noshadow=1")) noshadow = 1; else if (!memcmp(argv[i], "sck=", 4)) use_sck = argv[i][4] != '0'; else if (!memcmp(argv[i], "app=", 4)) app_name = argv[i] + 4; else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "secs=", 5)) secs = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "display=", 8)) { }
 		else if (!memcmp(argv[i], "host=", 5)) { const char *s = argv[i] + 5; for (int k = 0; k < 4; k++) { ip[k] = (unsigned char)atoi(s); while (*s && *s != '.') s++; if (*s) s++; } }
@@ -846,6 +849,13 @@ int main(int argc, char **argv) {
 	LOAD(cf, CFArrayGetCount); LOAD(cf, CFArrayGetValueAtIndex); LOAD(cf, CFDictionaryGetValue); LOAD(cf, CFStringGetCString); LOAD(cf, CFNumberGetValue);
 	LOAD(cf, CFStringCreateWithCString); LOAD(cf, CFRelease); LOAD(cf, CFRetain); LOAD(cf, CFDataGetBytePtr); LOAD(cf, CFDataGetLength);
 	if (argc > 1 && !strcmp(argv[1], "modes=1")) { display_setup(0, 1); return 0; }
+	if (argc > 2 && !strcmp(argv[1], "menudump")) {
+		LOAD(cg, CGWindowListCopyWindowInfo);
+		{ CFTypeRef *pt = dlsym(cf, "kCFBooleanTrue"), *pf = dlsym(cf, "kCFBooleanFalse"); kTrue = pt ? *pt : 0; kFalse = pf ? *pf : 0; }
+		int tr = AXIsProcessTrusted ? AXIsProcessTrusted() : 0;
+		printf("accessibility: %s\n", tr ? "trusted" : "NOT granted");
+		return axmenu_dump_main(argc, argv);
+	}
 	{ const char *dw = 0; for (int i = 1; i < argc; i++) if (!memcmp(argv[i], "display=", 8)) dw = argv[i] + 8; display_setup(dw, 0); }
 	LOAD(ax, AXUIElementCreateApplication); LOAD(ax, AXUIElementCopyAttributeValue); LOAD(ax, AXUIElementSetAttributeValue); LOAD(ax, AXValueCreate); LOAD(ax, AXValueGetValue); LOAD(ax, AXIsProcessTrusted);
 	LOAD(cf, CFArrayGetCount); LOAD(cf, CFArrayGetValueAtIndex); LOAD(cf, CFDictionaryGetValue); LOAD(cf, CFStringGetCString); LOAD(cf, CFNumberGetValue);
@@ -886,14 +896,16 @@ int main(int argc, char **argv) {
 	usleep(300000); g_fps = fps;
 	if (use_sck) { if (!sck_init()) return 1; }
 	if (clip_on) clip_init();
+	if (trusted && host_menus) axmenu_init();
 	fd = socket(2, 1, 0); struct { unsigned char len, fam; unsigned short port; unsigned char ip[4]; char zero[8]; } sa = { 16, 2, (unsigned short)(((port & 255) << 8) | (port >> 8)), { ip[0], ip[1], ip[2], ip[3] }, { 0 } };
 	if (connect(fd, &sa, sizeof sa) != 0) { printf("cannot connect to the host %d.%d.%d.%d:%d: %s\n", ip[0], ip[1], ip[2], ip[3], port, strerror(*__error())); return 1; }
 	{ int one = 1; setsockopt(fd, 6 /* IPPROTO_TCP */, 1 /* TCP_NODELAY */, &one, sizeof one); }
 	struct cw_hello hello = { CW_VERSION, "winstream" }; send_msg(CW_HELLO, &hello, sizeof hello, 0, 0);
+	if (axm_started && host_menus) { struct cw_caps caps = { CW_CAP_MENU_TREE }; send_msg(CW_CAPS, &caps, sizeof caps, 0, 0); }
 	unsigned long long t0 = now_ns(), last_perf = t0;
 	while ((now_ns() - t0) / 1000000000ull < (unsigned long long)secs) {
 		unsigned long long ts = now_ns(); int alive = 0;
-		scan_windows(); for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead) send_menus(&gws[k]); fs_poll(); cfg_poll(); if (sck_idle >= 2) { nc_update(); if (use_sck) sck_sync(); } else { if (use_sck) sck_sync(); nc_update(); } clip_poll();
+		scan_windows(); for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead) send_menus(&gws[k]); fs_poll(); cfg_poll(); if (sck_idle >= 2) { nc_update(); if (use_sck) sck_sync(); } else { if (use_sck) sck_sync(); nc_update(); } clip_poll(); axmenu_poll();
 		for (int i = 0; i < ngw; i++) { if (gws[i].dead) continue; if (!gws[i].is_popup) alive++; if (nocopy_on && gws[i].nc_en) continue; if (!(use_sck ? stream_sck(&gws[i]) : stream_one(&gws[i]))) goto done; }
 		if (!alive && app_name) {      /* an app can close a start-up window and open the real one: wait a little before ending */
 			if (!empty_since) empty_since = now_ns(); if (now_ns() - empty_since > (total_sent ? 4000000000ull : 60000000000ull)) { printf("every streamed window is gone\n"); break; }
@@ -907,6 +919,7 @@ int main(int argc, char **argv) {
 			if (r > 0 && (pf[1].revents & 1)) { char c[16]; read(wake[0], c, sizeof c); __atomic_store_n(&wake_pending, 0, __ATOMIC_RELEASE); }
 			continue; }
 		for (;;) {      /* wait for the next frame time, but answer the host at once, and capture soon after input */
+			axmenu_poll();
 			long long left = 1000000000ll / fps - (long long)(now_ns() - ts); if (left <= 0) break;
 			struct pollfd pf = { fd, 1, 0 }; int r = poll(&pf, 1, (int)(left / 1000000) + 1);
 			if (r > 0) { if (!handle_host()) goto done; usleep(30000); break; }
