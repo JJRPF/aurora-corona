@@ -327,3 +327,19 @@ A standalone Vulkan program (`bench.c`, `build.sh`) renders 6 passes x 8 draws o
 | local read input attachment, image kept in `RENDERING_LOCAL_READ` | 1.7 | 1.7 1.6 1.7 |
 
 So the cost is the feedback loop itself, not the interruption: a sampled read of the attachment through the loop costs 46 ms here whether or not the rendering is interrupted, which is why `.preempt` gained little. A local read costs 6 ms (with the layout moves) down to 1.7 ms. The synthetic frame is an upper-bound shape (every pass reads, whole-image draws); the real page's heavy command buffers are 1/6 of this, so the real gain is smaller, but the order is the same.
+
+### 17.2 Same session state, loop path against the render-pass (input attachment) path, and what comes next
+
+The render pass object variant of the proof (`bench.c`, a GENERAL input attachment as `M2V_NO_FEEDBACK_LOOP=1` makes metal2vulkan do it) is as fast as local read with layout moves: 2.5 ms against 20 ms for the feedback loop at 600x400 (0.07 ms with no read at all). So the cost is the loop, and metal2vulkan already has an input attachment path (`render_pass.rs`, "own inputs"), which the loop device does not take.
+
+Same state (one Safari window, full.html, 3024x1964 guest pixels, 3 plain legs of 15 s, untimed; `window/test/evidence/fps/ab-*-summary.txt`):
+
+| path | presents/s | GPU ms per frame | heavy command buffer ms |
+|---|---|---|---|
+| loop (now), ab-loop-1 | 25.2 / 29.7 / 26.6 | 29.4 / 23.4 / 25.0 | 7.2 / 2.5 / 2.6 |
+| input attachments (`M2V_NO_FEEDBACK_LOOP=1`), ab-noloop-1 | 40.3 / 29.9 / 30.0 | 19.3 / 12.9 / 13.8 | 4.9 / 1.5 / 1.6 |
+| same, ab-noloop-2 (new VM start) | 55.6 / 30.1 / 29.9 | 14.1 / 13.5 / 13.8 | 4.9 / 1.6 / 1.7 |
+
+(ab-loop-2 is void: the page was not running in its legs, 0 presents; a harness flake after a VM start.) The input attachment path halves the GPU time in this state, to 13-14 ms, which is within the skip probe's 15-19 ms. In the heavy two-window state it was worse (11.7 presents/s, 59 ms: whole-image shadow copies for the reads that are not own pixel).
+
+The next cost is not the GPU: the legs after the first stay at exactly 30.0 presents/s (interval p50 33.3 ms) with the GPU 40% busy and 13.5 ms a frame; the first leg of a session reaches 55-59/s with the GPU 76-79% busy. So the frame cadence drops to half the display rate and stays there. That is pacing between the page (display link of the guest), the presents of Reims and the host, not the render cost.
