@@ -40,7 +40,14 @@ def parse_passes(path):
                 continue
             w, h = int(dm.group(1)), int(dm.group(2))
             us_m = US_RE.search(line)
-            us = float(us_m.group(1)) if us_m else float(kv.get("us", 0.0))
+            if us_m:
+                us = float(us_m.group(1))
+            elif "us" in kv:
+                us = float(kv["us"])
+            else:
+                parts = line.split()
+                # pass_timing.rs format: `<elapsed> cb=... ... t0=<ns> t1=<ns> <ticks> <ns>`
+                us = float(parts[-1]) / 1000.0 if parts and parts[-1].replace(".", "", 1).isdigit() else 0.0
             if "pct" in kv:
                 with_bbox += 1
             load = kv.get("load", "")

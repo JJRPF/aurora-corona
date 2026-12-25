@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 """Parse M2V_STALL_TRACE output (stall.log) to explain >3 ms GPU idle gaps."""
-import collections, re, sys
+import collections, os, re, sys
 
 def parse_kv(parts):
     d = {}
@@ -22,6 +22,9 @@ def main():
     path = sys.argv[1]
     thresh = float(sys.argv[2]) if len(sys.argv) > 2 else 3.0
 
+    if not os.path.exists(path):
+        print(f"missing: {path}")
+        return
     subs = {}
     events = []
     with open(path) as f:

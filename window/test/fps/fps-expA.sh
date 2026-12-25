@@ -96,7 +96,7 @@ cmd({"execute":"qmp_capabilities"})
 cmd({"execute":"qom-set","arguments":{"path":"/machine/peripheral/gfx","property":"x-write-counts","value":True}})
 PY
   rm -f $OUT/passes.txt.on; [ $timed = 1 ] && touch $OUT/passes.txt.on
-  if [ "${FPS_SCROLL:-}" = "cont" ]; then $INJ click 600 350 >/dev/null 2>&1; sleep 0.5; (setsid bash -c 'dir=-12; while true; do '"$INJ"' scroll $((INJECT_W/2)) $((INJECT_H/2)) $dir 160 16 >/dev/null 2>&1; [ $dir = -12 ] && dir=12 || dir=-12; done' & echo $! > $SP/scroll.pid)
+  if [ "${FPS_SCROLL:-}" = "cont" ]; then $INJ click 600 350 >/dev/null 2>&1; sleep 0.5; (setsid bash -c 'dir=12; while true; do '"$INJ"' scroll $((INJECT_W/2)) $((INJECT_H/2)) $dir 160 16 >/dev/null 2>&1; [ $dir = 12 ] && dir=-12 || dir=12; done' & echo $! > $SP/scroll.pid)
   elif [ -n "${FPS_SCROLL:-}" ]; then $INJ click 600 350 >/dev/null 2>&1; sleep 0.5; (setsid bash -c 'i=0; k=108; while sleep 0.05; do i=$((i+1)); [ $((i % 120)) = 0 ] && { [ $k = 108 ] && k=103 || k=108; }; '"$INJ"' key $k $k $k >/dev/null 2>&1; done' & echo $! > $SP/scroll.pid); fi
   s=$(date +%s%N); g0=$(gpu_active); sleep 10.5
   python3 - <<PY >/dev/null 2>&1
