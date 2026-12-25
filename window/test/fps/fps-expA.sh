@@ -22,7 +22,7 @@ cleanup() { say "clean stop"; [ -f $SP/sampler.pid ] && kill $(cat $SP/sampler.p
 trap 'cleanup; exit 130' INT TERM
 cd $ROOT
 # --- the nested session at 4K scale 1.5, VM with the trace
-HL_MODE=${FPS_HL_MODE:-3840x2160@144} HL_SCALE=1.5 window/test/nocopy-hl.sh start || exit 1
+HL_MODE=${FPS_HL_MODE:-3840x2160@144} HL_SCALE=${FPS_HL_SCALE:-1.5} window/test/nocopy-hl.sh start || exit 1
 . ~/.cache/corona-nocopy/env; export XDG_RUNTIME_DIR WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 hyprctl dispatch "hl.dsp.focus({ monitor = 'HEADLESS-1' })" >/dev/null
 (setsid window/test/fps/host-sampler.sh $OUT/host.csv >/dev/null 2>&1 & echo $! > $SP/sampler.pid)
@@ -36,16 +36,17 @@ cpu_mhz() { awk '{s+=$1;n++} END{printf "%d", s/n/1000}' /sys/devices/system/cpu
 first=1; : > $OUT/legs.tsv
 for leg in $LEGS; do
   d=${leg%:*}; mode=${leg#*:}; [ "$leg" = "$d" ] && mode=plain; timed=0; [ $mode = timed ] && timed=1; rm -f $OUT/passes.txt.skip $OUT/passes.txt.preempt; [ $mode = skip ] && touch $OUT/passes.txt.skip; [ $mode = preempt ] && touch $OUT/passes.txt.preempt
-  W=${d%x*}; H=${d#*x}; say "leg $d points @2 = $((W*2))x$((H*2)) px"
+  CD="CORONA_DISPLAY=$d@2"; W=${d%x*}; H=${d#*x}; [ "$d" = auto ] && { CD=; W=0; H=0; }; say "leg $d points @2 = $((W*2))x$((H*2)) px"
   if [ ${opened:-0} = 0 ]; then
-  (CORONA_DISPLAY=$d@2 CORONA_PROBE=1 setsid ./scripts/corona open Safari nocopy=on > $OUT/open-$d.log 2>&1 < /dev/null & echo $! > $SP/corona.pid)
+  (env $CD CORONA_PROBE=1 setsid ./scripts/corona open Safari nocopy=on > $OUT/open-$d.log 2>&1 < /dev/null & echo $! > $SP/corona.pid)
   until grep -q "is on the screen\|not starting\|ERROR" $OUT/open-$d.log; do sleep 1; done
   grep -q "is on the screen" $OUT/open-$d.log || { say "corona open failed: $(tail -2 $OUT/open-$d.log)"; cleanup; exit 1; }
   if [ $first = 1 ]; then   # the VM is up with the big Reims window: now the tile gets its fixed small size
-    hyprctl eval 'hl.monitor({output="HEADLESS-1", mode="1200x700@144", position="0x0", scale=1})' >/dev/null; sleep 4; first=0
+    # FPS_KEEP_MONITOR=1: the monitor stays as the user's screen (FPS_HL_MODE + FPS_HL_SCALE): shrinking it after the start shrank the guest's mode list and the guest fell to scale 1 (NOCOPY.md 17.11)
+    [ -z "${FPS_KEEP_MONITOR:-}" ] && hyprctl eval 'hl.monitor({output="HEADLESS-1", mode="1200x700@144", position="0x0", scale=1})' >/dev/null; sleep 4; first=0
     window/host/inject pointer hold 0 0 >/dev/null 2>&1 & echo $! > $SP/hold.pid; sleep 1
   fi
-  export INJECT_W=1200 INJECT_H=700; INJ=window/host/inject
+  export INJECT_W=${FPS_PTS_W:-1200} INJECT_H=${FPS_PTS_H:-700}; INJ=window/host/inject
   eval "$(sed -n '16,26p' window/test/nocopy-measure.sh)"; out=$OUT/keys.log
   # one tile only: close every window but the leftmost (click into it, Cmd+W), the page then goes to the one left
   for try in 1 2 3 4; do
@@ -86,7 +87,7 @@ cmd({"execute":"qmp_capabilities"})
 cmd({"execute":"qom-set","arguments":{"path":"/machine/peripheral/gfx","property":"x-write-counts","value":True}})
 PY
   rm -f $OUT/passes.txt.on; [ $timed = 1 ] && touch $OUT/passes.txt.on
-  if [ -n "${FPS_SCROLL:-}" ]; then (setsid bash -c 'i=0; d=1; while sleep 0.03; do i=$((i+1)); [ $((i % 100)) = 0 ] && d=$((-d)); '"$INJ"' scroll 600 350 $d >/dev/null 2>&1; done' & echo $! > $SP/scroll.pid); fi
+  if [ -n "${FPS_SCROLL:-}" ]; then $INJ click 600 350 >/dev/null 2>&1; sleep 0.5; (setsid bash -c 'i=0; k=108; while sleep 0.05; do i=$((i+1)); [ $((i % 120)) = 0 ] && { [ $k = 108 ] && k=103 || k=108; }; '"$INJ"' key $k $k $k >/dev/null 2>&1; done' & echo $! > $SP/scroll.pid); fi
   s=$(date +%s%N); g0=$(gpu_active); sleep 10.5
   python3 - <<PY >/dev/null 2>&1
 import socket,json
