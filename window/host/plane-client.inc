@@ -24,8 +24,9 @@ static uint32_t xr24_n; static uint64_t xr24_mod[16];
 static struct { uint32_t fmt, pad; uint64_t mod; } *ftable; static size_t nftable;
 static uint32_t wrel_h[MAXWIN], bufrel_h[NCB]; static uint64_t wnext[MAXWIN]; static struct wp_linux_drm_syncobj_timeline_v1 *rel_tl[MAXWIN], *acq_tl;
 static struct wl_buffer *nbuf[NCB]; static struct { uint32_t w, h; } nbsz[NCB];
-struct npend { int active, buf, n; uint64_t release_point, t; int idx[MAXWIN]; uint64_t point[MAXWIN]; } npend[16];
-static uint64_t nc_shows, nc_gaveback, nc_forced, nc_detach_ns;
+struct npend { int active, buf, n; uint64_t release_point, t, t_replaced; int idx[MAXWIN]; uint64_t point[MAXWIN]; } npend[16];
+static uint64_t nc_shows, nc_gaveback, nc_forced, nc_detaches, nc_recoveries, nc_detach_ns;
+static int nc_last_buf = -1;
 #define NC_DETACH_GRACE_NS 700000000ull     /* transient PL_DETACH (ring-full or Off::Late) recovers in 16-500 ms once buffers are returned; only fall back to frames if Reims stays detached past this */
 static volatile uint8_t *pmap[NCB]; static uint32_t pstride[NCB];       /* probe only: the buffers read by the CPU, to tell whether the picture changed */
 static uint64_t nc_crop_hash(struct win *w) {      /* every 3rd row of the window's crop; a change of a few text lines is hit */
@@ -55,57 +56,98 @@ static int nc_init(void) {
 }
 static void nc_send(const void *m, size_t n) { if (nc_fd >= 0) send(nc_fd, m, n, MSG_DONTWAIT | MSG_NOSIGNAL); }
 /* back to shared-memory frames: the compositor refuses a buffer without sync points on a surface that has a sync object, so the object goes first */
-static void nc_detach(struct win *w) { w->nc_on = w->nc_live = w->nc_leaving = 0; if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; } }
+static void nc_detach(struct win *w) { w->nc_on = w->nc_live = w->nc_leaving = 0; w->nc_buf = -1; w->nc_pt = 0; if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; } }
 static void nc_leave(struct win *w) { nc_detach(w); w->dirty = w->shadow != NULL; w->dx0 = w->dy0 = 0; w->dx1 = w->fw; w->dy1 = w->fh; }
 static void nc_tell_off(struct win *w, uint32_t why) { use(w); struct cw_nc_off o = { w->id, why }; send_msg(CW_NC_OFF, &o, sizeof o); }
 static void nc_give_back(int buf, uint64_t pt) { drmSyncobjTimelineSignal(drmfd, &bufrel_h[buf], &pt, 1); nc_gaveback++; }
-/* a buffer a window still shows is the compositor's until the next one replaces it: a still picture holds it for as long as it stays still */
-static int nc_shown_now(int buf) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on && wins[i].nc_buf == buf) return 1; return 0; }
+static int nc_buf_dims(int buf, int *bw, int *bh) { if (buf < 0 || buf >= NCB || !nbuf[buf] || !nbsz[buf].w || !nbsz[buf].h) return 0; *bw = (int)nbsz[buf].w; *bh = (int)nbsz[buf].h; return 1; }
+/* a buffer a window still shows is the compositor's until a newer commit replaces it: a still picture holds it for as long as it stays still */
+static int nc_shown_now(const struct npend *p) {
+	for (int k = 0; k < p->n; k++) {
+		struct win *w = &wins[p->idx[k]];
+		if (w->used && w->nc_on && w->nc_live && w->nc_buf == p->buf && w->nc_pt == p->point[k]) return 1;
+	}
+	return 0;
+}
 static void nc_ready(void) {        /* give buffers back whose windows have all let go */
 	uint64_t t = now_ns();
 	for (int i = 0; i < 16; i++) { struct npend *p = &npend[i]; if (!p->active) continue; int all = 1;
 		for (int k = 0; k < p->n; k++) { uint64_t v = 0; if (drmSyncobjQuery(drmfd, &wrel_h[p->idx[k]], &v, 1) || v < p->point[k]) { all = 0; break; } }
-		if (!all && t - p->t > 2000000000ull && !nc_shown_now(p->buf)) { all = 1; nc_forced++; fprintf(stderr, "corona-win: no-copy: a buffer was not released in 2 s, given back\n"); }   /* never keep Reims waiting for a window that is gone or stuck */
+		if (!all) {
+			if (nc_shown_now(p)) {
+				p->t_replaced = 0;
+			} else {
+				if (!p->t_replaced) p->t_replaced = t;
+				else if (t - p->t_replaced > 2000000000ull) { all = 1; nc_forced++; fprintf(stderr, "corona-win: no-copy: a buffer was not released in 2 s, given back\n"); }   /* never keep Reims waiting for a window that is gone or stuck */
+			}
+		}
 		if (all) { nc_give_back(p->buf, p->release_point); p->active = 0; } }
 }
-static int nc_pending(void) { if (nc_detach_ns) return 1; for (int i = 0; i < 16; i++) if (npend[i].active) return 1; return 0; }
+/* 2 = urgent (2 ms poll: recently committed, replaced, or recovering from detach), 1 = idle still buffer (50 ms poll), 0 = none */
+static int nc_pending(void) {
+	if (nc_detach_ns) return 2;
+	uint64_t t = now_ns(); int mode = 0;
+	for (int i = 0; i < 16; i++) {
+		struct npend *p = &npend[i]; if (!p->active) continue;
+		if (p->t_replaced || !nc_shown_now(p) || (t >= p->t && t - p->t < 200000000ull)) return 2;
+		mode = 1;
+	}
+	return mode;
+}
 static void nc_drop(const char *why) {
 	if (nc_fd < 0) return;
-	fprintf(stderr, "corona-win: no-copy: Reims gone: %s\n", why); close(nc_fd); nc_fd = -1; nc_have_tl = 0; nc_detach_ns = 0; memset(npend, 0, sizeof npend);
+	fprintf(stderr, "corona-win: no-copy: Reims gone: %s\n", why); close(nc_fd); nc_fd = -1; nc_have_tl = 0; nc_detach_ns = 0; nc_last_buf = -1; memset(npend, 0, sizeof npend);
 	for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on) { nc_tell_off(&wins[i], 1); nc_leave(&wins[i]); }
-	for (int i = 0; i < NCB; i++) if (nbuf[i]) { wl_buffer_destroy(nbuf[i]); nbuf[i] = 0; }
+	for (int i = 0; i < NCB; i++) if (nbuf[i]) { wl_buffer_destroy(nbuf[i]); nbuf[i] = 0; nbsz[i].w = nbsz[i].h = 0; }
 	if (acq_tl) { wp_linux_drm_syncobj_timeline_v1_destroy(acq_tl); acq_tl = 0; }
 	wl_display_flush(dpy);
 }
 /* what part of the screen buffer does this window show: the rectangle, cut to the tile (clip) or whole (scale) */
 static int nc_source(struct win *w, int buf, int *sx, int *sy, int *sw, int *sh) {
-	int q = w->sc > 0 ? w->sc : 1, tw = w->pend_w > 0 ? w->pend_w : w->nc_w / q, th = w->pend_h > 0 ? w->pend_h : w->nc_h / q;
-	int cw = fit_scale ? w->nc_w : (tw * q < w->nc_w ? tw * q : w->nc_w), ch = fit_scale ? w->nc_h : (th * q < w->nc_h ? th * q : w->nc_h);
-	if (w->nc_x < 0 || w->nc_y < 0 || cw <= 0 || ch <= 0 || w->nc_dw <= 0 || w->nc_dh <= 0 || w->nc_x + cw > w->nc_dw || w->nc_y + ch > w->nc_dh) return 0;
+	if (buf < 0 || buf >= NCB || !nbuf[buf] || !nbsz[buf].w || !nbsz[buf].h || w->nc_dw <= 0 || w->nc_dh <= 0) return 0;
+	int q = w->sc > 0 ? w->sc : 1;
+	int rx = w->nc_x < 0 ? 0 : w->nc_x, ry = w->nc_y < 0 ? 0 : w->nc_y;
+	if (rx >= w->nc_dw || ry >= w->nc_dh) return 0;
+	int aw = w->nc_w, ah = w->nc_h;
+	if (rx + aw > w->nc_dw) aw = w->nc_dw - rx;
+	if (ry + ah > w->nc_dh) ah = w->nc_dh - ry;
+	if (aw <= 0 || ah <= 0) return 0;
+	int tw = w->pend_w > 0 ? w->pend_w : (aw + q - 1) / q;
+	int th = w->pend_h > 0 ? w->pend_h : (ah + q - 1) / q;
+	int cw = fit_scale ? aw : (tw * q < aw ? tw * q : aw);
+	int ch = fit_scale ? ah : (th * q < ah ? th * q : ah);
+	if (!fit_scale) { if (cw >= q) cw = (cw / q) * q; if (ch >= q) ch = (ch / q) * q; }
+	if (cw <= 0 || ch <= 0) return 0;
 	/* the rectangle is in the guest screen's pixels; the ring may be another size (Reims scales the screen to its window: a 4K screen at scale 1.5), so the same part, in the ring's pixels */
 	int bw = (int)nbsz[buf].w, bh = (int)nbsz[buf].h;
-	int x0 = (int)(((int64_t)w->nc_x * bw + w->nc_dw / 2) / w->nc_dw), y0 = (int)(((int64_t)w->nc_y * bh + w->nc_dh / 2) / w->nc_dh);
-	int x1 = (int)(((int64_t)(w->nc_x + cw) * bw + w->nc_dw / 2) / w->nc_dw), y1 = (int)(((int64_t)(w->nc_y + ch) * bh + w->nc_dh / 2) / w->nc_dh);
-	if (x1 > bw) { x1 = bw; }
-	if (y1 > bh) { y1 = bh; }
+	int x0 = (int)(((int64_t)rx * bw + w->nc_dw / 2) / w->nc_dw), y0 = (int)(((int64_t)ry * bh + w->nc_dh / 2) / w->nc_dh);
+	int x1 = (int)(((int64_t)(rx + cw) * bw + w->nc_dw / 2) / w->nc_dw), y1 = (int)(((int64_t)(ry + ch) * bh + w->nc_dh / 2) / w->nc_dh);
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > bw) x1 = bw;
+	if (y1 > bh) y1 = bh;
 	if (x1 <= x0 || y1 <= y0) return 0;
 	*sx = x0; *sy = y0; *sw = x1 - x0; *sh = y1 - y0; w->nc_gw = cw; w->nc_gh = ch; return 1;
 }
 static int nc_attach(struct win *w, int buf, uint64_t acq, uint64_t *pt) {
 	int sx, sy, sw, sh; if (!w->configured || !w->vp || !nbuf[buf] || !nc_source(w, buf, &sx, &sy, &sw, &sh)) return 0;
 	if (!w->nc_ss) w->nc_ss = wp_linux_drm_syncobj_manager_v1_get_surface(smgr, w->surf);
-	int idx = (int)(w - wins); *pt = ++wnext[idx]; w->nc_buf = buf; w->nc_live = 1; w->nc_sx = sx; w->nc_sy = sy; w->nc_sw = sw; w->nc_sh = sh; fit(w);
+	int idx = (int)(w - wins); *pt = ++wnext[idx]; w->nc_buf = buf; w->nc_pt = *pt; w->nc_live = 1; w->nc_sx = sx; w->nc_sy = sy; w->nc_sw = sw; w->nc_sh = sh; fit(w);
 	wl_surface_attach(w->surf, nbuf[buf], 0, 0); wl_surface_damage_buffer(w->surf, sx, sy, sw, sh);
 	wp_linux_drm_syncobj_surface_v1_set_acquire_point(w->nc_ss, acq_tl, acq >> 32, (uint32_t)acq);
 	wp_linux_drm_syncobj_surface_v1_set_release_point(w->nc_ss, rel_tl[idx], *pt >> 32, (uint32_t)*pt);
-	wl_surface_commit(w->surf); w->dirty = 0; w->commits++; return 1;
+	wl_surface_commit(w->surf); w->dirty = 0; w->commits++; stats_on_commit(w, now_ns(), 1); return 1;
 }
 static void nc_show(const struct pl_show *s) {
 	uint32_t id = s->id % NCB;
+	nc_last_buf = (int)id;
 	if (nc_detach_ns) {
+		nc_recoveries++;
 		fprintf(stderr, "corona-win: no-copy: Reims plane recovered after %.1f ms\n", (now_ns() - nc_detach_ns) / 1e6);
 		nc_detach_ns = 0;
 	}
+	/* If Reims reused a buffer id that still has a stale pending slot, clear the stale slot cleanly. */
+	for (int i = 0; i < 16; i++) if (npend[i].active && npend[i].buf == (int)id) npend[i].active = 0;
 	struct npend *pp = 0; for (int i = 0; i < 16; i++) if (!npend[i].active) { pp = &npend[i]; break; }
 	if (!pp) { nc_give_back((int)id, s->release_point); return; }          /* too many outstanding: give it back, never hold Reims */
 	memset(pp, 0, sizeof *pp); pp->buf = (int)id; pp->release_point = s->release_point; pp->t = now_ns();
@@ -124,6 +166,7 @@ static void nc_show(const struct pl_show *s) {
 			if (hh != w->pr_hash) {
 				w->pr_hash = hh; w->pr_changed++;
 				uint64_t tn = now_ns();
+				stats_on_probe_change(w, tn);
 				if (w->pr_lastchg && w->pr_gk < 512) { uint64_t g = (tn - w->pr_lastchg) / 1000; w->pr_gap[w->pr_gk++] = g > 0xffffffffu ? 0xffffffffu : (uint32_t)g; }
 				w->pr_lastchg = tn; probe_hit(w);
 			}
@@ -140,7 +183,7 @@ static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
 		zwp_linux_buffer_params_v1_add(p, fds[0], 0, b.parts[0], b.parts[1], b.modifier >> 32, (uint32_t)b.modifier);
 		if (nbuf[b.id]) wl_buffer_destroy(nbuf[b.id]);
 		nbuf[b.id] = zwp_linux_buffer_params_v1_create_immed(p, b.width, b.height, b.fourcc, 0); zwp_linux_buffer_params_v1_destroy(p);
-		nbsz[b.id].w = b.width; nbsz[b.id].h = b.height; drmSyncobjFDToHandle(drmfd, fds[1], &bufrel_h[b.id]);
+		nbsz[b.id].w = b.width; nbsz[b.id].h = b.height; nc_last_buf = (int)b.id; drmSyncobjFDToHandle(drmfd, fds[1], &bufrel_h[b.id]);
 		if (probe_on) { void *mp = mmap(0, (size_t)b.parts[1] * b.height + b.parts[0], PROT_READ, MAP_SHARED, fds[0], 0); pmap[b.id] = mp == MAP_FAILED ? 0 : (volatile uint8_t *)mp + b.parts[0]; pstride[b.id] = b.parts[1]; }
 		fprintf(stderr, "corona-win: no-copy: buffer %u %ux%u modifier 0x%llx\n", b.id, b.width, b.height, (unsigned long long)b.modifier);
 	} else if (tag == PL_SHOW && n >= (ssize_t)sizeof(struct pl_show) && nc_have_tl) {
@@ -150,8 +193,13 @@ static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
 		nc_ready();
 		for (int i = 0; i < 16; i++) if (npend[i].active) { nc_give_back(npend[i].buf, npend[i].release_point); npend[i].active = 0; }
 		int any = 0; for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on && !wins[i].nc_leaving) any = 1;
-		if (any && !nc_detach_ns) nc_detach_ns = now_ns();
-	} else if (tag == PL_FORGET && n >= (ssize_t)sizeof(struct pl_forget)) { struct pl_forget f; memcpy(&f, m, sizeof f); f.id %= NCB; if (nbuf[f.id]) { wl_buffer_destroy(nbuf[f.id]); nbuf[f.id] = 0; } }
+		if (any && !nc_detach_ns) { nc_detach_ns = now_ns(); nc_detaches++; }
+	} else if (tag == PL_FORGET && n >= (ssize_t)sizeof(struct pl_forget)) {
+		struct pl_forget f; memcpy(&f, m, sizeof f); f.id %= NCB;
+		if (nbuf[f.id]) { wl_buffer_destroy(nbuf[f.id]); nbuf[f.id] = 0; nbsz[f.id].w = nbsz[f.id].h = 0; pmap[f.id] = 0; }
+		if (nc_last_buf == (int)f.id) nc_last_buf = -1;
+		for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_buf == (int)f.id) wins[i].nc_buf = -1;
+	}
 out:
 	for (int i = 0; i < nfds; i++) close(fds[i]);
 }
@@ -206,7 +254,11 @@ static void nc_tick(void) {        /* connect (again) to Reims; the hello lists 
 			nc_send(&hm, __builtin_offsetof(__typeof__(hm), f) + xr24_n * sizeof(struct pl_format)); fprintf(stderr, "corona-win: no-copy: connected to Reims\n"); } }
 	nc_ready();
 }
-static int nc_anybuf(void) { for (int i = 0; i < NCB; i++) if (nbuf[i]) return i; return -1; }
+static int nc_anybuf(void) {
+	if (nc_last_buf >= 0 && nc_last_buf < NCB && nbuf[nc_last_buf]) return nc_last_buf;
+	for (int i = NCB - 1; i >= 0; i--) if (nbuf[i]) return i;
+	return -1;
+}
 /* the guest agent's rectangle for a window (or none) */
 static void nc_rect(const uint8_t *b, size_t n) {
 	struct cw_nc_rect r; if (n < sizeof r) return; memcpy(&r, b, sizeof r); struct win *w = find(r.id); if (!w || w->kind != CW_KIND_TOPLEVEL) return;
@@ -214,7 +266,15 @@ static void nc_rect(const uint8_t *b, size_t n) {
 	int ab = nc_anybuf(); int ok = nc_on_env && !nc_forced_off() && nc_fd >= 0 && nc_have_tl && r.w > 0 && r.h > 0 && r.x >= 0 && r.y >= 0 && ab >= 0 && r.dispw > 0 && r.disph > 0 && llabs((long long)nbsz[ab].w * r.disph - (long long)nbsz[ab].h * r.dispw) <= r.dispw;      /* the ring has the screen's shape (any size) */
 	if (!ok) { fprintf(stderr, "corona-win: id=%u: no-copy not possible now (route %s, ring %ux%u, guest screen %dx%d)\n", w->id, nc_fd >= 0 ? "up" : "down", ab >= 0 ? nbsz[ab].w : 0, ab >= 0 ? nbsz[ab].h : 0, r.dispw, r.disph); nc_tell_off(w, nc_fd >= 0 ? 2 : 1); nc_leave(w); return; }
 	if (!w->nc_on || w->nc_leaving) fprintf(stderr, "corona-win: id=%u takes its pixels from the ring: %d,%d %dx%d of %dx%d\n", w->id, r.x, r.y, r.w, r.h, r.dispw, r.disph);
+	int changed = (w->nc_x != r.x || w->nc_y != r.y || w->nc_w != r.w || w->nc_h != r.h || w->nc_dw != r.dispw || w->nc_dh != r.disph);
 	w->nc_x = r.x; w->nc_y = r.y; w->nc_w = r.w; w->nc_h = r.h; w->nc_dw = r.dispw; w->nc_dh = r.disph; w->nc_on = 1; w->nc_leaving = 0;
+	if (changed && w->nc_live && w->configured && w->nc_buf >= 0 && nbuf[w->nc_buf]) {
+		int sx, sy, sw, sh;
+		if (nc_source(w, w->nc_buf, &sx, &sy, &sw, &sh)) {
+			w->nc_sx = sx; w->nc_sy = sy; w->nc_sw = sw; w->nc_sh = sh;
+			fit(w); wl_surface_commit(w->surf);
+		}
+	}
 }
 static void nc_win_gone(struct win *w) {      /* the window is destroyed: its release points will never be signalled by the compositor, so we do it */
 	int idx = (int)(w - wins); if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; }

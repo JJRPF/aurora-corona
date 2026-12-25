@@ -106,8 +106,12 @@ static int ax_resize(AXRef win, int lx, int ly, int w, int h, int *rw, int *rh) 
 	CFTypeRef kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100), ks = CFStringCreateWithCString(0, "AXSize", 0x08000100);
 	struct pt pos = { (double)lx, (double)ly }  /* windows are laid out side by side (relayout): the capture of a window needs it unoccluded */, sz = { (double)w, (double)h };
 	int e1 = AXUIElementSetAttributeValue(win, kp, AXValueCreate(1, &pos)); int e2 = AXUIElementSetAttributeValue(win, ks, AXValueCreate(2, &sz));
-	usleep(80000); CFTypeRef sv = 0; struct pt got = { (double)w, (double)h };
-	if (AXUIElementCopyAttributeValue(win, ks, &sv) == 0 && sv) AXValueGetValue(sv, 2, &got);
+	struct pt got = { (double)w, (double)h };
+	for (int i = 0; i < 8; i++) {
+		usleep(10000); CFTypeRef sv = 0;
+		if (AXUIElementCopyAttributeValue(win, ks, &sv) == 0 && sv) AXValueGetValue(sv, 2, &got);
+		if ((int)got.x == w && (int)got.y == h) break;
+	}
 	*rw = (int)got.x; *rh = (int)got.y; return e1 | e2;
 }
 
@@ -782,8 +786,10 @@ static int handle_host(void) {
 		else if (hd.type == CW_CONFIGURE && hd.len >= sizeof(struct cw_configure) && g) {
 			struct cw_configure c; memcpy(&c, buf, sizeof c); int rw = 0, rh = 0, err = -1; unsigned long long a = now_ns();
 			g->want_w = c.w; g->want_h = c.h;
-			int ty = g->ly > 0 ? g->ly : menu_y;
-			if (g->ax) err = ax_resize(g->ax, g->lx, ty, c.w, c.h, &rw, &rh); else { rw = (int)g->t.w; rh = (int)g->t.h; err = 0; }
+			int tx = g->lx, ty = g->ly > 0 ? g->ly : menu_y;
+			if (disp_w > 0 && tx + c.w > disp_w) { tx = disp_w - c.w; if (tx < 0) tx = 0; }
+			if (disp_h > 0 && ty + c.h > disp_h) { ty = disp_h - c.h; if (ty < menu_y) ty = menu_y; }
+			if (g->ax) err = ax_resize(g->ax, tx, ty, c.w, c.h, &rw, &rh); else { rw = (int)g->t.w; rh = (int)g->t.h; err = 0; }
 			printf("window %u: configure %dx%d -> app has %dx%d (AX error %d, %llu ms)\n", id, c.w, c.h, rw, rh, err, (now_ns() - a) / 1000000);
 			refresh_origin(g); g->cw = rw; g->ch = rh;
 			int fs_busy = g->fs_ns && now_ns() - g->fs_ns < 4000000000ull && (rw != c.w || rh != c.h);
@@ -793,6 +799,7 @@ static int handle_host(void) {
 			} else {
 				g->cfg_retry = 0; relayout();
 				struct cw_win_geom ge = { id, rw, rh, 1000 }; send_msg(CW_WIN_GEOM, &ge, sizeof ge, 0, 0);
+				nc_update();
 			}
 		} else printf("host message type %u (%u bytes), ignored\n", hd.type, hd.len);
 	}
