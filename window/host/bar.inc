@@ -16,6 +16,11 @@ static int bar_mode = BAR_AUTO; static struct wl_subcompositor *subc;
 static struct { double bg[3], fg[3], accent[3]; char font[64]; uint64_t loaded; } theme = { {0.08, 0.09, 0.15}, {0.9, 0.89, 0.93}, {0.95, 0.45, 0.35}, "Sans", 0 };
 struct bar { struct wl_surface *s; struct wl_subsurface *sub; int vis, hover, w_pts; uint64_t rest_ns, leave_ns, hold_ns; int nm; char menus[1024]; int mx0[24], mx1[24], rest_x, px; uint64_t ign_ns; int bx[3]; struct win *owner; };
 static void bar_motion(struct bar *b, int x);
+static int menu_is_open(struct win *w);
+static int menu_active_index(struct win *w);
+static void menu_open_req(struct win *w, uint32_t index, uint32_t serial);
+static void menu_bar_click(struct win *w, uint32_t index, uint32_t serial);
+static void menu_close(void);
 static struct bar bars[MAXWIN]; static struct bar *bar_ptr;      /* the bar the pointer is over */
 static struct bar *bar_of(struct win *w) { return &bars[w - wins]; }
 static struct win *win_of_bar_surface(struct wl_surface *s) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && bars[i].s == s) return &wins[i]; return NULL; }
@@ -47,7 +52,7 @@ static void bar_draw(struct win *w) {
 	while (*p && b->nm < 24) {
 		const char *e = strchr(p, '\n'); size_t l = e ? (size_t)(e - p) : strlen(p); if (l >= 64) l = 63; char nm[64]; memcpy(nm, p, l); nm[l] = 0; p = e ? e + 1 : p + strlen(p);
 		pango_layout_set_text(ly, nm, -1); int lw, lh; pango_layout_get_pixel_size(ly, &lw, &lh);
-		if (b->hover == b->nm + 1) { cairo_set_source_rgba(cr, theme.accent[0], theme.accent[1], theme.accent[2], 0.35); cairo_rectangle(cr, x - 6, 3, lw + 12, BAR_H - 7); cairo_fill(cr); }
+		if (b->hover == b->nm + 1 || menu_active_index(w) == b->nm + 1) { cairo_set_source_rgba(cr, theme.accent[0], theme.accent[1], theme.accent[2], 0.35); cairo_rectangle(cr, x - 6, 3, lw + 12, BAR_H - 7); cairo_fill(cr); }
 		cairo_set_source_rgb(cr, theme.fg[0], theme.fg[1], theme.fg[2]); cairo_move_to(cr, x, (BAR_H - lh) / 2.0 - 0.5); pango_cairo_show_layout(cr, ly);
 		b->mx0[b->nm] = x - 8; b->mx1[b->nm] = x + lw + 8; b->nm++; x += lw + 16;
 	}
@@ -80,19 +85,21 @@ static void bar_hide(struct win *w) {
 	wl_surface_attach(b->s, NULL, 0, 0); wl_surface_commit(b->s);
 }
 static void bar_destroy(struct win *w) { struct bar *b = bar_of(w); if (bar_ptr == b) bar_ptr = NULL; if (b->sub) wl_subsurface_destroy(b->sub); if (b->s) wl_surface_destroy(b->s); memset(b, 0, sizeof *b); }
-static int bar_menu_open(struct win *w) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].kind == CW_KIND_POPUP && wins[i].parent == w->id && wins[i].ci == w->ci) return 1; return 0; }
+static int bar_menu_open(struct win *w) { if (menu_is_open(w)) return 1; for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].kind == CW_KIND_POPUP && wins[i].parent == w->id && wins[i].ci == w->ci) return 1; return 0; }
 static void on_menus(const uint8_t *b, size_t n) {
 	struct cw_menus m; if (n < sizeof m) return; memcpy(&m, b, sizeof m); struct win *w = find(m.id); if (!w || n < sizeof m + m.len || m.len >= sizeof bar_of(w)->menus) return;
 	struct bar *r = bar_of(w); memcpy(r->menus, b + sizeof m, m.len); r->menus[m.len] = 0; if (r->vis) bar_draw(w);
 }
 /* the pointer in the tile's own surface: resting at the top edge shows the bar; being low in the tile hides it */
 static void bar_main_motion(struct win *w, int x, int y) {
-	if (bar_mode != BAR_AUTO || w->kind != CW_KIND_TOPLEVEL) return;
+	if (w->kind != CW_KIND_TOPLEVEL) return;
 	struct bar *b = bar_of(w);
+	if (b->vis && menu_is_open(w) && y >= 0 && y < BAR_H) { bar_motion(b, x); return; }
+	if (bar_mode != BAR_AUTO) return;
 	if (y < 3 && !b->vis) { if (!b->rest_ns || x - b->rest_x > 8 || b->rest_x - x > 8) { b->rest_ns = now_ns(); b->rest_x = x; } } else b->rest_ns = 0;
 	if (b->vis) { if (y > BAR_H + 6) { if (!b->leave_ns) b->leave_ns = now_ns(); } else b->leave_ns = 0; }
 }
-static void bar_pointer_gone(struct win *w) { struct bar *b = bar_of(w); b->rest_ns = 0; if (b->vis && !b->leave_ns) b->leave_ns = now_ns(); }
+static void bar_pointer_gone(struct win *w) { struct bar *b = bar_of(w); b->rest_ns = 0; if (b->hover) { b->hover = 0; if (b->vis) bar_draw(w); } if (b->vis && !b->leave_ns) b->leave_ns = now_ns(); }
 static int bar_pending(void) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && (bars[i].rest_ns || bars[i].leave_ns || bars[i].hold_ns)) return 1; return 0; }
 static void bar_tick(void) {
 	uint64_t t = now_ns();
@@ -113,16 +120,23 @@ static void bar_run_float(void) {      /* float/tile has no Wayland request: ask
 	else if (p > 0) { signal(SIGCHLD, SIG_IGN); }
 }
 static int bar_hit(struct bar *b, int x) { for (int i = 0; i < b->nm; i++) if (x >= b->mx0[i] && x < b->mx1[i]) return i + 1; for (int i = 0; i < 3; i++) if (x >= b->bx[i] && x < b->bx[i] + 28) return 100 + i; return 0; }
-static void bar_motion(struct bar *b, int x) { struct win *w = b->owner; b->px = x; int h = bar_hit(b, x); if (h != b->hover) { b->hover = h; bar_draw(w); } }
+static void bar_motion(struct bar *b, int x) {
+	struct win *w = b->owner; b->px = x; int h = bar_hit(b, x);
+	if (h != b->hover) { b->hover = h; bar_draw(w); }
+	if (menu_is_open(w) && h >= 1 && h <= b->nm && h != menu_active_index(w)) menu_open_req(w, (uint32_t)h, 0);
+}
 static void bar_button(struct bar *b, uint32_t serial, uint32_t btn, uint32_t st) {
 	struct win *w = b->owner; int h = bar_hit(b, b->px);      /* from the layout as drawn now, not from a hover that may predate a resize */
 	if (btn != 272 /* BTN_LEFT */ || st != WL_POINTER_BUTTON_STATE_PRESSED) return;
 	if (now_ns() < b->ign_ns) { fprintf(stderr, "corona-win: bar of id=%u: click ignored, the tile is being resized\n", w->id); return; }      /* the buttons move when the size changes: a click right after one may mean the old layout */
 	fprintf(stderr, "corona-win: bar of id=%u clicked at %d, item %d (tile %d wide, buttons at %d %d %d)\n", w->id, b->px, h, b->w_pts, b->bx[0], b->bx[1], b->bx[2]);
 	if (h >= 100 && h <= 101) b->ign_ns = now_ns() + 600000000ull;
-	if (h >= 1 && h <= 24) { use(w); struct cw_menu m = { w->id, (uint32_t)h }; send_msg(CW_MENU, &m, sizeof m); b->hold_ns = now_ns() + 1500000000ull; }
-	else if (h == 100) bar_run_float();
-	else if (h == 101) { if (w->fs) xdg_toplevel_unset_fullscreen(w->tl); else xdg_toplevel_set_fullscreen(w->tl, NULL); }
-	else if (h == 102) { use(w); struct cw_close c = { w->id }; send_msg(CW_CLOSE, &c, sizeof c); }
-	else if (w->tl && seat) xdg_toplevel_move(w->tl, seat, serial);
+	if (h >= 1 && h <= 24) { menu_bar_click(w, (uint32_t)h, serial); }
+	else {
+		if (menu_is_open(w)) menu_close();
+		if (h == 100) bar_run_float();
+		else if (h == 101) { if (w->fs) xdg_toplevel_unset_fullscreen(w->tl); else xdg_toplevel_set_fullscreen(w->tl, NULL); }
+		else if (h == 102) { use(w); struct cw_close c = { w->id }; send_msg(CW_CLOSE, &c, sizeof c); }
+		else if (w->tl && seat) xdg_toplevel_move(w->tl, seat, serial);
+	}
 }

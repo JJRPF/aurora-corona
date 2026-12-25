@@ -69,7 +69,7 @@ static struct wl_data_device_manager *ddm; static struct wl_data_device *ddev; s
 static char *clip_text; static size_t clip_len;       /* what we last exchanged: also stops echoes */
 static uint32_t last_serial; static struct win *ptr_win, *kbd_win;
 #define NCONN 4
-static struct { int fd; size_t rl; uint8_t *rb; int64_t off, offs[8]; uint64_t rtts[8], best_rtt; int ns, have_off; } conns[NCONN]; static int cur_ci, fit_scale;
+static struct { int fd; size_t rl; uint8_t *rb; uint32_t caps; int64_t off, offs[8]; uint64_t rtts[8], best_rtt; int ns, have_off; } conns[NCONN]; static int cur_ci, fit_scale;
 #define conn (conns[cur_ci].fd)       /* the connection of the window being handled; use(w) selects it */
 static volatile sig_atomic_t quitting;
 
@@ -107,6 +107,7 @@ static void send_configure(struct win *w, int32_t cw, int32_t ch) {
 }
 
 #include "bar.inc"
+#include "menu.inc"
 
 /* ---- buffers ---- */
 static void buf_release(void *d, struct wl_buffer *b) { (void)b; struct buf *x = d; x->busy = 0; }
@@ -192,33 +193,56 @@ static const struct xdg_popup_listener pop_l = { pop_configure, pop_done, pop_re
 
 /* ---- seat ---- */
 static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-	(void)d; (void)p; last_serial = s; struct win *bw = win_of_bar_surface(sf); if (bw) { ptr_win = NULL; bar_ptr = bar_of(bw); bar_motion(bar_ptr, wl_fixed_to_int(x)); return; }
+	(void)d; (void)p; last_serial = s;
+	int mp = menu_of_surface(sf); if (mp >= 0) { ptr_win = NULL; bar_ptr = NULL; menu_ptr_enter(mp, wl_fixed_to_int(x), wl_fixed_to_int(y)); return; }
+	struct win *bw = win_of_bar_surface(sf); if (bw) { ptr_win = NULL; bar_ptr = bar_of(bw); bar_motion(bar_ptr, wl_fixed_to_int(x)); return; }
 	ptr_win = by_surface(sf); if (!ptr_win) return; use(ptr_win);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_ENTER, wl_fixed_to_int(x), wl_fixed_to_int(y), 0, 0, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m);
 }
 static void p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf) {
-	(void)d; (void)p; (void)s; struct win *bw = win_of_bar_surface(sf); if (bw) { if (bar_ptr == bar_of(bw)) bar_ptr = NULL; bar_pointer_gone(bw); return; }
+	(void)d; (void)p; (void)s;
+	int mp = menu_of_surface(sf); if (mp >= 0) { menu_ptr_leave(mp); return; }
+	struct win *bw = win_of_bar_surface(sf); if (bw) { if (bar_ptr == bar_of(bw)) bar_ptr = NULL; bar_pointer_gone(bw); return; }
 	struct win *w = by_surface(sf); if (!w) return; bar_pointer_gone(w); use(w);
 	struct cw_pointer m = { w->id, CW_PTR_LEAVE, 0, 0, 0, 0, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m); if (ptr_win == w) ptr_win = NULL;
 }
 static uint32_t btn_serial; static int last_py;      /* pointer height in the tile, in points */
 static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
-	(void)d; (void)p; (void)t; if (!ptr_win && bar_ptr) { bar_motion(bar_ptr, wl_fixed_to_int(x)); return; } if (!ptr_win) return; bar_main_motion(ptr_win, wl_fixed_to_int(x), wl_fixed_to_int(y)); use(ptr_win);
-	struct cw_pointer m = { ptr_win->id, CW_PTR_MOTION, wl_fixed_to_int(x), wl_fixed_to_int(y), 0, 0, 0, 0, 0, now_ns() }; last_py = m.y;
+	(void)d; (void)p; (void)t;
+	if (m_ptr_pop >= 0) { menu_ptr_motion(wl_fixed_to_int(x), wl_fixed_to_int(y)); return; }
+	if (!ptr_win && bar_ptr) { bar_motion(bar_ptr, wl_fixed_to_int(x)); return; }
+	if (!ptr_win) return;
+	int ix = wl_fixed_to_int(x), iy = wl_fixed_to_int(y);
+	last_py = iy;
+	bar_main_motion(ptr_win, ix, iy);
+	if (menu_is_any_open()) return;
+	use(ptr_win);
+	struct cw_pointer m = { ptr_win->id, CW_PTR_MOTION, ix, iy, 0, 0, 0, 0, 0, now_ns() };
 	if (fit_scale && ptr_win->pend_w > 0 && ptr_win->fw > 0) { int q = ptr_win->sc > 0 ? ptr_win->sc : 1; m.x = m.x * (ptr_win->fw / q) / ptr_win->pend_w; m.y = m.y * (ptr_win->fh / q) / ptr_win->pend_h; }
 	if (pm_valid && pm_ci == cur_ci && pm.id == m.id) m.ts_ns = pm.ts_ns;      /* the oldest unsent input keeps its time: the latency we report is the user's wait */
 	pm = m; pm_valid = 1; pm_ci = cur_ci;      /* sent by flush_motion */
 }
 /* the macOS menu bar is not in any window: F10, or a middle click on the title area (the top 48 points of a tile), opens the app's own menu */
-static void open_menu(struct win *w) { use(w); struct cw_menu m = { w->id, 1 }; send_msg(CW_MENU, &m, sizeof m); }
+static void open_menu(struct win *w, uint32_t serial) { bar_show(w); menu_open_req(w, 1, serial); }
 static void p_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t, uint32_t b, uint32_t st) {
-	(void)d; (void)p; (void)t; last_serial = s; if (!ptr_win && bar_ptr) { bar_button(bar_ptr, s, b, st); return; } if (!ptr_win) return; if (st == WL_POINTER_BUTTON_STATE_PRESSED) { btn_serial = s; probe_arm(ptr_win); }
-	if (b == 274 /* BTN_MIDDLE */ && ptr_win->kind == CW_KIND_TOPLEVEL && last_py < 48) { if (st == WL_POINTER_BUTTON_STATE_PRESSED) open_menu(ptr_win); return; }
+	(void)d; (void)p; (void)t; last_serial = s;
+	if (m_ptr_pop >= 0) { menu_ptr_button(s, b, st); return; }
+	if (!ptr_win && bar_ptr) { bar_button(bar_ptr, s, b, st); return; }
+	if (menu_is_any_open()) {
+		if (ptr_win && bar_of(ptr_win)->vis && last_py >= 0 && last_py < BAR_H) { bar_button(bar_of(ptr_win), s, b, st); return; }
+		if (st == WL_POINTER_BUTTON_STATE_PRESSED) menu_close();
+		return;
+	}
+	if (!ptr_win) return;
+	if (st == WL_POINTER_BUTTON_STATE_PRESSED) { btn_serial = s; probe_arm(ptr_win); }
+	if (b == 274 /* BTN_MIDDLE */ && ptr_win->kind == CW_KIND_TOPLEVEL && last_py < 48) { if (st == WL_POINTER_BUTTON_STATE_PRESSED) open_menu(ptr_win, s); return; }
 	use(ptr_win);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_BUTTON, 0, 0, b, st, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m);
 }
 static void p_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
-	(void)d; (void)p; (void)t; if (getenv("CORONA_PROBE")) fprintf(stderr, "corona-win: axis %u %.1f win=%d\n", axis, wl_fixed_to_double(v), ptr_win ? (int)ptr_win->id : -1); if (!ptr_win) return; use(ptr_win); probe_arm(ptr_win);
+	(void)d; (void)p; (void)t;
+	if (m_ptr_pop >= 0) { if (axis == 0) menu_ptr_axis(wl_fixed_to_double(v)); return; }
+	if (getenv("CORONA_PROBE")) fprintf(stderr, "corona-win: axis %u %.1f win=%d\n", axis, wl_fixed_to_double(v), ptr_win ? (int)ptr_win->id : -1); if (!ptr_win) return; use(ptr_win); probe_arm(ptr_win);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_AXIS, 0, 0, 0, 0, 0, 0, 0, now_ns() };
 	int32_t q = (int32_t)(wl_fixed_to_double(v) * 256);          /* axis 0 = vertical, 1 = horizontal */
 	if (axis == 0) m.dy256 = q; else m.dx256 = q;
@@ -231,17 +255,23 @@ static void p_disc(void *d, struct wl_pointer *p, uint32_t a, int32_t v) { (void
 static const struct wl_pointer_listener p_l = { p_enter, p_leave, p_motion, p_button, p_axis, p_frame, p_src, p_stop, p_disc, NULL, NULL, NULL };
 static void k_keymap(void *d, struct wl_keyboard *k, uint32_t f, int32_t fd, uint32_t sz) { (void)d; (void)k; (void)f; (void)sz; close(fd); }   /* raw evdev codes go to the guest */
 static void k_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys) {
-	(void)d; (void)k; (void)keys; last_serial = s; struct win *w = by_surface(sf); if (!w) return; kbd_win = w; w->focused = 1; use(w);
+	(void)d; (void)k; (void)keys; last_serial = s;
+	if (menu_of_surface(sf) >= 0) { m_kbd = 1; return; }
+	struct win *w = by_surface(sf); if (!w) return; kbd_win = w; w->focused = 1; use(w);
 	struct cw_focus m = { w->id, 1 }; send_msg(CW_FOCUS, &m, sizeof m); fprintf(stderr, "corona-win: keyboard focus id=%u\n", w->id);
 }
 static void k_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf) {
-	(void)d; (void)k; (void)s; struct win *w = by_surface(sf); if (!w) return; w->focused = 0; if (kbd_win == w) kbd_win = NULL; use(w); if (getenv("CORONA_PROBE")) fprintf(stderr, "corona-win: keyboard focus left id=%u\n", w->id);
+	(void)d; (void)k; (void)s;
+	if (menu_of_surface(sf) >= 0) { m_kbd = 0; return; }
+	struct win *w = by_surface(sf); if (!w) return; w->focused = 0; if (kbd_win == w) kbd_win = NULL; use(w); if (getenv("CORONA_PROBE")) fprintf(stderr, "corona-win: keyboard focus left id=%u\n", w->id);
 	struct cw_focus m = { w->id, 0 }; send_msg(CW_FOCUS, &m, sizeof m);
 }
 static uint32_t cur_mods;
 static void k_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t st) {
-	(void)d; (void)k; (void)t; last_serial = s; if (!kbd_win) return;
-	if (key == 68 /* KEY_F10 */) { if (st == WL_KEYBOARD_KEY_STATE_PRESSED) { use(kbd_win); struct win *tl = kbd_win; if (tl->kind == CW_KIND_POPUP && tl->parent) { struct win *pw = find(tl->parent); if (pw) tl = pw; } bar_show(tl); open_menu(tl); } return; }
+	(void)d; (void)k; (void)t; last_serial = s;
+	if (menu_is_any_open()) { menu_key(key, st, s); return; }
+	if (!kbd_win) return;
+	if (key == 68 /* KEY_F10 */) { if (st == WL_KEYBOARD_KEY_STATE_PRESSED) { use(kbd_win); struct win *tl = kbd_win; if (tl->kind == CW_KIND_POPUP && tl->parent) { struct win *pw = find(tl->parent); if (pw) tl = pw; } open_menu(tl, s); } return; }
 	if (key == 33 /* KEY_F */ && (cur_mods & 4 /* ctrl */) && (cur_mods & 64 /* logo */)) {        /* Ctrl+Cmd+F: full screen of the TILE, never of the guest (a guest full-screen space cannot be left from the host) */
 		if (st == WL_KEYBOARD_KEY_STATE_PRESSED && kbd_win->kind == CW_KIND_TOPLEVEL && kbd_win->tl) { if (kbd_win->fs) xdg_toplevel_unset_fullscreen(kbd_win->tl); else xdg_toplevel_set_fullscreen(kbd_win->tl, NULL); }
 		return; }
@@ -254,8 +284,8 @@ static const struct wl_keyboard_listener k_l = { k_keymap, k_enter, k_leave, k_k
 static void seat_caps(void *d, struct wl_seat *s, uint32_t caps) {
 	(void)d;
 	/* a device can go away and come back (a mouse unplugged, a KVM switch, the test driver's virtual pointer): drop the dead wl_pointer / wl_keyboard and ask again when the capability returns */
-	if (!(caps & WL_SEAT_CAPABILITY_POINTER) && ptr) { wl_pointer_release(ptr); ptr = NULL; ptr_win = NULL; }
-	if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && kbd) { wl_keyboard_release(kbd); kbd = NULL; kbd_win = NULL; }
+	if (!(caps & WL_SEAT_CAPABILITY_POINTER) && ptr) { wl_pointer_release(ptr); ptr = NULL; ptr_win = NULL; bar_ptr = NULL; m_ptr_pop = -1; m_scroll_dir = 0; }
+	if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && kbd) { wl_keyboard_release(kbd); kbd = NULL; kbd_win = NULL; m_kbd = 0; }
 	if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) { ptr = wl_seat_get_pointer(s); wl_pointer_add_listener(ptr, &p_l, NULL); }
 	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !kbd) { kbd = wl_seat_get_keyboard(s); wl_keyboard_add_listener(kbd, &k_l, NULL); }
 }
@@ -316,6 +346,12 @@ static void dd_selection(void *d, struct wl_data_device *dd, struct wl_data_offe
 	close(fds[0]); free(om); wl_data_offer_destroy(o);
 }
 static const struct wl_data_device_listener dd_l = { dd_data_offer, dd_enter, dd_leave, dd_motion, dd_drop, dd_selection };
+static int out_px_h, out_scale = 1;
+static void out_geom(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sub, const char *mk, const char *md, int32_t tr) { (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sub; (void)mk; (void)md; (void)tr; }
+static void out_mode(void *d, struct wl_output *o, uint32_t fl, int32_t w, int32_t h, int32_t r) { (void)d; (void)o; (void)w; (void)r; if (fl & WL_OUTPUT_MODE_CURRENT) { out_px_h = h; m_out_h = out_px_h / (out_scale > 0 ? out_scale : 1); } }
+static void out_done(void *d, struct wl_output *o) { (void)d; (void)o; }
+static void out_sc(void *d, struct wl_output *o, int32_t f) { (void)d; (void)o; if (f > 0) { out_scale = f; if (out_px_h > 0) m_out_h = out_px_h / out_scale; } }
+static const struct wl_output_listener out_l = { out_geom, out_mode, out_done, out_sc, NULL, NULL };
 static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
 	(void)d;
 	if (!strcmp(iface, "wl_compositor")) comp = wl_registry_bind(r, name, &wl_compositor_interface, ver < 4 ? ver : 4);
@@ -326,6 +362,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
 	else if (!strcmp(iface, "wp_viewporter")) vpr = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
 	else if (!strcmp(iface, "zwp_linux_dmabuf_v1")) dmabuf = wl_registry_bind(r, name, &zwp_linux_dmabuf_v1_interface, ver < 4 ? ver : 4);
 	else if (!strcmp(iface, "wp_linux_drm_syncobj_manager_v1")) smgr = wl_registry_bind(r, name, &wp_linux_drm_syncobj_manager_v1_interface, 1);
+	else if (!strcmp(iface, "wl_output")) { struct wl_output *o = wl_registry_bind(r, name, &wl_output_interface, ver < 2 ? ver : 2); wl_output_add_listener(o, &out_l, NULL); }
 	else if (!strcmp(iface, "wl_seat")) { seat = wl_registry_bind(r, name, &wl_seat_interface, ver < 5 ? ver : 5); wl_seat_add_listener(seat, &seat_l, NULL); }
 }
 static void reg_remove(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
@@ -335,7 +372,7 @@ static const struct wl_registry_listener reg_l = { reg_global, reg_remove };
 static void destroy_win(struct win *w) {
 	if (ptr_win == w) ptr_win = NULL;
 	if (kbd_win == w) kbd_win = NULL;
-	bar_destroy(w); nc_win_gone(w);
+	menu_win_gone(w); bar_destroy(w); nc_win_gone(w);
 	free_bufs(w); free(w->shadow);
 	if (w->vp) wp_viewport_destroy(w->vp);
 	if (w->pop) xdg_popup_destroy(w->pop);
@@ -506,6 +543,8 @@ static int pump_guest(void) {
 		case CW_PONG: on_pong(body, h.len); break;
 		case CW_CLIP: on_clip(body, h.len); break;
 		case CW_MENUS: on_menus(body, h.len); break;
+		case CW_CAPS: on_caps(body, h.len); break;
+		case CW_MENU_TREE: on_menu_tree(body, h.len); break;
 		case CW_FULLSCREEN: on_fullscreen(body, h.len); break;
 		case CW_MOVE: on_move(body, h.len); break;
 		case CW_NC_RECT: nc_rect(body, h.len); break;
@@ -518,7 +557,7 @@ static int pump_guest(void) {
 static void drop_conn(int ci) {
 	for (int i = MAXWIN - 1; i >= 0; i--) if (wins[i].used && wins[i].ci == ci) destroy_win(&wins[i]);
 	fprintf(stderr, "corona-win: guest connection %d gone (%zu bytes of a partial message dropped)\n", ci, conns[ci].rl);
-	close(conns[ci].fd); conns[ci].fd = -1; conns[ci].rl = 0;
+	close(conns[ci].fd); conns[ci].fd = -1; conns[ci].rl = 0; conns[ci].caps = 0;
 }
 static void on_sig(int s) { (void)s; quitting = 1; }
 
@@ -546,15 +585,15 @@ int main(int argc, char **argv) {
 		for (int i = 0; i < NCONN; i++) p[2 + i] = (struct pollfd){ conns[i].fd, POLLIN, 0 };    /* fd -1 is ignored by poll */
 		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
 		wl_display_flush(dpy);
-		int r = poll(p, 3 + NCONN, nc_pending() ? 2 : bar_pending() ? 40 : 500);
+		int r = poll(p, 3 + NCONN, nc_pending() ? 2 : (bar_pending() || menu_pending()) ? 40 : 500);
 		if (r > 0 && (p[0].revents & POLLIN)) wl_display_read_events(dpy); else wl_display_cancel_read(dpy);
 		wl_display_dispatch_pending(dpy);
-		flush_motion(); bar_tick(); nc_tick(); if (nc_fd >= 0 && r > 0 && (p[2 + NCONN].revents & (POLLIN | POLLHUP))) nc_read();
+		flush_motion(); bar_tick(); menu_tick(); nc_tick(); if (nc_fd >= 0 && r > 0 && (p[2 + NCONN].revents & (POLLIN | POLLHUP))) nc_read();
 		for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].dirty) present(&wins[i]);   /* retry frames that found no free buffer */
 		if (r > 0 && (p[1].revents & POLLIN)) {
 			int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC), slot = -1; for (int i = 0; i < NCONN; i++) if (conns[i].fd < 0) { slot = i; break; }
 			if (c >= 0 && slot < 0) { fprintf(stderr, "corona-win: too many guests, refused\n"); close(c); }
-			else if (c >= 0) { int one2 = 1; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one2, sizeof one2); conns[slot].fd = c; conns[slot].rl = 0; fprintf(stderr, "corona-win: guest connected (connection %d)\n", slot); }
+			else if (c >= 0) { int one2 = 1; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one2, sizeof one2); conns[slot].fd = c; conns[slot].rl = 0; conns[slot].caps = 0; fprintf(stderr, "corona-win: guest connected (connection %d)\n", slot); }
 		}
 		for (int i = 0; i < NCONN; i++) if (conns[i].fd >= 0 && r > 0 && (p[2 + i].revents & (POLLIN | POLLHUP | POLLERR))) {
 			cur_ci = i; if (pump_guest() < 0) drop_conn(i);
