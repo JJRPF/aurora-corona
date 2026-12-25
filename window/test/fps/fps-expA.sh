@@ -44,6 +44,15 @@ for leg in $LEGS; do
   if [ $first = 1 ]; then   # the VM is up with the big Reims window: now the tile gets its fixed small size
     # FPS_KEEP_MONITOR=1: the monitor stays as the user's screen (FPS_HL_MODE + FPS_HL_SCALE): shrinking it after the start shrank the guest's mode list and the guest fell to scale 1 (NOCOPY.md 17.11)
     [ -z "${FPS_KEEP_MONITOR:-}" ] && hyprctl eval 'hl.monitor({output="HEADLESS-1", mode="1200x700@144", position="0x0", scale=1})' >/dev/null; sleep 4; first=0
+    # Ensure mapped tile(s) sit on HEADLESS-1 rather than a 0x0 placeholder monitor.
+    hl_ws=$(hyprctl monitors -j | python3 -c "import json,sys; ms=json.load(sys.stdin); m=next((x for x in ms if x.get('name')=='HEADLESS-1'),None); print(m['activeWorkspace']['id'] if m else '')" 2>/dev/null)
+    if [ -n "$hl_ws" ]; then
+      for addr in $(hyprctl clients -j | python3 -c "import json,sys; print('\n'.join(c['address'] for c in json.load(sys.stdin) if c.get('mapped') and not c.get('workspace',{}).get('name','').startswith('special:') and not c.get('class','').startswith('reims')))" 2>/dev/null); do
+        hyprctl dispatch "hl.dsp.window.move({ workspace = '$hl_ws', window = 'address:$addr' })" >/dev/null 2>&1 || true
+      done
+      hyprctl dispatch "hl.dsp.focus({ monitor = 'HEADLESS-1' })" >/dev/null 2>&1 || true
+      sleep 0.5
+    fi
     window/host/inject pointer hold 0 0 >/dev/null 2>&1 & echo $! > $SP/hold.pid; sleep 1
   fi
   export INJECT_W=${FPS_PTS_W:-1200} INJECT_H=${FPS_PTS_H:-700}; INJ=window/host/inject
