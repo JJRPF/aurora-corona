@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] exp: opt-in tiled/compressed DRM modifiers for plane_ring (desk-8 F)
+
+Strictly opt-in via REIMS_RING_MODIFIERS (unset = unchanged linear path):
+- REIMS_RING_MODIFIERS=1 or compressed: offers
+  [DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED (0x0c00_0000_0000_0002),
+   DRM_FORMAT_MOD_APPLE_GPU_TILED            (0x0c00_0000_0000_0001),
+   DRM_FORMAT_MOD_LINEAR                     (0)]
+  with RenderTarget-only usage (4) so compressed modifiers are not rejected for
+  lacking STORAGE_IMAGE.
+- REIMS_RING_MODIFIERS=tiled: offers [APPLE_GPU_TILED, LINEAR] with usage=4.
+
+Wires SurfaceSpec::modifiers and SurfaceExport::modifier through RtDevice and
+populates all memory planes of PlaneLayout from SurfaceMemory::layout().
+Requires the matching multi-plane loop in window/host/plane-client.inc before
+testing multi-plane (compressed) modifiers.
+---
+ .../src/core/platform/device.rs               | 10 ++++++
+ .../src/core/platform/resource.rs             |  4 +++
+ .../src/rt_platform/device.rs                 |  9 ++++++
+ .../src/rt_platform/surface.rs                | 32 ++++++++++++++++---
+ crates/reims-vgpu/src/graphics/plane_ring.rs  | 55 ++++++++++++++++++++++++++++---
+ 5 files changed, 102 insertions(+), 8 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/device.rs b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+index 111111111..222222222 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+@@ -285,6 +285,16 @@ pub trait GpuDevice<P: Platform>: Handle {
+         let _ = (on, desc);
+         Ok(None)
+     }
++    /// Like [`Self::new_exported_surface`], naming DRM format modifiers the consumer accepts.
++    fn new_exported_surface_modifiers(
++        &self,
++        on: OnFault,
++        desc: &super::resource::SurfaceDesc<'_>,
++        modifiers: &[u64],
++    ) -> RaiseResult<Option<super::resource::ExportedSurface<P>>> {
++        let _ = modifiers;
++        self.new_exported_surface(on, desc)
++    }
+     /// No Metal counterpart: a surface of `planes`, each plane a texture of the platform's over
+     /// the shared Direct3D 11 texture its handle names, which another API writes
+     /// ([`ImportedSurface`](super::resource::ImportedSurface)). The host's video on Windows
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+index 111111111..222222222 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
+@@ -279,6 +279,10 @@ pub trait SurfaceMemory: Send + Sync {
+     fn in_place(&self) -> bool;
+     /// Each plane's place in the memory, in the description's order.
+     fn layout(&self) -> &[SurfacePlaneLayout];
++    /// The DRM format modifier chosen for a dma-buf surface (`0` for linear or non-dma-buf).
++    fn modifier(&self) -> u64 {
++        0
++    }
+ }
+ 
+ /// No Metal counterpart: an exported surface
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 111111111..222222222 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -3560,7 +3560,16 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+         let _ = on;
+         Ok(super::surface::exported_surface(self, desc))
+     }
++    fn new_exported_surface_modifiers(
++        &self,
++        on: OnFault,
++        desc: &crate::core::platform::resource::SurfaceDesc<'_>,
++        modifiers: &[u64],
++    ) -> RaiseResult<Option<crate::core::platform::resource::ExportedSurface<RtPlatform>>> {
++        let _ = on;
++        Ok(super::surface::exported_surface_modifiers(self, desc, modifiers))
++    }
+ 
+     /// rt's surface over the Direct3D 11 textures `planes` name (`super::d3d11_surface`); `None`
+     /// where rt makes none, counted, and the caller keeps the planes in images of its own.
+     #[cfg(windows)]
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/surface.rs b/crates/reims-vgpu-vulkan/src/rt_platform/surface.rs
+index 111111111..222222222 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/surface.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/surface.rs
+@@ -88,6 +88,8 @@ struct RtSurfaceMemory {
+     in_place: bool,
+     /// Each plane's place in the memory.
+     layout: Vec<SurfacePlaneLayout>,
++    /// The DRM format modifier the driver chose for a dma-buf surface (`0` for linear/other).
++    modifier: u64,
+ }
+ 
+ /// rt's handle of `handle`'s kind.
+@@ -152,6 +154,15 @@ fn copied(desc: &SurfaceDesc<'_>, reason: rt::SurfaceCopy) {
+ pub(super) fn exported_surface(
+     device: &RtObj<RtDevice>,
+     desc: &SurfaceDesc<'_>,
++) -> Option<ExportedSurface<RtPlatform>> {
++    exported_surface_modifiers(device, desc, &[])
++}
++
++/// Like [`exported_surface`], offering DRM format `modifiers` to `metal2vulkan-runtime`.
++pub(super) fn exported_surface_modifiers(
++    device: &RtObj<RtDevice>,
++    desc: &SurfaceDesc<'_>,
++    modifiers: &[u64],
+ ) -> Option<ExportedSurface<RtPlatform>> {
+     let recorded_call = crate::recorder::rec_call!(
+         crate::recorder::NEW_EXPORTED_SURFACE,
+@@ -160,7 +171,7 @@ pub(super) fn exported_surface(
+         desc.start_multiple,
+         desc.planes
+     );
+-    let recorded_answer = crate::recorder::run(|| surface_memory(device, desc));
++    let recorded_answer = crate::recorder::run(|| surface_memory(device, desc, modifiers));
+     crate::recorder::rec_done!(recorded_call, recorded_answer);
+     let memory = recorded_answer?;
+     let sel = "newExportedSurface (a plane)";
+@@ -179,6 +190,7 @@ pub(super) fn exported_surface(
+ fn surface_memory(
+     device: &RtObj<RtDevice>,
+     desc: &SurfaceDesc<'_>,
++    modifiers: &[u64],
+ ) -> Option<RtObj<RtSurfaceMemory>> {
+     let mut specs = Vec::with_capacity(desc.planes.len());
+     for (at, plane) in desc.planes.iter().enumerate() {
+@@ -199,11 +211,11 @@ fn surface_memory(
+             rows_below: plane.rows_below,
+         });
+     }
+-    // The spec names no DRM format modifiers (rt's `SurfaceSpec::modifiers`), so a plane in place
+-    // is a linear image, as the module's docs say.
++    // Pass consumer-offered DRM format modifiers when non-empty; empty stays linear.
+     let mut spec = rt::SurfaceSpec::new(rt_handle(desc.handle), &specs);
+     spec.pitch_multiple = desc.pitch_multiple;
+     spec.start_multiple = desc.start_multiple;
++    spec.modifiers = modifiers;
+     let (surface, export) = match device.rt().new_exported_surface(&spec) {
+         Ok(made) => made,
+         Err(error) => {
+@@ -232,6 +244,7 @@ fn surface_memory(
+         size: export.export.size,
+         in_place,
+         layout,
++        modifier: export.modifier.unwrap_or(0),
+     }))
+ }
+ 
+@@ -286,6 +299,10 @@ impl SurfaceMemory for RtObj<RtSurfaceMemory> {
+     fn layout(&self) -> &[SurfacePlaneLayout] {
+         &self.layout
+     }
++
++    fn modifier(&self) -> u64 {
++        self.modifier
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/reims-vgpu/src/graphics/plane_ring.rs b/crates/reims-vgpu/src/graphics/plane_ring.rs
+index 111111111..222222222 100644
+--- a/crates/reims-vgpu/src/graphics/plane_ring.rs
++++ b/crates/reims-vgpu/src/graphics/plane_ring.rs
+@@ -26,7 +26,7 @@ use reims_vgpu_vulkan::core::platform::resource::{
+     SurfaceDesc, SurfaceHandle, SurfaceMemory, SurfacePlaneDesc,
+ };
+ use reims_vgpu_vulkan::core::raise::OnFault;
+-use reims_vgpu_window::direct::{PlaneLayout, XRGB8888};
++use reims_vgpu_window::direct::{MAX_PLANES, PlaneLayout, XRGB8888};
+ 
+ use super::DisplayHold;
+ use crate::entry::no_catch;
+@@ -37,6 +37,23 @@ const SLOTS: usize = 5;
+ /// `ShaderRead | ShaderWrite | RenderTarget | PixelFormatView`.
+ const USAGE: u64 = 1 | 2 | 4 | 16;
+ 
++/// `RenderTarget` only, for modifier-tiled/compressed ring slots that do not support `STORAGE`.
++const USAGE_MODIFIER: u64 = 4;
++
++/// `DRM_FORMAT_MOD_APPLE_GPU_TILED` and `DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED`.
++const MOD_APPLE_TILED: u64 = 0x0c00_0000_0000_0001;
++const MOD_APPLE_TILED_COMPRESSED: u64 = 0x0c00_0000_0000_0002;
++
++fn ring_modifiers() -> &'static [u64] {
++    match std::env::var("REIMS_RING_MODIFIERS").ok().as_deref() {
++        Some("tiled") => &[MOD_APPLE_TILED, 0],
++        Some("1") | Some("compressed") | Some("on") => {
++            &[MOD_APPLE_TILED_COMPRESSED, MOD_APPLE_TILED, 0]
++        }
++        _ => &[],
++    }
++}
++
+ /// The DRM format a ring surface of Metal pixel format `format` is shown as, where there is one:
+ /// `MTLPixelFormatBGRA8Unorm` (80) and its sRGB form (81) are `XRGB8888` in memory (the bytes
+ /// are the same), `RGBA8Unorm` (70) and its sRGB form (71) `XBGR8888`.
+@@ -122,11 +138,12 @@ impl<P: Platform> Ring<P> {
+     /// A ring of surfaces of `size` on `device`; `None` where the platform makes any not.
+     pub(crate) fn make(device: &P::Device, size: (u64, u64), format: u64) -> Option<Ring<P>> {
+         let fourcc = drm_format(format)?;
++        let mods = ring_modifiers();
+         let plane = SurfacePlaneDesc {
+             pixel_format: format,
+             width: size.0,
+             height: size.1,
+-            usage: USAGE,
++            usage: if mods.is_empty() { USAGE } else { USAGE_MODIFIER },
+             rows_below: 0,
+         };
+         let planes = [plane];
+@@ -139,16 +156,43 @@ impl<P: Platform> Ring<P> {
+         let (width, height) = (u32::try_from(size.0).ok()?, u32::try_from(size.1).ok()?);
+         let mut slots = Vec::with_capacity(SLOTS);
+         for _ in 0..SLOTS {
+-            let made = no_catch(device.new_exported_surface(OnFault::Die, &desc))?;
++            let made = if mods.is_empty() {
++                no_catch(device.new_exported_surface(OnFault::Die, &desc))?
++            } else {
++                no_catch(device.new_exported_surface_modifiers(OnFault::Die, &desc, mods))?
++            };
+             let texture = made.planes.into_iter().next()?;
+-            let pitch = made.memory.layout().first()?.row_pitch;
+-            let layout = PlaneLayout::single(
+-                fourcc,
+-                0,
+-                (width, height),
+-                (0, u32::try_from(pitch).ok()?),
+-            );
+-            let map = if stamping() {
++            let modifier = made.memory.modifier();
++            let mem_planes = made.memory.layout();
++            if mem_planes.is_empty() || mem_planes.len() > MAX_PLANES {
++                return None;
++            }
++            let mut parts = [(0u32, 0u32); MAX_PLANES];
++            for (dst, src) in parts.iter_mut().zip(mem_planes.iter()) {
++                *dst = (
++                    u32::try_from(src.offset).ok()?,
++                    u32::try_from(src.row_pitch).ok()?,
++                );
++            }
++            let layout = PlaneLayout {
++                format: fourcc,
++                modifier,
++                width,
++                height,
++                planes: u32::try_from(mem_planes.len()).ok()?,
++                parts,
++            };
++            if slots.is_empty() && !mods.is_empty() {
++                log::info!(
++                    "plane_ring: {}x{} modifier={:#x} planes={} in_place={}",
++                    width,
++                    height,
++                    modifier,
++                    layout.planes,
++                    made.memory.in_place()
++                );
++            }
++            let map = if stamping() && modifier == 0 {
+                 let exported = made.memory.export().ok()?;
+                 StampMap::of(&exported.fd, usize::try_from(exported.allocation_size).ok()?)
+             } else {
