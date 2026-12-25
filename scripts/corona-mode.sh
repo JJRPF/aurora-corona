@@ -154,10 +154,37 @@ hypr_has_lua() {
 
 reims_hide_size() {
   hyprctl monitors -j 2>/dev/null | python3 -c '
-import json, sys
+import json, math, sys
 ms = [m for m in json.load(sys.stdin) if m.get("width", 0) > 0 and m.get("disabled") is not True]
 m = next((x for x in ms if x.get("focused")), ms[0] if ms else None)
-if m: print("%d %d" % (round(m["width"] / m["scale"]), round(m["height"] / m["scale"]) + 30))' 2>/dev/null
+if not m:
+    sys.exit(0)
+s = float(m["scale"])
+o = sys.argv[1]
+k = int(o) if o else max(1, int(math.ceil(s - 1e-6)))
+pts_w = m["width"] / s
+pts_h = m["height"] / s
+z = None
+if sys.argv[2]:
+    try:
+        zv = float(sys.argv[2])
+        if 0.0 < zv < 1.0:
+            z = zv
+    except ValueError:
+        pass
+if z is None and sys.argv[3].isdigit() and int(sys.argv[3]) > 0:
+    max_px = int(sys.argv[3])
+    native_px_w = pts_w * k
+    if native_px_w > max_px:
+        z = max(0.4, min(1.0, max_px / native_px_w))
+if z is not None:
+    gw = round(pts_w * z)
+    gh = round(pts_h * z) + 30
+    # Scale by k/s so fractional host scales (e.g. 1.5 -> k=2) give Reims gw*k x gh*k backing pixels.
+    print("%d %d" % (round(gw * k / s), round(gh * k / s)))
+else:
+    print("%d %d" % (round(pts_w), round(pts_h) + 30))
+' "${scale:-}" "${CORONA_GUEST_ZOOM:-}" "${CORONA_MAX_PX:-0}" 2>/dev/null
 }
 
 # Prints: address<TAB>workspace_name<TAB>floating<TAB>w<TAB>h<TAB>fullscreen (or empty if none)
@@ -409,19 +436,22 @@ stop_session() {
 
 # ---- corona desktop ----
 cmd_desktop() {
-  local fs=0 nocopy=0 fast=0 nocopy_set=0 cur_vm speed
+  local fs=0 nocopy=0 fast=0 nocopy_set=0 stats=0 cur_vm speed
+  case "${CORONA_STATS:-0}" in 1|true|on|yes) stats=1;; esac
   while [ $# -gt 0 ]; do
     case $1 in
       --fullscreen|fullscreen=on|fullscreen=1|fullscreen) fs=1;;
       fullscreen=off|fullscreen=0) fs=0;;
+      --stats) stats=1;;
       nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;;
       nocopy=fast) nocopy=1; fast=1; nocopy_set=1;;
       nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;;
-      -h|--help) echo "usage: corona desktop [--fullscreen] [nocopy=fast|on|off]"; exit 0;;
-      *) say "unknown option for desktop: $1"; echo "usage: corona desktop [--fullscreen] [nocopy=fast|on|off]" >&2; exit 2;;
+      -h|--help) echo "usage: corona desktop [--fullscreen] [--stats] [nocopy=fast|on|off]"; exit 0;;
+      *) say "unknown option for desktop: $1"; echo "usage: corona desktop [--fullscreen] [--stats] [nocopy=fast|on|off]" >&2; exit 2;;
     esac
     shift
   done
+  [ "$stats" = 1 ] && export CORONA_STATS=1
   [ -n "$WAYLAND_DISPLAY" ] || { say "no WAYLAND_DISPLAY: run corona desktop inside your Wayland session"; exit 1; }
   if ! is_hyprland; then
     say "corona desktop needs Hyprland to move Reims' window between the hidden workspace and the current workspace (and to set full screen). This session is not Hyprland, so corona cannot switch to the desktop automatically."

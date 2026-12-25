@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # guest.sh: ssh/scp to the test VM with the password from a mode-600 file (never printed).
 # CORONA_SSH_PORT picks the VM (default 2222: the VM called macos; the no-copy copy VM listens on 2223).
-# usage: guest.sh tunnel PORT   (reverse tunnel: guest 127.0.0.1:PORT -> host 127.0.0.1:PORT, stays in the foreground)
+# usage: guest.sh tunnel PORT   (reverse tunnel: guest 127.0.0.1:PORT -> host 127.0.0.1:PORT, stays in the foreground;
+#                                opt-in CORONA_DIRECT_TCP=1 in scripts/corona skips this and uses QEMU slirp 10.0.2.2:PORT -> host 127.0.0.1:PORT)
 #        guest.sh ssh CMD...   |   guest.sh scp SRC... DEST   (DEST like :path means in the guest)
 PW=${REIMS_PW_FILE:-$HOME/.local/opt/reims/secret/guest-password}; U=testtesttest
 d=$(mktemp -d); printf '#!/bin/sh\ncat %s\n' "$PW" > $d/ap; chmod 700 $d/ap

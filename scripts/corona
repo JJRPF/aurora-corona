@@ -1,13 +1,13 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # corona: run a macOS app from the guest VM as tiles in the current Wayland session.
-#   corona open APP [--fg] [--file GUESTPATH] [--clipboard] [fps=N]   start what is needed (VM, helper, tunnel, host client), open APP, show its windows as tiles;
+#   corona open APP [--fg] [--stats] [maxpx=N] [--file GUESTPATH] [--clipboard] [fps=N]   start what is needed (VM, helper, tunnel, host client), open APP, show its windows as tiles;
 #                             detaches once APP is on screen (use --fg to stay attached until the last window is closed or Ctrl-C). New windows of APP become new tiles.
 #   corona open APP nocopy=on    the same, with the pixels of the macOS windows shown without a copy (GH-11, opt in, off by default): see window/README.md.
 #                             It runs the changed Reims (the VM "macos-nocopy", a copy of the macOS disk) instead of the installed one (the VM "macos"),
 #                             stops the other VM first (one macOS VM at a time), and keeps Reims' own window on a hidden workspace.
 #   corona open APP nocopy=fast  the same, on the fixed fast test build with M2V_NO_FEEDBACK_LOOP=1, M2V_SUBMIT_DEEP=1 and sckidle=stop.
-#   corona desktop [--fullscreen] [nocopy=fast|on|off]   show the full macOS desktop in Reims' window (Hyprland), sharing the VM.
+#   corona desktop [--fullscreen] [--stats] [nocopy=fast|on|off]   show the full macOS desktop in Reims' window (Hyprland), sharing the VM.
 #   corona status [--json] | corona stop     (stop = shut the VM down cleanly from any state)
 # The helper lives at /private/tmp/winstream because the Screen Recording and Accessibility grants of the test VM are for that path.
 # --clipboard shares plain text both ways between the Linux and the macOS clipboard (off unless asked for; the text is never logged).
@@ -108,17 +108,32 @@ launchctl bootstrap gui/\$(id -u) \$P; fi"
 
 # display_arg: the guest display follows the host screen: its mode gets the focused monitor's size in points at the monitor's scale
 # (2 on a scale-2 laptop screen, so the tiles are sharp). scale=1|2 overrides the scale; with no hyprctl the guest display is left alone.
+# When CORONA_MAX_PX > 0 and native Retina width (host_pts_w * scale_k) exceeds CORONA_MAX_PX, compute a uniform zoom z in [0.4, 1.0],
+# cap dispspec to round(host_pts_w * z) x (round(host_pts_h * z) + 30) @ scale_k, and export CORONA_GUEST_ZOOM.
 display_arg() {
-  dispspec=; local j; j=$(hyprctl monitors -j 2>/dev/null) || j=
+  dispspec=; guest_zoom=; local j res
+  j=$(hyprctl monitors -j 2>/dev/null) || j=
   if [ -n "$j" ]; then
     [ -n "$CORONA_DISPLAY" ] && { dispspec=$CORONA_DISPLAY; return; }      # WxH@K points and scale, to try another guest size
-    dispspec=$(printf '%s' "$j" | python3 -c '
+    res=$(printf '%s' "$j" | python3 -c '
 import json, sys, math
 ms = [x for x in json.load(sys.stdin) if x.get("width", 0) > 0 and x.get("height", 0) > 0 and not x.get("disabled")]      # a monitor with no size (a placeholder) is no screen
 m = next((x for x in ms if x.get("focused")), ms[0] if ms else None)
 if m:
-    s = float(m["scale"]); o = "'"$scale"'"; k = int(o) if o else max(1, int(math.ceil(s - 1e-6)))
-    print("%dx%d@%d" % (round(m["width"] / s), round(m["height"] / s) + 30, k))      # +30: the guest menu bar takes the top 30 points, so a window as tall as the tile fits' 2>/dev/null)
+    s = float(m["scale"]); o = sys.argv[1]; k = int(o) if o else max(1, int(math.ceil(s - 1e-6)))
+    pts_w = m["width"] / s; pts_h = m["height"] / s
+    max_px = int(sys.argv[2]) if sys.argv[2].isdigit() else 0
+    native_px_w = pts_w * k
+    if max_px > 0 and native_px_w > max_px:
+        z = max(0.4, min(1.0, max_px / native_px_w))
+        print("%dx%d@%d %.6f" % (round(pts_w * z), round(pts_h * z) + 30, k, z))
+    else:
+        print("%dx%d@%d" % (round(pts_w), round(pts_h) + 30, k))      # +30: the guest menu bar takes the top 30 points, so a window as tall as the tile fits' "${scale:-}" "${maxpx:-${CORONA_MAX_PX:-0}}" 2>/dev/null)
+    read -r dispspec guest_zoom <<< "$res"
+    if [ -n "$guest_zoom" ]; then export CORONA_GUEST_ZOOM="$guest_zoom"
+    else unset CORONA_GUEST_ZOOM; fi
+  else
+    unset CORONA_GUEST_ZOOM
   fi
 }
 # Close all inherited FDs above stderr in a detached child so subshells/SSH/flock never hang waiting on pipes or locks.
@@ -194,15 +209,22 @@ cmd_watch() {
 }
 
 cmd_open() {
-  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--fg] [--clipboard] [fps=N] [scale=1|2] [bar=auto|always|off]"; exit 2; }
+  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--fg] [--stats] [maxpx=N] [--clipboard] [fps=N] [scale=1|2] [bar=auto|always|off]"; exit 2; }
   [ -n "$WAYLAND_DISPLAY" ] || { say "no WAYLAND_DISPLAY: run it inside the Wayland session whose tiles you want"; exit 1; }
   win_pid=; tun_pid=; agent_started=0; done_clean=0; switched=0; own_session=0; poll_tmp=
   trap 'switched=1; say "switched to another command"; session_cleanup; exit 0' USR1
   trap 'session_cleanup; exit 130' INT TERM; trap session_cleanup EXIT
-  fps=60; clip=0; fg=0; file=; scale=; nocopy=0; fast=0; nocopy_set=0; bar=${CORONA_BAR:-auto}
-  while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;; nocopy=fast) nocopy=1; fast=1; nocopy_set=1;; nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;; nocopy=*) say "nocopy must be on, fast or off"; exit 2;; fps=*) fps=${1#fps=};; --fg|--foreground) fg=1;; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; bar=*) bar=${1#bar=};; esac; shift; done
+  fps=60; clip=0; fg=0; stats=0; file=; scale=; maxpx=${CORONA_MAX_PX:-0}; nocopy=0; fast=0; nocopy_set=0; bar=${CORONA_BAR:-auto}
+  direct_tcp=0
+  case "${CORONA_STATS:-0}" in 1|true|on|yes) stats=1;; esac
+  case "${CORONA_DIRECT_TCP:-0}" in 1|true|on|yes) direct_tcp=1;; esac
+  while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;; nocopy=fast) nocopy=1; fast=1; nocopy_set=1;; nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;; nocopy=*) say "nocopy must be on, fast or off"; exit 2;; fps=*) fps=${1#fps=};; --fg|--foreground) fg=1;; --stats) stats=1;; maxpx=*) maxpx=${1#maxpx=};; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; bar=*) bar=${1#bar=};; esac; shift; done
   case $bar in auto|always|off) ;; *) say "bar must be auto, always or off"; exit 1;; esac
-  case $scale in ""|1|2|3) ;; *) say "scale must be 1 or 2"; exit 1;; esac; display_arg
+  case $scale in ""|1|2|3) ;; *) say "scale must be 1 or 2"; exit 1;; esac
+  case "$maxpx" in ""|*[!0-9]*) say "maxpx must be a non-negative integer"; exit 2;; esac
+  export CORONA_MAX_PX="$maxpx"
+  [ "$stats" = 1 ] && export CORONA_STATS=1
+  display_arg
   lock_acquire
   # When nocopy= is omitted and a VM is already running, reuse it instead of restarting the VM and losing open apps.
   if [ "$nocopy_set" = 0 ]; then
@@ -229,11 +251,25 @@ cmd_open() {
   if ! ss -ltn 2>/dev/null | grep -q ":$PORT "; then
     cwin=${CORONA_WIN_BIN:-$root/window/host/corona-win}
     [ -x "$cwin" ] || make -C "$root/window/host" >/dev/null || exit 1
-    ( close_extra_fds; exec setsid env CORONA_NOCOPY_OFFFILE="$S/nocopy.off" CORONA_NOCOPY_SOCK="$( [ $nocopy = 1 ] && echo "$NCSOCK" )" CORONA_BAR="$bar" CORONA_CLIPBOARD="$clip" "$cwin" "$PORT" ) </dev/null >"$S/win.log" 2>&1 & win_pid=$!; echo "$win_pid" > "$S/win.pid"
+    local -a win_env=()
+    [ "$stats" = 1 ] || win_env+=(-u CORONA_STATS)
+    [ -n "${guest_zoom:-}" ] || win_env+=(-u CORONA_GUEST_ZOOM)
+    win_env+=(
+      CORONA_NOCOPY_OFFFILE="$S/nocopy.off"
+      CORONA_NOCOPY_SOCK="$( [ $nocopy = 1 ] && echo "$NCSOCK" )"
+      CORONA_BAR="$bar"
+      CORONA_CLIPBOARD="$clip"
+    )
+    [ "$stats" = 1 ] && win_env+=(CORONA_STATS=1)
+    [ -n "${guest_zoom:-}" ] && win_env+=(CORONA_GUEST_ZOOM="$guest_zoom")
+    ( close_extra_fds; exec setsid env "${win_env[@]}" "$cwin" "$PORT" ) </dev/null >"$S/win.log" 2>&1 & win_pid=$!; echo "$win_pid" > "$S/win.pid"
     for i in $(seq 30); do ss -ltn 2>/dev/null | grep -q ":$PORT " && break; pid_alive "$win_pid" || break; nap 0.1; done
     pid_alive "$win_pid" || { say "the host client did not start: $(tail -n 3 "$S/win.log")"; exit 1; }
   fi
-  if ! [ -f "$S/tunnel.pid" ] || ! pid_alive "$(cat "$S/tunnel.pid" 2>/dev/null)"; then
+  # corona-win binds 127.0.0.1:$PORT (loopback-only). QEMU slirp translates guest 10.0.2.2:$PORT
+  # to host 127.0.0.1:$PORT, so opt-in CORONA_DIRECT_TCP=1 skips the ssh -R tunnel without ever
+  # binding 0.0.0.0. Default remains off (reverse SSH tunnel).
+  if [ "$direct_tcp" = 0 ] && { ! [ -f "$S/tunnel.pid" ] || ! pid_alive "$(cat "$S/tunnel.pid" 2>/dev/null)"; }; then
     ( close_extra_fds; exec setsid "$GS" tunnel "$PORT" ) </dev/null >"$S/tunnel.log" 2>&1 & tun_pid=$!; echo "$tun_pid" > "$S/tunnel.pid"
   fi
   ensure_helper
@@ -258,10 +294,11 @@ cmd_open() {
     say "the guest display has settled at ${prev:-?}"
   fi
   say "opening $app"
-  args="app=${app// /\\ } fps=$fps host=127.0.0.1 port=$PORT secs=86400 ${dispspec:+display=$dispspec} $CORONA_AGENT_ARGS"; [ $clip = 1 ] && args="$args clip=1"
+  agent_host=127.0.0.1; [ "$direct_tcp" = 1 ] && agent_host=10.0.2.2
+  args="app=${app// /\\ } fps=$fps host=$agent_host port=$PORT secs=86400 ${dispspec:+display=$dispspec} $CORONA_AGENT_ARGS"; [ $clip = 1 ] && args="$args clip=1"
   agent_started=1
   # Wait for the reverse tunnel port in the guest before kickstarting the helper (short host-side polls).
-  if [ -z "$CORONA_SKIP_TUNNEL_WAIT" ]; then
+  if [ "$direct_tcp" = 0 ] && [ -z "$CORONA_SKIP_TUNNEL_WAIT" ]; then
     tun_up=0
     for i in $(seq 15); do
       if Gs "netstat -an -p tcp 2>/dev/null | grep -qE '(127\.0\.0\.1|\*)\.$PORT .*LISTEN'" 2>/dev/null; then
@@ -402,5 +439,5 @@ case $1 in
   desktop) shift; cmd_desktop "$@";;
   status) shift; cmd_status "$@";;
   stop) cmd_stop;;
-  *) echo "usage: corona open APP [--fg] [fps=N] [nocopy=on|fast|off] | desktop [--fullscreen] [nocopy=fast|on|off] | status [--json] | stop"; exit 2;;
+  *) echo "usage: corona open APP [--fg] [--stats] [maxpx=N] [fps=N] [nocopy=on|fast|off] | desktop [--fullscreen] [--stats] [nocopy=fast|on|off] | status [--json] | stop"; exit 2;;
 esac
