@@ -7,20 +7,22 @@
 #                             It runs the changed Reims (the VM "macos-nocopy", a copy of the macOS disk) instead of the installed one (the VM "macos"),
 #                             stops the other VM first (one macOS VM at a time), and keeps Reims' own window on a hidden workspace.
 #   corona open APP nocopy=fast  the same, on the fixed fast test build with M2V_NO_FEEDBACK_LOOP=1 and sckidle=stop.
-#   corona status | corona stop     (stop = shut the VM down cleanly, whichever of the two runs)
+#   corona desktop [--fullscreen] [nocopy=fast|on|off]   show the full macOS desktop in Reims' window (Hyprland), sharing the VM.
+#   corona status [--json] | corona stop     (stop = shut the VM down cleanly from any state)
 # The helper lives at /private/tmp/winstream because the Screen Recording and Accessibility grants of the test VM are for that path.
 # --clipboard shares plain text both ways between the Linux and the macOS clipboard (off unless asked for; the text is never logged).
 # What it starts it also stops (by pid). The VM is left running unless `corona stop`.
-here=$(cd "$(dirname "$0")" && pwd); root=$here/..; GS=$here/guest.sh; V="python3 -I $here/vmin.py"
-PORT=${CORONA_PORT:-7077}; S=$HOME/.cache/corona; mkdir -p $S
+here=$(cd "$(dirname "$0")" && pwd); root=$here/..; GS=${CORONA_GUEST_SH:-$here/guest.sh}; V="python3 -I $here/vmin.py"
+PORT=${CORONA_PORT:-7077}; S=${CORONA_STATE_DIR:-$HOME/.cache/corona}; mkdir -p "$S"
 REIMS=${REIMS_CTL:-$(ls $HOME/.local/opt/reims/pkg/*/bin/reims-ctl 2>/dev/null | tail -1)}
 VM=macos; NCVM=macos-nocopy; NCPORT=2223        # the VM in use: macos (installed Reims) or, with nocopy=on, its copy run with the changed Reims
 NCDIR=${CORONA_NOCOPY_DIR:-$HOME/.local/share/corona-reims-nocopy}; NCSOCK=$S/export.sock
 QMP=${CORONA_QMP:-$HOME/.local/share/reims-ctl/vms/macos/qmp.sock}
 PWF=${REIMS_PW_FILE:-$HOME/.local/opt/reims/secret/guest-password}
 GH=/Users/testtesttest; D=.corona        # guest home and the helper's directory (relative to it)
-# every wait runs as a background job + wait, so Ctrl-C / TERM is handled at once, also during start-up
-G() { "$GS" "$@" & wait $!; }
+# every wait runs as a background job + wait, so Ctrl-C / TERM / USR1 is handled at once, also during start-up
+G() { "$GS" "$@" </dev/null 9>&- & wait $!; }
+Gs() { timeout -k 3 "${CORONA_SSH_TIMEOUT:-20}" "$GS" ssh "$@" </dev/null 9>&- & wait $!; }
 nap() { sleep "$1" & wait $!; }
 say() { echo "corona: $*" >&2; }
 vm_running() { "$REIMS" list 2>/dev/null | grep -q "^${1:-$VM} .*running"; }
@@ -29,68 +31,67 @@ vm_running() { "$REIMS" list 2>/dev/null | grep -q "^${1:-$VM} .*running"; }
 reims_env() { XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus "$REIMS" "$@"; }
 guest_up() { G ssh true 2>/dev/null; }
 # shut a VM down cleanly (guest first, then reims-ctl); $1 = VM name, $2 = its ssh port
-stop_vm() { say "stopping the VM $1 (one macOS VM at a time)"; CORONA_SSH_PORT=$2 "$GS" ssh "sudo -S shutdown -h now" < $PWF >/dev/null 2>&1; sleep 25; reims_env stop "$1"; }
-# nocopy=on: Reims' window must never be seen. A window rule (runtime only, gone when Hyprland reloads its config) sends every window of class reims* to a
-# special workspace that is never shown; Reims draws into it all the same (it is told to, see features.md in corona-reims). Hyprland 0.5x rules in Lua (hyprctl eval), older ones by keyword.
-hide_reims() {
-  command -v hyprctl >/dev/null || return 0
-  # The guest display can be as large as Reims' own window (its mode list follows it): make that window a floating one a little larger than the screen's
-  # points, hidden all the same, so a mode as tall as a tile plus the guest menu bar exists (else the Mac window ends 30 points above the tile's bottom edge).
-  local sz; sz=$(hyprctl monitors -j 2>/dev/null | python3 -c '
-import json, sys
-ms = [m for m in json.load(sys.stdin) if m.get("width", 0) > 0 and m.get("disabled") is not True]
-m = next((x for x in ms if x.get("focused")), ms[0] if ms else None)
-if m: print("%d %d" % (round(m["width"] / m["scale"]), round(m["height"] / m["scale"]) + 30))' 2>/dev/null)
-  hyprctl eval 'hl.window_rule({name="corona-hide-reims", match={class="^reims.*"}, workspace="special:corona silent"'"${sz:+, float=true, size=\"$sz\"}"'})' >/dev/null 2>&1 \
-    || hyprctl keyword windowrulev2 'workspace special:corona silent, class:^reims.*' >/dev/null 2>&1 || say "cannot hide Reims' window: no Hyprland rule could be set"
-}
+stop_vm() { say "stopping the VM $1 (one macOS VM at a time)"; CORONA_SSH_PORT=$2 "$GS" ssh "sudo -S shutdown -h now" < "$PWF" >/dev/null 2>&1; for i in $(seq 25); do vm_running "$1" || break; sleep 1; done; reims_env stop "$1"; }
 FAST_QEMU=$HOME/.local/share/corona-reims-fps-out/qemu/20261225-100534-fps-6b0de5415/bin/qemu-system-aarch64
 nocopy_qemu() {
   if [ "${fast:-0}" = 1 ]; then
     q=${CORONA_NOCOPY_QEMU:-$FAST_QEMU}
   else
-    q=${CORONA_NOCOPY_QEMU:-$(cat $NCDIR/built-qemu-path.txt 2>/dev/null)}
+    q=${CORONA_NOCOPY_QEMU:-$(cat "$NCDIR/built-qemu-path.txt" 2>/dev/null)}
   fi
   [ -x "$q" ] || { say "no changed Reims build found (CORONA_NOCOPY_QEMU, or $NCDIR/built-qemu-path.txt): see window/README.md"; exit 1; }
   case $q in $HOME/.local/opt/reims/*) say "refusing to use the installed Reims as the changed one"; exit 1;; esac
 }
+. "$here/corona-mode.sh"
 
 ensure_vm() {
+  started_vm=0; logged_in=0
   if ! vm_running; then
     # the other VM first (one macOS VM at a time): its memory counts as used until it is down
-    if [ $nocopy = 1 ]; then vm_running macos && stop_vm macos 2222; else vm_running $NCVM && stop_vm $NCVM $NCPORT; fi
+    if [ $nocopy = 1 ]; then vm_running macos && stop_vm macos 2222; else vm_running "$NCVM" && stop_vm "$NCVM" "$NCPORT"; fi
     avail=$(free -g | awk '/^Mem:/{print $7}'); availm=$(free -m | awk '/^Mem:/{print $7}'); [ "${availm:-0}" -ge ${CORONA_MIN_MB:-$([ $nocopy = 1 ] && echo 9000 || echo 11000)} ] || { say "not starting: ${availm} MB of memory available, this VM needs about $([ $nocopy = 1 ] && echo 9000 || echo 11000) MB free ($([ $nocopy = 1 ] && echo "6 GB" || echo "8 GB") for the guest plus the graphics side). Close some apps (browsers, OrcaSlicer ...) and try again; nothing was started or changed."; exit 1; }
     if [ $nocopy = 1 ]; then
-      nocopy_qemu; hide_reims; rm -f $NCSOCK      # Reims makes the socket when it starts
+      nocopy_qemu; hide_reims; rm -f "$NCSOCK"      # Reims makes the socket when it starts
       say "starting the VM $VM with the changed Reims (6 GB, 4 CPUs, no-copy$([ "${fast:-0}" = 1 ] && echo ", fast"))"
       if [ "${fast:-0}" = 1 ]; then
-        WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} REIMS_VGPU_WINDOW_EXPORT=$NCSOCK REIMS_CTL_QEMU=$q M2V_NO_FEEDBACK_LOOP=${M2V_NO_FEEDBACK_LOOP:-1} reims_env start $VM >/dev/null || exit 1; started_vm=1
+        WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} REIMS_VGPU_WINDOW_EXPORT=$NCSOCK REIMS_CTL_QEMU=$q M2V_NO_FEEDBACK_LOOP=${M2V_NO_FEEDBACK_LOOP:-1} reims_env start "$VM" >/dev/null 9>&- || exit 1; started_vm=1
       else
-        WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} REIMS_VGPU_WINDOW_EXPORT=$NCSOCK REIMS_CTL_QEMU=$q reims_env start $VM >/dev/null || exit 1; started_vm=1
+        WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} REIMS_VGPU_WINDOW_EXPORT=$NCSOCK REIMS_CTL_QEMU=$q reims_env start "$VM" >/dev/null 9>&- || exit 1; started_vm=1
       fi
+    elif [ "${desktop_window:-0}" = 1 ]; then
+      hide_reims
+      say "starting the VM (8 GB, 4 CPUs, desktop window)"
+      WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY reims_env start macos >/dev/null 9>&- || exit 1; started_vm=1
     else
-      say "starting the VM (8 GB, 4 CPUs)"; reims_env start macos --headless >/dev/null || exit 1; started_vm=1
+      say "starting the VM (8 GB, 4 CPUs)"; reims_env start macos --headless >/dev/null 9>&- || exit 1; started_vm=1
     fi
   fi
-  for i in $(seq 60); do guest_up && break; [ $i = 60 ] && { say "the guest does not answer on ssh"; exit 1; }; nap 5; done
-  if ! G ssh 'who | grep -q console'; then
-    say "logging in at the guest's login window"; nap 3; $V "$QMP" click 960 980; nap 1; $V "$QMP" type "@$PWF"; $V "$QMP" key ret
-    for i in $(seq 40); do G ssh 'who | grep -q console' && break; nap 3; done
+  if [ "$started_vm" = 0 ] && G ssh 'who | grep -q console && { pgrep -q caffeinate || (nohup caffeinate -d -i -u -t 28800 >/dev/null 2>&1 &); true; }' >/dev/null 2>&1; then
+    return 0
   fi
-  G ssh 'pgrep -q caffeinate || (nohup caffeinate -d -i -u -t 28800 >/dev/null 2>&1 &); defaults write com.apple.dock autohide -bool true; true' >/dev/null
-  # Do Not Disturb in the test VM, so macOS posts no banners over the tiles (the helper also closes any that show up)
-  G ssh 'defaults -currentHost read com.apple.notificationcenterui doNotDisturb 2>/dev/null | grep -q 1 || { defaults -currentHost write com.apple.notificationcenterui doNotDisturb -boolean true; defaults -currentHost write com.apple.notificationcenterui doNotDisturbDate -date "$(date -u +"%Y-%m-%d %H:%M:%S +0000")"; killall NotificationCenter; }; true' >/dev/null 2>&1
+  for i in $(seq 60); do guest_up && break; [ $i = 60 ] && { say "the guest does not answer on ssh"; exit 1; }; nap 5; done
+  if ! G ssh 'who | grep -q console' >/dev/null 2>&1; then
+    say "logging in at the guest's login window"; nap 3; $V "$QMP" click 960 980; nap 1; $V "$QMP" type "@$PWF"; $V "$QMP" key ret
+    for i in $(seq 40); do G ssh 'who | grep -q console' >/dev/null 2>&1 && break; nap 3; done
+    logged_in=1
+  fi
+  G ssh 'pgrep -q caffeinate || (nohup caffeinate -d -i -u -t 28800 >/dev/null 2>&1 &); true' >/dev/null
 }
 
 ensure_helper() {
-  bin=$root/window/agent/out/winstream; [ -x $bin ] || (cd $root/window/agent && ./build.sh winstream >/dev/null) || { say "cannot build the helper"; exit 1; }
-  want=$(md5sum < $bin | cut -d' ' -f1)
+  bin=${CORONA_AGENT_BIN:-$root/window/agent/out/winstream}; [ -x "$bin" ] || (cd "$root/window/agent" && ./build.sh winstream >/dev/null) || { say "cannot build the helper"; exit 1; }
+  want=$(md5sum < "$bin" | cut -d' ' -f1)
+  # fast path on warm switches: one ssh check when the signed helper, /private/tmp copy and LaunchAgent are all in place
+  local rf; rf=$(mktemp)
+  G ssh "if [ \"\$(cat ~/$D/build.md5 2>/dev/null)\" = '$want' ] && codesign -v ~/$D/winstream.signed >/dev/null 2>&1 && cmp -s ~/$D/winstream.signed /private/tmp/winstream && launchctl print gui/\$(id -u)/corona.agent >/dev/null 2>&1; then echo ready; fi" >"$rf" 2>/dev/null
+  if [ "$(cat "$rf" 2>/dev/null)" = ready ]; then rm -f "$rf"; return 0; fi
+  rm -f "$rf"
   # the signed master copy lives in ~/.corona (survives a guest boot); /private/tmp/winstream, the path the Screen Recording and
   # Accessibility grants are for, is refilled from it after every guest boot. Copy under a temporary name, verify, then rename.
   have=$(G ssh "cat ~/$D/build.md5 2>/dev/null; codesign -v ~/$D/winstream.signed 2>/dev/null && echo ok" 2>/dev/null | tr '\n' ' ')
   if [ "$have" != "$want ok " ]; then
     say "installing the helper in the guest"
-    G ssh "mkdir -p ~/$D" && G scp $bin :$GH/$D/winstream.new >/dev/null || { say "cannot copy the helper"; exit 1; }
+    G ssh "mkdir -p ~/$D" && G scp "$bin" ":$GH/$D/winstream.new" >/dev/null || { say "cannot copy the helper"; exit 1; }
     out=$(G ssh "cd ~/$D && security unlock-keychain -p corona corona-dev.keychain && H=\$(security find-identity corona-dev.keychain | awk '/corona-dev/{print \$2; exit}') && [ -n \"\$H\" ] && codesign -f -s \$H -i corona.winstream --keychain ~/Library/Keychains/corona-dev.keychain-db winstream.new && codesign -v winstream.new && mv -f winstream.new winstream.signed && echo $want > build.md5" 2>&1) || { say "cannot sign the helper: $out (run window/agent/make-signing-identity.sh once)"; exit 1; }
   fi
   # refill /private/tmp/winstream only when it is missing or differs (a new file makes macOS check it on its first launch, and that first
@@ -123,89 +124,220 @@ if m:
 cmd_open() {
   app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--clipboard] [fps=N] [scale=1|2] [bar=auto|always|off]"; exit 2; }
   [ -n "$WAYLAND_DISPLAY" ] || { say "no WAYLAND_DISPLAY: run it inside the Wayland session whose tiles you want"; exit 1; }
-  win_pid=; tun_pid=; agent_started=0; done_clean=0
-  cleanup() {          # idempotent; stops only what this run started
-    [ $done_clean = 1 ] && return; done_clean=1; trap - EXIT INT TERM
-    [ $agent_started = 1 ] && "$GS" ssh "launchctl kill TERM gui/\$(id -u)/corona.agent" >/dev/null 2>&1
-    [ -n "$win_pid" ] && kill $win_pid 2>/dev/null
-    [ -n "$tun_pid" ] && { kill -- -$tun_pid 2>/dev/null || kill $tun_pid 2>/dev/null; rm -f $S/tunnel.pid; }
-    kill $(jobs -p) 2>/dev/null; rm -f $S/win.pid; true
+  win_pid=; tun_pid=; agent_started=0; done_clean=0; switched=0; own_session=0; poll_tmp=
+  cleanup() {          # idempotent; stops only what this run started (teardown order: corona.agent -> corona-win -> tunnel)
+    [ $done_clean = 1 ] && return; done_clean=1; trap - EXIT INT TERM USR1
+    local still_mine=0
+    if [ "$own_session" = 1 ] && { [ ! -f "$S/open.pid" ] || [ "$(cat "$S/open.pid" 2>/dev/null)" = "$$" ]; }; then still_mine=1; fi
+    if [ "$agent_started" = 1 ] && [ "$still_mine" = 1 ]; then
+      timeout -k 3 15 "$GS" ssh 'launchctl kill TERM gui/$(id -u)/corona.agent >/dev/null 2>&1 || true; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do launchctl print gui/$(id -u)/corona.agent 2>/dev/null | grep -q "state = running" || break; sleep 0.2; done; true' </dev/null >/dev/null 2>&1 9>&-
+    fi
+    if [ -n "$win_pid" ]; then
+      kill "$win_pid" 2>/dev/null || true
+      for i in $(seq 20); do kill -0 "$win_pid" 2>/dev/null || break; sleep 0.1; done
+      kill -0 "$win_pid" 2>/dev/null && kill -KILL "$win_pid" 2>/dev/null || true
+      [ "$(cat "$S/win.pid" 2>/dev/null)" = "$win_pid" ] && rm -f "$S/win.pid"
+    fi
+    if [ -n "$tun_pid" ]; then
+      kill -- -"$tun_pid" 2>/dev/null || kill "$tun_pid" 2>/dev/null || true
+      for i in $(seq 20); do kill -0 "$tun_pid" 2>/dev/null || break; sleep 0.1; done
+      kill -0 "$tun_pid" 2>/dev/null && { kill -KILL -- -"$tun_pid" 2>/dev/null || kill -KILL "$tun_pid" 2>/dev/null || true; }
+      [ "$(cat "$S/tunnel.pid" 2>/dev/null)" = "$tun_pid" ] && rm -f "$S/tunnel.pid"
+    fi
+    kill $(jobs -p) 2>/dev/null || true
+    [ -n "$poll_tmp" ] && rm -f "$poll_tmp"
+    if [ "$still_mine" = 1 ]; then
+      rm -f "$S/open.pid"
+      if [ "$switched" = 0 ]; then
+        local cvm; cvm=$(active_vm)
+        if [ -n "$cvm" ]; then state_write none "" "$cvm" "$(detect_speed "$cvm")" 0 ""
+        else rm -f "$STATE_FILE"; fi
+      fi
+    fi
+    lock_release; true
   }
+  trap 'switched=1; say "switched to another command"; cleanup; exit 0' USR1
   trap 'cleanup; exit 130' INT TERM; trap cleanup EXIT
-  fps=60; clip=0; file=; scale=; nocopy=0; fast=0; bar=${CORONA_BAR:-auto}; while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1;; nocopy=fast) nocopy=1; fast=1;; nocopy=off|nocopy=0) nocopy=0;; nocopy=*) say "nocopy must be on, fast or off"; exit 2;; fps=*) fps=${1#fps=};; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; bar=*) bar=${1#bar=};; esac; shift; done
+  fps=60; clip=0; file=; scale=; nocopy=0; fast=0; nocopy_set=0; bar=${CORONA_BAR:-auto}
+  while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;; nocopy=fast) nocopy=1; fast=1; nocopy_set=1;; nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;; nocopy=*) say "nocopy must be on, fast or off"; exit 2;; fps=*) fps=${1#fps=};; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; bar=*) bar=${1#bar=};; esac; shift; done
   case $bar in auto|always|off) ;; *) say "bar must be auto, always or off"; exit 1;; esac
   case $scale in ""|1|2|3) ;; *) say "scale must be 1 or 2"; exit 1;; esac; display_arg
-  if [ $nocopy = 1 ]; then VM=$NCVM; export CORONA_SSH_PORT=$NCPORT; QMP=${CORONA_QMP:-$HOME/.local/share/reims-ctl/vms/$NCVM/qmp.sock}; CORONA_AGENT_ARGS="$CORONA_AGENT_ARGS nocopy=1"; [ $fast = 1 ] && CORONA_AGENT_ARGS="$CORONA_AGENT_ARGS sckidle=stop"; fi
-  started_vm=0; ensure_vm; ensure_helper
+  lock_acquire
+  # When nocopy= is omitted and a VM is already running, reuse it instead of restarting the VM and losing open apps.
+  if [ "$nocopy_set" = 0 ]; then
+    cur_vm=$(active_vm)
+    if [ "$cur_vm" = "$NCVM" ]; then nocopy=1; [ "$(detect_speed "$NCVM")" = fast ] && fast=1
+    elif [ "$cur_vm" = macos ]; then nocopy=0; fast=0; fi
+  fi
+  if [ $nocopy = 1 ]; then
+    VM=$NCVM; export CORONA_SSH_PORT=$NCPORT; QMP=${CORONA_QMP:-$HOME/.local/share/reims-ctl/vms/$NCVM/qmp.sock}
+    CORONA_AGENT_ARGS="$CORONA_AGENT_ARGS nocopy=1"; [ $fast = 1 ] && CORONA_AGENT_ARGS="$CORONA_AGENT_ARGS sckidle=stop"
+    speed=$([ $fast = 1 ] && echo fast || echo nocopy)
+  else
+    VM=macos; export CORONA_SSH_PORT=2222; QMP=${CORONA_QMP:-$HOME/.local/share/reims-ctl/vms/macos/qmp.sock}
+    speed=copy
+  fi
+  stop_session
+  echo $$ > "$S/open.pid"; own_session=1
+  reims_moved=0; desktop_window=0
+  if [ $nocopy = 1 ] || reims_is_visible; then hide_reims; fi
+  ensure_vm
+  state_write app "$app" "$VM" "$speed" 0 "$$"
+  guest_single_window_prefs
   if ! ss -ltn 2>/dev/null | grep -q ":$PORT "; then
-    [ -x $root/window/host/corona-win ] || make -C $root/window/host >/dev/null || exit 1
-    CORONA_NOCOPY_OFFFILE=$S/nocopy.off CORONA_NOCOPY_SOCK=$([ $nocopy = 1 ] && echo $NCSOCK) CORONA_BAR=$bar CORONA_CLIPBOARD=$clip "$root/window/host/corona-win" $PORT >$S/win.log 2>&1 & win_pid=$!; echo $win_pid > $S/win.pid; nap 0.5
-    kill -0 $win_pid 2>/dev/null || { say "the host client did not start: $(tail -n 3 $S/win.log)"; exit 1; }
+    cwin=${CORONA_WIN_BIN:-$root/window/host/corona-win}
+    [ -x "$cwin" ] || make -C "$root/window/host" >/dev/null || exit 1
+    CORONA_NOCOPY_OFFFILE=$S/nocopy.off CORONA_NOCOPY_SOCK=$([ $nocopy = 1 ] && echo "$NCSOCK") CORONA_BAR=$bar CORONA_CLIPBOARD=$clip "$cwin" "$PORT" >"$S/win.log" 2>&1 9>&- & win_pid=$!; echo "$win_pid" > "$S/win.pid"
+    for i in $(seq 30); do ss -ltn 2>/dev/null | grep -q ":$PORT " && break; kill -0 "$win_pid" 2>/dev/null || break; nap 0.1; done
+    kill -0 "$win_pid" 2>/dev/null || { say "the host client did not start: $(tail -n 3 "$S/win.log")"; exit 1; }
   fi
-  if ! pgrep -F $S/tunnel.pid >/dev/null 2>&1; then
-    setsid "$GS" tunnel $PORT >$S/tunnel.log 2>&1 & tun_pid=$!; echo $tun_pid > $S/tunnel.pid; nap 2
-    kill -0 $tun_pid 2>/dev/null || { say "the tunnel did not start: $(tail -n 3 $S/tunnel.log)"; exit 1; }
+  if ! pgrep -F "$S/tunnel.pid" >/dev/null 2>&1; then
+    setsid "$GS" tunnel "$PORT" >"$S/tunnel.log" 2>&1 9>&- & tun_pid=$!; echo "$tun_pid" > "$S/tunnel.pid"
   fi
-  # The guest display's mode list changes while the guest logs in (Reims' window is floated to the screen's size, modes above it go): a mode the helper takes
-  # before that is dropped later and the guest falls to another scale, 1-9 s after the app opened (Safari's tiles follow the scale, NOCOPY.md 17.8). Wait until the main screen is the same
-  # for 6 samples in a row (at most 60 s) before the helper takes its mode and the app opens. CORONA_NO_SETTLE=1 skips it.
-  if [ -z "$CORONA_NO_SETTLE" ] && [ -n "$dispspec" ]; then
-    prev=; same=0; for i in $(seq 60); do
-      cur=$(G ssh 'osascript -l JavaScript -e "ObjC.import(\"AppKit\");var s=\$.NSScreen.mainScreen;s.frame.size.width+\"x\"+s.frame.size.height+\"@\"+s.backingScaleFactor"' 2>/dev/null | tail -n 1)
-      if [ -n "$cur" ] && [ "$cur" = "$prev" ]; then same=$((same+1)); else same=0; fi; prev=$cur; [ $same -ge 6 ] && break; sleep 1; done
+  ensure_helper
+  if [ -n "$tun_pid" ]; then
+    kill -0 "$tun_pid" 2>/dev/null || { say "the tunnel did not start: $(tail -n 3 "$S/tunnel.log")"; exit 1; }
+  fi
+  # The guest display's mode list changes while the guest logs in or when Reims' window moves back from desktop mode:
+  # a mode taken before that is dropped later (NOCOPY.md 17.8). When the VM was already running in single-window mode
+  # (app-to-app switch, Reims window untouched), the display is already settled and waiting is unnecessary.
+  need_settle=0; settle_n=6
+  if [ "$started_vm" = 1 ] || [ "$logged_in" = 1 ]; then need_settle=1; settle_n=6
+  elif [ "${reims_moved:-0}" = 1 ]; then need_settle=1; settle_n=3; fi
+  if [ -z "$CORONA_NO_SETTLE" ] && [ -n "$dispspec" ] && [ "$need_settle" = 1 ]; then
+    prev=; same=0
+    for i in $(seq 60); do
+      cur=$(Gs 'osascript -l JavaScript -e "ObjC.import(\"AppKit\");var s=\$.NSScreen.mainScreen;s.frame.size.width+\"x\"+s.frame.size.height+\"@\"+s.backingScaleFactor"' 2>/dev/null | tail -n 1)
+      if [ -n "$cur" ] && [ "$cur" = "$prev" ]; then same=$((same+1)); else same=0; fi
+      prev=$cur
+      [ $same -ge $settle_n ] && break
+      nap 1
+    done
     say "the guest display has settled at ${prev:-?}"
   fi
   say "opening $app"
   args="app=${app// /\\ } fps=$fps host=127.0.0.1 port=$PORT secs=86400 ${dispspec:+display=$dispspec} $CORONA_AGENT_ARGS"; [ $clip = 1 ] && args="$args clip=1"
   agent_started=1
+  # Wait for the reverse tunnel port in the guest before kickstarting the helper (short host-side polls).
+  if [ -z "$CORONA_SKIP_TUNNEL_WAIT" ]; then
+    tun_up=0
+    for i in $(seq 15); do
+      if Gs "netstat -an -p tcp 2>/dev/null | grep -qE '(127\.0\.0\.1|\*)\.$PORT .*LISTEN'" 2>/dev/null; then
+        tun_up=1; break
+      fi
+      nap 0.3
+    done
+    if [ "$tun_up" = 0 ]; then
+      say "warning: reverse tunnel port $PORT not seen listening in guest yet ($(tail -n 2 "$S/tunnel.log" 2>/dev/null | tr '\n' ' '))"
+    fi
+  fi
   # The guest display's mode is set by the helper at its start; an app opened before that lays its page out at the old mode and scale (Safari's tiles: 512 or 1024 by luck, twice
   # the GPU work in the slow case, NOCOPY.md 17.7/17.8). So the helper starts first, and the app is opened once the mode is set (CORONA_OPEN_LAST=1: this order, off by default: the helper then found no window in a first try).
-  G ssh ": > ~/$D/agent.log; printf '%s\n' '$args' > ~/$D/args" >/dev/null || { say "cannot start the helper"; exit 1; }
-  openapp() { G ssh "open -a '$app' $([ -n "$file" ] && printf "'%s'" "$file")" >/dev/null || { say "cannot open $app"; exit 1; }; }
-  [ -z "$CORONA_OPEN_LAST" ] && openapp
-  # launchd starts the helper; if it dies at once with a code-signing reason, start it again (twice at most), then report
-  for try in 1 2 3; do
-    G ssh "launchctl kickstart -k gui/\$(id -u)/corona.agent" >/dev/null 2>&1; nap 2.5
-    G ssh "launchctl print gui/\$(id -u)/corona.agent 2>&1 | grep -q 'state = running'" 2>/dev/null && break
-    say "the helper's first start was refused (code signing check on a new file), starting it again"
+  openapp() { Gs "open -a '$app' $([ -n "$file" ] && printf "'%s'" "$file")" >/dev/null || { say "cannot open $app"; exit 1; }; }
+  if [ -z "$CORONA_OPEN_LAST" ]; then
+    Gs ": > ~/$D/agent.log; printf '%s\n' '$args' > ~/$D/args; open -a '$app' $([ -n "$file" ] && printf "'%s'" "$file")" >/dev/null || { say "cannot start $app"; exit 1; }
+  else
+    Gs ": > ~/$D/agent.log; printf '%s\n' '$args' > ~/$D/args" >/dev/null || { say "cannot start the helper"; exit 1; }
+  fi
+  # Short single-command SSH probe (proven pattern, bounded by timeout — never a long remote loop).
+  agent_probe() {
+    Gs "grep -m1 -E 'window [0-9]+ \(slot|no window found|cannot connect to the host|no window to show|every streamed window is gone' ~/$D/agent.log 2>/dev/null || grep -m2 -E '^display:|^accessibility:' ~/$D/agent.log 2>/dev/null; launchctl print gui/\$(id -u)/corona.agent 2>&1 | grep -E 'state = (running|not running|waiting|spawn)|last exit|last terminating|reason =' | head -4" 2>/dev/null
+  }
+  wait_agent_window() {
+    local max_s=${1:-65} seed=${2:-} t0 now next_log o
+    t0=$(date +%s); next_log=$((t0 + 15))
+    res=TIMEOUT
+    o=$seed
+    while :; do
+      if [ -n "$o" ]; then
+        if echo "$o" | grep -q -E 'window [0-9]+ \(slot'; then res=UP; return 0; fi
+        if echo "$o" | grep -q 'no window found'; then res=NOWIN; return 0; fi
+        if echo "$o" | grep -q -E 'cannot connect to the host|no window to show|every streamed window is gone'; then res=DEAD; return 0; fi
+        now=$(date +%s)
+        if [ $((now - t0)) -ge 3 ] && ! echo "$o" | grep -q 'state = running'; then res=DEAD; return 0; fi
+        if [ "$now" -ge "$next_log" ]; then
+          say "still waiting for $app ($((now - t0))s): $(echo "$o" | tr '\t\n' ' ;' | sed 's/  */ /g; s/^ *//; s/[; ]*$//')"
+          next_log=$((now + 15))
+        fi
+      fi
+      now=$(date +%s)
+      if [ $((now - t0)) -ge "$max_s" ]; then res=TIMEOUT; return 0; fi
+      nap 0.5
+      o=$(agent_probe)
+    done
+  }
+  # launchd starts the helper; on a fresh /private/tmp/winstream (cold boot or newly installed helper) macOS often
+  # refuses the first launchd spawn (OS_REASON_CODESIGNING) while syspolicyd finishes scanning. Use separate short
+  # SSH calls (kickstart, then probe) so nothing can hang inside a long remote SSH session.
+  started_ok=0; last_probe=
+  for try in 1 2 3 4; do
+    Gs "launchctl kickstart -k gui/\$(id -u)/corona.agent" >/dev/null 2>&1
+    nap 0.6
+    out=$(agent_probe)
+    if echo "$out" | grep -q -E 'window [0-9]+ \(slot|no window found|^display:|^accessibility:'; then
+      started_ok=1; last_probe=$out; break
+    fi
+    if ! echo "$out" | grep -q 'state = running'; then
+      nap 1.2
+      out=$(agent_probe)
+      if echo "$out" | grep -q -E 'window [0-9]+ \(slot|no window found|^display:|^accessibility:|state = running'; then
+        started_ok=1; last_probe=$out; break
+      fi
+    else
+      nap 1.5
+      out=$(agent_probe)
+      if echo "$out" | grep -q -E 'window [0-9]+ \(slot|no window found|^display:|^accessibility:|state = running'; then
+        started_ok=1; last_probe=$out; break
+      fi
+    fi
+    reason=$(echo "$out" | tr '\t\n' ' ;' | sed 's/  */ /g; s/^ *//; s/[; ]*$//')
+    if [ "$try" -lt 4 ]; then
+      say "helper start try $try did not stay running (${reason:-no state}); retrying in 1.5s"
+      nap 1.5
+    else
+      say "helper start try $try failed (${reason:-no state})"
+    fi
   done
-  if [ -n "$CORONA_OPEN_LAST" ]; then
-    [ -n "$dispspec" ] && for i in $(seq 20); do G ssh "grep -q '^display:' ~/$D/agent.log" 2>/dev/null && break; nap 1; done
-    G ssh "grep -m2 '^display:' ~/$D/agent.log" 2>/dev/null | while read -r l; do say "helper: $l"; done
+  if [ "$started_ok" = 1 ] && [ -n "$CORONA_OPEN_LAST" ]; then
+    [ -n "$dispspec" ] && for i in $(seq 20); do Gs "grep -q '^display:' ~/$D/agent.log" 2>/dev/null && break; nap 1; done
+    Gs "grep -m2 '^display:' ~/$D/agent.log" 2>/dev/null | while read -r l; do say "helper: $l"; done
     nap 2; openapp
   fi
   # the helper must announce its first window; a helper that dies before that is an error, with its reason
-  up=0; for i in $(seq 60); do
-    out=$(G ssh "grep -m1 -E 'window [0-9]+ \(slot|no window found' ~/$D/agent.log; launchctl print gui/\$(id -u)/corona.agent | grep -E 'state = |last exit|reason' | head -4" 2>/dev/null)
-    echo "$out" | grep -q "window [0-9]* (slot" && { up=1; break; }
-    echo "$out" | grep -q "no window found" && break
-    echo "$out" | grep -q "state = running" || [ $i -lt 3 ] || break
-    nap 1; done
-  if [ $up = 0 ] && G ssh "grep -q 'no window found' ~/$D/agent.log" 2>/dev/null; then
+  up=0; res=DEAD
+  if [ "$started_ok" = 1 ]; then
+    wait_agent_window 65 "$last_probe"
+    [ "$res" = UP ] && up=1
+  fi
+  if [ $up = 0 ] && [ "$res" = NOWIN ]; then
     # the app is running but has no window we can show (all windows closed, or only a tiny one): ask it to open one the way the Dock does, and look again.
     # Never kill the app: it may hold unsaved work.
     say "$app has no window to show: asking it to open one"
-    G ssh "open -a '$app'" >/dev/null 2>&1; nap 2
-    G ssh ": > ~/$D/agent.log; launchctl kickstart -k gui/\$(id -u)/corona.agent" >/dev/null 2>&1; nap 2.5
-    for i in $(seq 60); do
-      out=$(G ssh "grep -m1 -E 'window [0-9]+ \(slot|no window found' ~/$D/agent.log" 2>/dev/null)
-      echo "$out" | grep -q "window [0-9]* (slot" && { up=1; break; }
-      echo "$out" | grep -q "no window found" && break; nap 1; done
+    Gs "open -a '$app'" >/dev/null 2>&1; nap 2
+    Gs ": > ~/$D/agent.log; launchctl kickstart -k gui/\$(id -u)/corona.agent" >/dev/null 2>&1
+    wait_agent_window 65
+    [ "$res" = UP ] && up=1
     [ $up = 0 ] && say "$app still has no window we can show. Open one in the VM yourself (File > New Window) and run corona again; corona never quits an app that may hold unsaved work."
   fi
   if [ $up = 0 ]; then
-    say "ERROR: the helper never showed a window of $app"
-    G ssh "launchctl print gui/\$(id -u)/corona.agent | grep -E 'last exit|reason|state ='; tail -n 8 ~/$D/agent.log" 2>/dev/null | sed 's/^/  /' >&2; exit 1
+    say "ERROR: the helper never showed a window of $app (result=$res)"
+    Gs "launchctl print gui/\$(id -u)/corona.agent | grep -E 'state = (running|not running|waiting|spawn)|last exit|last terminating|reason ='; tail -n 15 ~/$D/agent.log" 2>/dev/null | sed 's/^/  /' >&2
+    [ -s "$S/win.log" ] && { say "host win.log tail:"; tail -n 5 "$S/win.log" 2>/dev/null | sed 's/^/  /' >&2; }
+    [ -s "$S/tunnel.log" ] && { say "host tunnel.log tail:"; tail -n 5 "$S/tunnel.log" 2>/dev/null | sed 's/^/  /' >&2; }
+    exit 1
   fi
+  state_write app "$app" "$VM" "$speed" 0 "$$"
+  lock_release
   say "$app is on the screen"
-  while G ssh "launchctl print gui/\$(id -u)/corona.agent 2>/dev/null | grep -q 'state = running'" 2>/dev/null; do nap 2; done
-  if G ssh "grep -q 'every streamed window is gone' ~/$D/agent.log" 2>/dev/null; then say "the last window of $app is closed"; rc=0
-  else say "ERROR: the helper stopped before the last window was closed"; rc=1; G ssh "tail -n 8 ~/$D/agent.log" 2>/dev/null | sed 's/^/  /' >&2; fi
+  while Gs "launchctl print gui/\$(id -u)/corona.agent 2>/dev/null | grep -q 'state = running'" 2>/dev/null; do nap 2; done
+  if Gs "grep -q 'every streamed window is gone' ~/$D/agent.log" 2>/dev/null; then say "the last window of $app is closed"; rc=0
+  else say "ERROR: the helper stopped before the last window was closed"; rc=1; Gs "tail -n 8 ~/$D/agent.log" 2>/dev/null | sed 's/^/  /' >&2; fi
   exit $rc
 }
 case $1 in
   open) shift; cmd_open "$@";;
-  status) vm_running macos && echo "VM: running (macos, installed Reims)" || { vm_running macos-nocopy && echo "VM: running (macos-nocopy, changed Reims)" || echo "VM: stopped"; }; pgrep -F $S/tunnel.pid >/dev/null 2>&1 && echo "tunnel: up" || echo "tunnel: down";;
-  stop) if vm_running macos; then stop_vm macos 2222; fi; if vm_running $NCVM; then stop_vm $NCVM $NCPORT; fi; vm_running $NCVM || rm -f $NCSOCK;;
-  *) echo "usage: corona open APP [fps=N] [nocopy=on|fast] | status | stop"; exit 2;;
+  desktop) shift; cmd_desktop "$@";;
+  status) shift; cmd_status "$@";;
+  stop) cmd_stop;;
+  *) echo "usage: corona open APP [fps=N] [nocopy=on|fast|off] | desktop [--fullscreen] [nocopy=fast|on|off] | status [--json] | stop"; exit 2;;
 esac
