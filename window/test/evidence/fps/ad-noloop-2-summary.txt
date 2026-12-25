@@ -1,0 +1,6 @@
+leg                            Mpx presents gpu/frame heavy n/s heavy ms  passes/s barriers/s
+1512x982-full.html            5.94     25.1      24.3     43.3      5.1      1341       2530
+1512x982-full.html            5.94     28.8      24.6     51.1      5.3      1477       2795
+1512x982-full.html            5.94     42.0      17.9     89.0      5.2      1822       3492
+fit gpu/frame = -1.5 ms fixed + 4.00 ms per display megapixel (3 legs)
+=> mostly per-pixel (cause 1)
