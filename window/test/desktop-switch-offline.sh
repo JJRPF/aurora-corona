@@ -87,6 +87,7 @@ case $cmd in
     echo "$vm" > "$TMP/vm.running"
     n=$(cat "$TMP/start_count"); echo $((n + 1)) > "$TMP/start_count"
     echo "vm_start:$vm:headless=$headless:m2v=${M2V_NO_FEEDBACK_LOOP:-0}" >> "$TMP/events.log"
+    env | grep -E '^(M2V_|REIMS_)' | sort > "$TMP/vm_start.env"
     sleep 300 </dev/null >/dev/null 2>&1 9>&- &
     echo $! > "$TMP/vm/qemu.pid"
     if [ "$headless" = 0 ]; then
@@ -346,6 +347,18 @@ check "Safari open logged 'Safari is on the screen' on stderr" 'grep -q "corona:
 check "state.json records live detached owner_pid matching open.pid" '[ -n "$owner1" ] && [ "$owner1" != "null" ] && pid_alive "$owner1" && [ "$(cat "$tmp/state/open.pid" 2>/dev/null)" = "$owner1" ]'
 check "detached watcher runs in its own session (setsid)" '[ "$(ps -o sid= -p "$owner1" 2>/dev/null | tr -d " ")" = "$owner1" ]'
 check "pin_vm_pcores invoked taskset -apc 4,5,6,7,8,9 on QEMU pid" 'grep -q "taskset:-apc 4,5,6,7,8,9 $qpid" "$tmp/events.log"'
+check "nocopy=fast sets proven M2V/REIMS env defaults" '
+  grep -qx "M2V_NO_FEEDBACK_LOOP=1" "$tmp/vm_start.env" &&
+  grep -qx "M2V_SUBMIT_DEEP=1" "$tmp/vm_start.env" &&
+  grep -qx "M2V_LOCAL_READ=1" "$tmp/vm_start.env" &&
+  grep -qx "REIMS_RING_ASYNC_FENCE=1" "$tmp/vm_start.env" &&
+  grep -qx "REIMS_RING_TILED_MOD=1" "$tmp/vm_start.env" &&
+  grep -qx "REIMS_ANSWER_EARLY=late" "$tmp/vm_start.env" &&
+  grep -qx "REIMS_RING_SLOTS=8" "$tmp/vm_start.env"
+'
+check "nocopy=fast omits regressive/unproven M2V/REIMS flags" '
+  ! grep -qE "^(M2V_SCOPED_RENDER_AREA|M2V_NO_IMPLICIT_SRGB_MUTABLE|M2V_LOCAL_READ_TRUST_CLEAR|REIMS_NO_SPLIT|M2V_DEFER_OWN_INPUTS)=" "$tmp/vm_start.env"
+'
 check "Safari tile shown in Hyprland" '[ "$(fake_tiles)" = "1" ]'
 check "Reims window hidden on special:corona" '[ "$(reims_ws)" = "special:corona" ]'
 check "Reims window floating when hidden" '[ "$(reims_flt)" = "1" ]'
