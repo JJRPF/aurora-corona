@@ -596,7 +596,8 @@ int main(int argc, char **argv) {
 		int r = poll(p, 4 + NCONN, nc_pending() ? 2 : (bar_pending() || menu_pending()) ? 40 : 500);
 		if (r > 0 && (p[0].revents & POLLIN)) wl_display_read_events(dpy); else wl_display_cancel_read(dpy);
 		wl_display_dispatch_pending(dpy);
-		flush_motion(); bar_tick(); menu_tick(); nc_tick(); if (nc_fd >= 0 && r > 0 && (p[2 + NCONN].revents & (POLLIN | POLLHUP))) nc_read();
+		flush_motion(); nc_tick(); if (nc_fd >= 0 && r > 0 && (p[2 + NCONN].revents & (POLLIN | POLLHUP))) nc_read();
+		bar_tick(); menu_tick();
 		if (theme_ifd >= 0 && r > 0 && (p[3 + NCONN].revents & POLLIN)) bar_theme_event();
 		for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].dirty) present(&wins[i]);   /* retry frames that found no free buffer */
 		if (r > 0 && (p[1].revents & POLLIN)) {
@@ -607,6 +608,7 @@ int main(int argc, char **argv) {
 		for (int i = 0; i < NCONN; i++) if (conns[i].fd >= 0 && r > 0 && (p[2 + i].revents & (POLLIN | POLLHUP | POLLERR))) {
 			cur_ci = i; if (pump_guest() < 0) drop_conn(i);
 		}
+		wl_display_flush(dpy); if (nc_fd >= 0) nc_ready();
 		uint64_t t = now_ns();
 		if (t - last_ping >= 1000000000ull) { last_ping = t; for (int i = 0; i < NCONN; i++) if (conns[i].fd >= 0) { cur_ci = i; struct cw_ping pg = { t, 0 }; send_msg(CW_PING, &pg, sizeof pg); } }
 		if (t - last_stats >= 2000000000ull) { for (int i = 0; i < NCONN; i++) if (conns[i].fd >= 0 && conns[i].have_off) fprintf(stderr, "corona-win: clock connection %d: guest - host = %.3f s, best round trip %.2f ms\n", i, conns[i].off / 1e9, conns[i].best_rtt / 1e6);

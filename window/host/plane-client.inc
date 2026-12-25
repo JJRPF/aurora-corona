@@ -25,7 +25,8 @@ static struct { uint32_t fmt, pad; uint64_t mod; } *ftable; static size_t nftabl
 static uint32_t wrel_h[MAXWIN], bufrel_h[NCB]; static uint64_t wnext[MAXWIN]; static struct wp_linux_drm_syncobj_timeline_v1 *rel_tl[MAXWIN], *acq_tl;
 static struct wl_buffer *nbuf[NCB]; static struct { uint32_t w, h; } nbsz[NCB];
 struct npend { int active, buf, n; uint64_t release_point, t; int idx[MAXWIN]; uint64_t point[MAXWIN]; } npend[16];
-static uint64_t nc_shows, nc_gaveback, nc_forced;
+static uint64_t nc_shows, nc_gaveback, nc_forced, nc_detach_ns;
+#define NC_DETACH_GRACE_NS 700000000ull     /* transient PL_DETACH (ring-full or Off::Late) recovers in 16-500 ms once buffers are returned; only fall back to frames if Reims stays detached past this */
 static volatile uint8_t *pmap[NCB]; static uint32_t pstride[NCB];       /* probe only: the buffers read by the CPU, to tell whether the picture changed */
 static uint64_t nc_crop_hash(struct win *w) {      /* every 3rd row of the window's crop; a change of a few text lines is hit */
 	uint64_t h = 1469598103934665603ull; if (!pmap[w->nc_buf]) return 0;
@@ -67,10 +68,10 @@ static void nc_ready(void) {        /* give buffers back whose windows have all 
 		if (!all && t - p->t > 2000000000ull && !nc_shown_now(p->buf)) { all = 1; nc_forced++; fprintf(stderr, "corona-win: no-copy: a buffer was not released in 2 s, given back\n"); }   /* never keep Reims waiting for a window that is gone or stuck */
 		if (all) { nc_give_back(p->buf, p->release_point); p->active = 0; } }
 }
-static int nc_pending(void) { for (int i = 0; i < 16; i++) if (npend[i].active) return 1; return 0; }
+static int nc_pending(void) { if (nc_detach_ns) return 1; for (int i = 0; i < 16; i++) if (npend[i].active) return 1; return 0; }
 static void nc_drop(const char *why) {
 	if (nc_fd < 0) return;
-	fprintf(stderr, "corona-win: no-copy: Reims gone: %s\n", why); close(nc_fd); nc_fd = -1; nc_have_tl = 0; memset(npend, 0, sizeof npend);
+	fprintf(stderr, "corona-win: no-copy: Reims gone: %s\n", why); close(nc_fd); nc_fd = -1; nc_have_tl = 0; nc_detach_ns = 0; memset(npend, 0, sizeof npend);
 	for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on) { nc_tell_off(&wins[i], 1); nc_leave(&wins[i]); }
 	for (int i = 0; i < NCB; i++) if (nbuf[i]) { wl_buffer_destroy(nbuf[i]); nbuf[i] = 0; }
 	if (acq_tl) { wp_linux_drm_syncobj_timeline_v1_destroy(acq_tl); acq_tl = 0; }
@@ -99,6 +100,37 @@ static int nc_attach(struct win *w, int buf, uint64_t acq, uint64_t *pt) {
 	wp_linux_drm_syncobj_surface_v1_set_release_point(w->nc_ss, rel_tl[idx], *pt >> 32, (uint32_t)*pt);
 	wl_surface_commit(w->surf); w->dirty = 0; w->commits++; return 1;
 }
+static void nc_show(const struct pl_show *s) {
+	uint32_t id = s->id % NCB;
+	if (nc_detach_ns) {
+		fprintf(stderr, "corona-win: no-copy: Reims plane recovered after %.1f ms\n", (now_ns() - nc_detach_ns) / 1e6);
+		nc_detach_ns = 0;
+	}
+	struct npend *pp = 0; for (int i = 0; i < 16; i++) if (!npend[i].active) { pp = &npend[i]; break; }
+	if (!pp) { nc_give_back((int)id, s->release_point); return; }          /* too many outstanding: give it back, never hold Reims */
+	memset(pp, 0, sizeof *pp); pp->buf = (int)id; pp->release_point = s->release_point; pp->t = now_ns();
+	for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on && !wins[i].nc_leaving && wins[i].kind == CW_KIND_TOPLEVEL) {
+		uint64_t pt;
+		if (nc_attach(&wins[i], (int)id, s->acquire_point, &pt)) { wins[i].nc_wd = 0; pp->idx[pp->n] = i; pp->point[pp->n++] = pt; }
+	}
+	if (!pp->n) { nc_give_back((int)id, s->release_point); return; }
+	pp->active = 1; nc_shows++;
+	/* Commit and return already-released buffers to Reims before CORONA_PROBE reads uncached dma-buf memory. */
+	wl_display_flush(dpy); nc_ready();
+	if (probe_on) {
+		for (int k = 0; k < pp->n; k++) {
+			struct win *w = &wins[pp->idx[k]];
+			uint64_t hh = nc_crop_hash(w); w->pr_shows++;
+			if (hh != w->pr_hash) {
+				w->pr_hash = hh; w->pr_changed++;
+				uint64_t tn = now_ns();
+				if (w->pr_lastchg && w->pr_gk < 512) { uint64_t g = (tn - w->pr_lastchg) / 1000; w->pr_gap[w->pr_gk++] = g > 0xffffffffu ? 0xffffffffu : (uint32_t)g; }
+				w->pr_lastchg = tn; probe_hit(w);
+			}
+		}
+		nc_ready();
+	}
+}
 static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
 	uint32_t tag; if (n < 4) goto out; memcpy(&tag, m, 4);
 	if (tag == PL_TIMELINE && nfds == 1) { if (acq_tl) wp_linux_drm_syncobj_timeline_v1_destroy(acq_tl); acq_tl = wp_linux_drm_syncobj_manager_v1_import_timeline(smgr, fds[0]); nc_have_tl = 1; }
@@ -112,25 +144,36 @@ static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
 		if (probe_on) { void *mp = mmap(0, (size_t)b.parts[1] * b.height + b.parts[0], PROT_READ, MAP_SHARED, fds[0], 0); pmap[b.id] = mp == MAP_FAILED ? 0 : (volatile uint8_t *)mp + b.parts[0]; pstride[b.id] = b.parts[1]; }
 		fprintf(stderr, "corona-win: no-copy: buffer %u %ux%u modifier 0x%llx\n", b.id, b.width, b.height, (unsigned long long)b.modifier);
 	} else if (tag == PL_SHOW && n >= (ssize_t)sizeof(struct pl_show) && nc_have_tl) {
-		struct pl_show s; memcpy(&s, m, sizeof s); s.id %= NCB;
-		struct npend *pp = 0; for (int i = 0; i < 16; i++) if (!npend[i].active) { pp = &npend[i]; break; }
-		if (!pp) { nc_give_back(s.id, s.release_point); goto out; }          /* too many outstanding: give it back, never hold Reims */
-		memset(pp, 0, sizeof *pp); pp->buf = (int)s.id; pp->release_point = s.release_point; pp->t = now_ns();
-		for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on && wins[i].kind == CW_KIND_TOPLEVEL) { uint64_t pt; if (nc_attach(&wins[i], (int)s.id, s.acquire_point, &pt)) { wins[i].nc_wd = 0; pp->idx[pp->n] = i; pp->point[pp->n++] = pt;
-			if (probe_on) { uint64_t hh = nc_crop_hash(&wins[i]); wins[i].pr_shows++; if (hh != wins[i].pr_hash) { wins[i].pr_hash = hh; wins[i].pr_changed++; { uint64_t tn = now_ns(); if (wins[i].pr_lastchg && wins[i].pr_gk < 512) { uint64_t g = (tn - wins[i].pr_lastchg) / 1000; wins[i].pr_gap[wins[i].pr_gk++] = g > 0xffffffffu ? 0xffffffffu : (uint32_t)g; } wins[i].pr_lastchg = tn; } probe_hit(&wins[i]); } } } }
-		if (!pp->n) { nc_give_back(s.id, s.release_point); goto out; }
-		pp->active = 1; nc_shows++; nc_ready();
-	} else if (tag == PL_DETACH) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on) { fprintf(stderr, "corona-win: id=%u: Reims detached plane: back to frames\n", wins[i].id); nc_tell_off(&wins[i], 4); nc_leave(&wins[i]); } }
-	else if (tag == PL_FORGET && n >= (ssize_t)sizeof(struct pl_forget)) { struct pl_forget f; memcpy(&f, m, sizeof f); f.id %= NCB; if (nbuf[f.id]) { wl_buffer_destroy(nbuf[f.id]); nbuf[f.id] = 0; } }
+		struct pl_show s; memcpy(&s, m, sizeof s); nc_show(&s);
+	} else if (tag == PL_DETACH) {
+		/* Return all pending ring buffers immediately so Reims never escalates to unmap/Off::Forced, and allow a brief grace window for automatic recovery before telling the guest to restart ScreenCaptureKit. */
+		nc_ready();
+		for (int i = 0; i < 16; i++) if (npend[i].active) { nc_give_back(npend[i].buf, npend[i].release_point); npend[i].active = 0; }
+		int any = 0; for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on && !wins[i].nc_leaving) any = 1;
+		if (any && !nc_detach_ns) nc_detach_ns = now_ns();
+	} else if (tag == PL_FORGET && n >= (ssize_t)sizeof(struct pl_forget)) { struct pl_forget f; memcpy(&f, m, sizeof f); f.id %= NCB; if (nbuf[f.id]) { wl_buffer_destroy(nbuf[f.id]); nbuf[f.id] = 0; } }
 out:
 	for (int i = 0; i < nfds; i++) close(fds[i]);
 }
 static void nc_read(void) {
+	struct pl_show pending_show; int have_show = 0;
 	for (;;) { char m[256]; char cb[CMSG_SPACE(sizeof(int) * 4)]; struct iovec iov = { m, sizeof m }; struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb, .msg_controllen = sizeof cb };
-		ssize_t n = recvmsg(nc_fd, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC); if (n == 0) { nc_drop("closed"); return; }
-		if (n < 0) { if (errno != EAGAIN) nc_drop("recv"); return; }
+		ssize_t n = recvmsg(nc_fd, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+		if (n == 0) { if (have_show) nc_give_back((int)(pending_show.id % NCB), pending_show.release_point); nc_drop("closed"); return; }
+		if (n < 0) { if (errno != EAGAIN) { if (have_show) nc_give_back((int)(pending_show.id % NCB), pending_show.release_point); nc_drop("recv"); return; } break; }
 		int fds[4], nf = 0; for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) { nf = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int)); if (nf > 4) nf = 4; memcpy(fds, CMSG_DATA(c), (size_t)nf * sizeof(int)); }
+		uint32_t tag = 0; if (n >= 4) memcpy(&tag, m, 4);
+		if (tag == PL_SHOW && n >= (ssize_t)sizeof(struct pl_show) && nc_have_tl) {
+			for (int i = 0; i < nf; i++) close(fds[i]);
+			if (have_show) nc_give_back((int)(pending_show.id % NCB), pending_show.release_point);
+			memcpy(&pending_show, m, sizeof pending_show); have_show = 1; continue;
+		}
+		if (have_show) {
+			if (tag == PL_DETACH || tag == PL_TIMELINE) { nc_give_back((int)(pending_show.id % NCB), pending_show.release_point); have_show = 0; }
+			else { nc_show(&pending_show); have_show = 0; }
+		}
 		nc_message(m, n, fds, nf); wl_display_flush(dpy); if (nc_fd < 0) return; }
+	if (have_show) { nc_show(&pending_show); wl_display_flush(dpy); }
 }
 /* CORONA_NOCOPY_OFFFILE: while this file exists the route is off (Reims is disconnected, every window gets frames); delete it and the route comes back.
  * For comparing the two routes in one session without restarting anything. */
@@ -143,6 +186,18 @@ static void nc_tick(void) {        /* connect (again) to Reims; the hello lists 
 	if (nc_forced_off()) { if (nc_fd >= 0) nc_drop("route switched off"); return; }
 	nc_watchdog();
 	uint64_t t = now_ns();
+	if (nc_detach_ns) {
+		int any = 0; for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on && !wins[i].nc_leaving) any = 1;
+		if (!any) nc_detach_ns = 0;
+		else if (t - nc_detach_ns >= NC_DETACH_GRACE_NS) {
+			nc_detach_ns = 0;
+			for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on && !wins[i].nc_leaving) {
+				fprintf(stderr, "corona-win: id=%u: Reims detached plane: back to frames\n", wins[i].id);
+				nc_tell_off(&wins[i], 4);
+				if (wins[i].nc_live) wins[i].nc_leaving = 1; else nc_leave(&wins[i]);
+			}
+		}
+	}
 	if (nc_fd < 0 && t - nc_last_try > 200000000ull) { nc_last_try = t;
 		int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0); struct sockaddr_un sa = { .sun_family = AF_UNIX }; strncpy(sa.sun_path, nc_path, sizeof sa.sun_path - 1);
 		if (connect(fd, (void *)&sa, sizeof sa)) { close(fd); }
