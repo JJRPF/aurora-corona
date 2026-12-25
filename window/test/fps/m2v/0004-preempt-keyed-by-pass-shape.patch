@@ -1,0 +1,106 @@
+From e520d2ad1a89e61b04a6d94683462205a1eb10ad Mon Sep 17 00:00:00 2001
+From: Justin Pfister <git@jjrpf.com>
+Date: Thu, 24 Dec 2026 20:35:42 -0500
+Subject: [PATCH 4/4] preempt keyed by pass shape
+
+---
+ crates/metal2vulkan-runtime/src/pass.rs          | 16 ++++++++++++++++
+ crates/metal2vulkan-runtime/src/preempt.rs       | 13 ++++++++-----
+ .../metal2vulkan-runtime/src/render_encoder.rs   |  7 +++----
+ 3 files changed, 27 insertions(+), 9 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 4cd79ef3c..0151b93ab 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1133,6 +1133,22 @@ impl Pass {
+             .chain(resolves.filter(|r| r.moves()).map(|r| &r.texture))
+     }
+ 
++    /// A number for the pass's shape, equal for passes of one render area, layer count, sample
++    /// count and attachments' formats, loads and stores ([`crate::preempt`]).
++    pub(crate) fn shape(&self) -> u64 {
++        use std::hash::{Hash, Hasher};
++        let mut h = std::collections::hash_map::DefaultHasher::new();
++        (self.reach, self.layers, self.samples.as_raw()).hash(&mut h);
++        for t in self.colors.iter() {
++            match t {
++                Some(t) => (t.attachment.format.as_raw(), t.load.as_raw(), t.store.as_raw()).hash(&mut h),
++                None => 0_i32.hash(&mut h),
++            }
++        }
++        self.depth.is_some().hash(&mut h);
++        h.finish()
++    }
++
+     /// Records `vkCmdBeginRendering` of the pass into `command`; `resumed`, again after the
+     /// encoder ended it early, loading what it stored.
+     ///
+diff --git a/crates/metal2vulkan-runtime/src/preempt.rs b/crates/metal2vulkan-runtime/src/preempt.rs
+index e3b65dcb5..e95bce41e 100644
+--- a/crates/metal2vulkan-runtime/src/preempt.rs
++++ b/crates/metal2vulkan-runtime/src/preempt.rs
+@@ -16,7 +16,7 @@ use std::collections::HashSet;
+ use std::sync::Mutex;
+ use std::time::{Duration, Instant};
+ 
+-static LEARNED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
++static LEARNED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+ static FLAG: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+ 
+ /// Whether the change is on.
+@@ -36,12 +36,15 @@ pub(crate) fn enabled() -> bool {
+     on
+ }
+ 
+-/// Notes that a draw moved the image of the texture with this hazard id to the feedback layout.
+-pub(crate) fn learn(hazard: u32) {
++/// Notes that a draw moved an attachment of a pass of this shape ([`crate::pass::Pass`]'s
++/// signature: render area, layers, samples and each attachment's format, load and store) to the
++/// feedback layout. A pass reads a texture the frame before made new, so the shape, not the
++/// texture, is what comes back.
++pub(crate) fn learn(hazard: u64) {
+     LEARNED.lock().unwrap().get_or_insert_with(HashSet::new).insert(hazard);
+ }
+ 
+-/// Whether a pass over the texture with this hazard id begins in the feedback layout.
+-pub(crate) fn learned(hazard: u32) -> bool {
++/// Whether a pass of this shape begins with its attachments in the feedback layout.
++pub(crate) fn learned(hazard: u64) -> bool {
+     LEARNED.lock().unwrap().as_ref().is_some_and(|set| set.contains(&hazard))
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 2dd73b081..060d8d950 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3479,9 +3479,7 @@ impl RenderCommandEncoder {
+         // A read declaration that covers an attachment now held out of its home layout.
+         let held = (self.pass.held()).any(|attachment| self.declared.reads(attachment));
+         self.declared.held |= held;
+-        for m in &moves {
+-            crate::preempt::learn(m.moved.hazard);
+-        }
++        crate::preempt::learn(self.pass.shape());
+         self.moved.extend(moves.into_iter().map(|m| m.moved));
+         self.push_filled = false;
+         (self.drew, self.owed, self.pixel_owed) = (false, false, false);
+@@ -6288,6 +6286,7 @@ impl RenderCommandEncoder {
+             return;
+         }
+         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
++        let shape = crate::preempt::learned(self.pass.shape());
+         let moves: Vec<Move> = self
+             .pass
+             .colors
+@@ -6300,7 +6299,7 @@ impl RenderCommandEncoder {
+                     && t.load != vk::AttachmentLoadOp::CLEAR
+                     && t.layout != looped
+                     && t.texture.looped()
+-                    && crate::preempt::learned(t.texture.hazard_id())
++                    && shape
+                     && self.pass.targets().filter(|o| o.texture.hazard_id() == t.texture.hazard_id()).count() == 1
+                     && !self.moved.iter().any(|m| m.hazard == t.texture.hazard_id())
+             })
+-- 
+2.98.0
+

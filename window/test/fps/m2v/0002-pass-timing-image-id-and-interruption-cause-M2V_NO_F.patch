@@ -1,0 +1,122 @@
+From 064238a53ccd183229a1117a12dc540da5834059 Mon Sep 17 00:00:00 2001
+From: Justin Pfister <git@jjrpf.com>
+Date: Thu, 24 Dec 2026 19:39:45 -0500
+Subject: [PATCH 2/4] pass timing: image id and interruption cause;
+ M2V_NO_FEEDBACK_LOOP experiment switch; fix query read
+
+---
+ crates/metal2vulkan-runtime/src/floor.rs      |  6 +++-
+ .../metal2vulkan-runtime/src/pass_timing.rs   | 33 ++++++++++++-------
+ .../src/render_encoder.rs                     |  2 ++
+ 3 files changed, 29 insertions(+), 12 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 4cde85b58..2a8623c29 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1968,7 +1968,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+     // The floor's limits hold the sampled-texture array's second elements
+     // (`arrays::SAMPLED_ELEMENTS`): every device that meets it reads attachments.
+     let attachment_reads = true;
+-    let feedback_loop = ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
++    // GH-11 experiment: `M2V_NO_FEEDBACK_LOOP=1` takes the path of a device without the loop
++    // (render pass objects, input attachments, shadow copies), to compare its GPU time.
++    let loop_off = std::env::var_os("M2V_NO_FEEDBACK_LOOP").is_some_and(|v| v != "0");
++    let feedback_loop = !loop_off
++        && ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
+         && (ATTACHMENT_READS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if feedback_loop {
+         for feature in ATTACHMENT_READS {
+diff --git a/crates/metal2vulkan-runtime/src/pass_timing.rs b/crates/metal2vulkan-runtime/src/pass_timing.rs
+index 0b262c16b..e0e88b355 100644
+--- a/crates/metal2vulkan-runtime/src/pass_timing.rs
++++ b/crates/metal2vulkan-runtime/src/pass_timing.rs
+@@ -52,6 +52,17 @@ struct State {
+ static STATE: Mutex<Option<State>> = Mutex::new(None);
+ static PERIOD: Mutex<f64> = Mutex::new(1.0);
+ 
++thread_local! {
++    /// The source line of the `interrupt` call that ended the rendering the next `before` (with
++    /// `resumed`) begins again: the cause of the interruption.
++    static CAUSE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++}
++
++/// Notes why the rendering is being interrupted (the caller's line in `render_encoder.rs`).
++pub(crate) fn note_cause(line: u32) {
++    CAUSE.with(|c| c.set(line));
++}
++
+ /// The device's `timestampPeriod` (nanoseconds per tick), from the device's creation.
+ pub(crate) fn set_period(period: f32) {
+     *PERIOD.lock().unwrap() = f64::from(period);
+@@ -104,10 +115,11 @@ impl State {
+         let mut keep = std::collections::VecDeque::new();
+         let waiting = std::mem::take(&mut self.waiting);
+         for slot in waiting {
+-            let mut data = [0_u64; 4]; // start, availability, end, availability
+-            // SAFETY: two queries of a pool of this device; `data` holds two 64-bit results
+-            // with availability each.
+-            let read = unsafe {
++            // Each query's value and its availability: `[u64; 2]` makes a stride of 16 bytes and
++            // a query count of two (ash takes both from the slice).
++            let mut data = [[0_u64; 2]; 2];
++            // SAFETY: two queries of a pool of this device, results 64-bit with availability.
++            let _ = unsafe {
+                 device.get_query_pool_results(
+                     pool,
+                     (slot * 2) as u32,
+@@ -115,8 +127,7 @@ impl State {
+                     vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+                 )
+             };
+-            // Two 64-bit values with availability are four u64: query 0 = data[0], data[1]; query 1 = data[2], data[3]
+-            let _ = read;
++            let data = [data[0][0], data[0][1], data[1][0], data[1][1]];
+             let fresh = data[1] != 0 && data[3] != 0 && [data[0], data[2]] != self.last[slot];
+             if fresh {
+                 self.last[slot] = [data[0], data[2]];
+@@ -132,10 +143,8 @@ impl State {
+             }
+         }
+         self.waiting = keep;
+-        if self.written % 256 == 0 {
+-            if let Some(o) = &mut self.out {
+-                let _ = o.flush();
+-            }
++        if let Some(o) = &mut self.out {
++            let _ = o.flush();
+         }
+     }
+ }
+@@ -155,7 +164,9 @@ fn describe(pass: &Pass, resumed: bool) -> String {
+         _ => 'D',
+     });
+     format!(
+-        "{w}x{h} fmt={fmt} colors={colors} depth={} load={}{} store={}{} samples={} layers={} resolve={} resumed={}",
++        "{w}x{h} img={:x} cause={} fmt={fmt} colors={colors} depth={} load={}{} store={}{} samples={} layers={} resolve={} resumed={}",
++        first.map_or(0, |t| vk::Handle::as_raw(t.attachment.image)),
++        if resumed { CAUSE.with(|c| c.get()) } else { 0 },
+         pass.depth.is_some() as u8,
+         load(first),
+         load(pass.depth.as_ref()),
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 0d376827b..9ea054b86 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -6355,11 +6355,13 @@ impl RenderCommandEncoder {
+     /// fails, or, on a device without the loop, where the render pass object the begin again
+     /// names cannot be made; [`Error::Translation`] or [`Error::Vulkan`] where the visibility
+     /// results' sum kernel cannot be made.
++    #[track_caller]
+     fn interrupt(
+         &mut self,
+         loaded: bool,
+         record: impl FnOnce(&mut Building, &Core) -> Result<(), Error>,
+     ) -> Result<(), Error> {
++        crate::pass_timing::note_cause(std::panic::Location::caller().line());
+         if !self.begun && !loaded {
+             let building = (self.building.as_deref_mut())
+                 .expect("an encoder holds its command buffer's recording until it ends");
+-- 
+2.98.0
+

@@ -1,0 +1,298 @@
+From daca0922f5de50e432993b9cc96244cd8f1eed65 Mon Sep 17 00:00:00 2001
+From: Justin Pfister <git@jjrpf.com>
+Date: Thu, 24 Dec 2026 20:08:14 -0500
+Subject: [PATCH 3/4] experiments: skip switch for the feedback move (timing
+ bound, wrong pictures), preempt: begin a pass in the feedback layout for
+ textures an earlier pass had to move (off by default)
+
+---
+ crates/metal2vulkan-runtime/src/lib.rs        |  1 +
+ .../metal2vulkan-runtime/src/pass_timing.rs   | 45 +++++++++++++-
+ crates/metal2vulkan-runtime/src/preempt.rs    | 47 +++++++++++++++
+ .../src/render_encoder.rs                     | 60 +++++++++++++++++++
+ 4 files changed, 152 insertions(+), 1 deletion(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/preempt.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index bc66da1f8..fdc31313d 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -53,6 +53,7 @@ mod over;
+ mod own;
+ mod pass;
+ mod pass_timing;
++mod preempt;
+ mod pipeline;
+ mod pixel_format_info;
+ mod places;
+diff --git a/crates/metal2vulkan-runtime/src/pass_timing.rs b/crates/metal2vulkan-runtime/src/pass_timing.rs
+index e0e88b355..d920116eb 100644
+--- a/crates/metal2vulkan-runtime/src/pass_timing.rs
++++ b/crates/metal2vulkan-runtime/src/pass_timing.rs
+@@ -42,6 +42,7 @@ struct State {
+     last: Vec<[u64; 2]>,
+     open: HashMap<u64, Pending>,
+     on: bool,
++    skip: bool,
+     checked: Instant,
+     started: Instant,
+     taken: u64,
+@@ -58,6 +59,32 @@ thread_local! {
+     static CAUSE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+ }
+ 
++thread_local! {
++    /// Draws recorded since the current rendering began, on this thread.
++    static DRAWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++}
++
++thread_local! {
++    /// Draws of the rendering that read an attachment through the feedback loop, and of them those
++    /// that read beyond their fragments' own pixels.
++    static LOOPED: std::cell::Cell<[u32; 2]> = const { std::cell::Cell::new([0; 2]) };
++}
++
++/// Notes a draw that reads an attachment through the feedback loop.
++pub(crate) fn note_looped(beyond: bool) {
++    LOOPED.with(|l| {
++        let mut v = l.get();
++        v[0] += 1;
++        v[1] += u32::from(beyond);
++        l.set(v)
++    });
++}
++
++/// Notes one draw recorded into the rendering.
++pub(crate) fn note_draw() {
++    DRAWS.with(|d| d.set(d.get() + 1));
++}
++
+ /// Notes why the rendering is being interrupted (the caller's line in `render_encoder.rs`).
+ pub(crate) fn note_cause(line: u32) {
+     CAUSE.with(|c| c.set(line));
+@@ -83,6 +110,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+             last: vec![[0; 2]; SLOTS],
+             open: HashMap::new(),
+             on: false,
++            skip: false,
+             checked: Instant::now() - Duration::from_secs(1),
+             started: Instant::now(),
+             taken: 0,
+@@ -94,6 +122,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+     if s.checked.elapsed() >= Duration::from_millis(250) {
+         s.checked = Instant::now();
+         s.on = std::path::Path::new(&format!("{}.on", s.path)).exists();
++        s.skip = std::path::Path::new(&format!("{}.skip", s.path)).exists();
+     }
+     Some(f(s))
+ }
+@@ -213,6 +242,8 @@ pub(crate) unsafe fn before(
+         s.taken += 1;
+         s.lines[slot] = Some(format!("cb={} {}", vk::Handle::as_raw(command), describe(pass, resumed)));
+         s.waiting.push_back(slot);
++        DRAWS.with(|d| d.set(0));
++        LOOPED.with(|l| l.set([0; 2]));
+         let key = vk::Handle::as_raw(command);
+         s.open.insert(key, Pending { slot, line: String::new() });
+         // SAFETY: as the caller states; the two queries are this slot's.
+@@ -238,7 +269,11 @@ pub(crate) unsafe fn after(device: &ash::Device, command: vk::CommandBuffer) {
+             return;
+         };
+         let Some(pool) = s.pool else { return };
+-        let _ = open.line;
++        let draws = DRAWS.with(|d| d.get());
++        if let Some(line) = s.lines[open.slot].as_mut() {
++            let [looped, beyond] = LOOPED.with(|l| l.get());
++            line.push_str(&format!(" draws={draws} looped={looped} beyond={beyond}"));
++        }
+         // SAFETY: as the caller states.
+         unsafe {
+             device.cmd_write_timestamp(
+@@ -250,3 +285,11 @@ pub(crate) unsafe fn after(device: &ash::Device, command: vk::CommandBuffer) {
+         };
+     });
+ }
++
++/// EXPERIMENT ONLY, gives wrong pictures where it holds: while the file `<M2V_PASS_TIMES>.skip`
++/// exists, a draw that reads its own attachment through the feedback loop does not end the
++/// rendering and move the image (`render_encoder::feedback_moves`). Its GPU time against the
++/// same page without it bounds what the interruption costs.
++pub(crate) fn skip_feedback_moves() -> bool {
++    with(|s| s.skip).unwrap_or(false)
++}
+diff --git a/crates/metal2vulkan-runtime/src/preempt.rs b/crates/metal2vulkan-runtime/src/preempt.rs
+new file mode 100644
+index 000000000..e3b65dcb5
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/preempt.rs
+@@ -0,0 +1,47 @@
++//! Beginning a pass in the feedback layout where an earlier pass had to move the same image there
++//! (GH-11, 60 fps): a draw that reads an attachment of its own pass through the attachment
++//! feedback loop ends the rendering, moves the whole image to the feedback layout and begins the
++//! rendering again, loading what it stored (`render_encoder::feedback_moves`). Measured on a tile
++//! GPU (Mesa Borealis, Apple M2 Pro) that interruption costs about two fifths of a page's GPU
++//! time. A texture that needed the move once is likely to need it in its next pass, so the next
++//! pass moves it before the rendering begins, where the move is one barrier with nothing to end.
++//!
++//! It changes only where a layout move is recorded, never what is read or written: a draw that
++//! reads no attachment through the loop sets the loop's enable to none whatever the layout
++//! (`render_encoder`), and the pass's second barrier moves the image home as for a move at a draw.
++//! Off unless `M2V_PREEMPT_FEEDBACK` is set to something but `0`, or, to switch it in a running
++//! process, while the file `<M2V_PASS_TIMES>.preempt` exists (looked for about every 250 ms).
++
++use std::collections::HashSet;
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++static LEARNED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
++static FLAG: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
++
++/// Whether the change is on.
++pub(crate) fn enabled() -> bool {
++    let mut flag = FLAG.lock().unwrap();
++    if let Some((at, on)) = *flag {
++        if at.elapsed() < Duration::from_millis(250) {
++            return on;
++        }
++    }
++    let env = std::env::var_os("M2V_PREEMPT_FEEDBACK").is_some_and(|v| v != "0");
++    let file = std::env::var("M2V_PASS_TIMES")
++        .ok()
++        .is_some_and(|p| std::path::Path::new(&format!("{p}.preempt")).exists());
++    let on = env || file;
++    *flag = Some((Instant::now(), on));
++    on
++}
++
++/// Notes that a draw moved the image of the texture with this hazard id to the feedback layout.
++pub(crate) fn learn(hazard: u32) {
++    LEARNED.lock().unwrap().get_or_insert_with(HashSet::new).insert(hazard);
++}
++
++/// Whether a pass over the texture with this hazard id begins in the feedback layout.
++pub(crate) fn learned(hazard: u32) -> bool {
++    LEARNED.lock().unwrap().as_ref().is_some_and(|set| set.contains(&hazard))
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 9ea054b86..2dd73b081 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1180,6 +1180,8 @@ pub struct RenderCommandEncoder {
+     /// behind their next write, which marks them written again
+     /// ([`written_again`](Self::written_again)).
+     took_back: bool,
++    /// The pass's start has looked for images to begin in the feedback layout ([`crate::preempt`]).
++    preempted: bool,
+     /// A memory barrier after draws that wrote no memory, in a pass that moved an image to the
+     /// feedback layout, which the next draw that reads an attachment beyond its fragments' own
+     /// pixels pays: the rendering ends, one global barrier is recorded and it begins again. A
+@@ -1308,6 +1310,7 @@ impl CommandBuffer {
+                     pass_drew: false,
+                     begun: false,
+                     took_back: false,
++            preempted: false,
+                     owed: false,
+                     moved: Vec::new(),
+                     shadowed: Vec::new(),
+@@ -3450,6 +3453,9 @@ impl RenderCommandEncoder {
+     /// go before it, but where the pass's load clears a moved image: the rendering begins first,
+     /// in the layouts the pass named, so the barrier orders the clear before the reads.
+     fn feedback_moves(&mut self, moves: Vec<Move>) -> Result<(), Error> {
++        if crate::pass_timing::skip_feedback_moves() {
++            return Ok(());
++        }
+         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+         // Before its attachments' layouts change below, which the next begin names.
+         if (moves.iter()).any(|m| self.pass.clears(m.moved.image)) {
+@@ -3473,6 +3479,9 @@ impl RenderCommandEncoder {
+         // A read declaration that covers an attachment now held out of its home layout.
+         let held = (self.pass.held()).any(|attachment| self.declared.reads(attachment));
+         self.declared.held |= held;
++        for m in &moves {
++            crate::preempt::learn(m.moved.hazard);
++        }
+         self.moved.extend(moves.into_iter().map(|m| m.moved));
+         self.push_filled = false;
+         (self.drew, self.owed, self.pixel_owed) = (false, false, false);
+@@ -4649,6 +4658,9 @@ impl RenderCommandEncoder {
+         // Whether the draw reads an attachment through the feedback loop, which sets the loop's
+         // enable to the colour aspect, and every other draw to none.
+         let looped = reads.as_ref().is_some_and(|reads| reads.looped);
++        if let Some(r) = reads.as_ref().filter(|r| r.looped) {
++            crate::pass_timing::note_looped(r.beyond);
++        }
+         if !self.facts.held {
+             // A buffer argument bound to nothing reads the nil buffer (`Ring::nil`), and a checked
+             // load outside its buffer the zero range (`Ring::zero`). An execution's commands bind
+@@ -4906,6 +4918,7 @@ impl RenderCommandEncoder {
+         }
+         self.wrote |= writes_memory;
+         (self.drew, self.pass_drew) = (true, true);
++        crate::pass_timing::note_draw();
+         let (bind, first) = building.bind_graphics(pipeline, (strides, self.core.feedback_loop));
+         // Set 2 before the first draw of the command buffer whose pipeline reads it.
+         if planes {
+@@ -6262,6 +6275,52 @@ impl RenderCommandEncoder {
+             })
+     }
+ 
++    /// Before the rendering begins: moves to the feedback layout each colour attachment whose
++    /// texture an earlier pass had to move there at a draw, so that no draw ends the rendering to
++    /// do it ([`crate::preempt`]). The moves are those of `feedback_moves`, recorded ahead of the
++    /// rendering.
++    fn preempt_feedback(&mut self) {
++        if self.preempted || self.begun {
++            return;
++        }
++        self.preempted = true;
++        if self.secondary || !self.core.feedback_loop || !crate::preempt::enabled() {
++            return;
++        }
++        let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
++        let moves: Vec<Move> = self
++            .pass
++            .colors
++            .iter()
++            .flatten()
++            .filter(|t| {
++                t.stand_in.is_none()
++                    && t.ycbcr.is_none()
++                    && t.resolve.is_none()
++                    && t.load != vk::AttachmentLoadOp::CLEAR
++                    && t.layout != looped
++                    && t.texture.looped()
++                    && crate::preempt::learned(t.texture.hazard_id())
++                    && self.pass.targets().filter(|o| o.texture.hazard_id() == t.texture.hazard_id()).count() == 1
++                    && !self.moved.iter().any(|m| m.hazard == t.texture.hazard_id())
++            })
++            .map(|t| Move {
++                moved: Moved {
++                    hazard: t.texture.hazard_id(),
++                    image: t.attachment.image,
++                    whole: t.texture.whole(),
++                    home: t.attachment.home,
++                },
++                rendered: t.range(),
++                from: t.layout,
++            })
++            .collect();
++        if !moves.is_empty() {
++            // A failure here leaves the pass as it was: the draw that reads moves it as before.
++            let _ = self.feedback_moves(moves);
++        }
++    }
++
+     /// Begins the pass's rendering, with its load actions, where it has not begun: at the
+     /// encoder's first draw, the first command that records into it, at a visibility result
+     /// mode's end, whose query the rendering holds, before work recorded outside it that reads
+@@ -6272,6 +6331,7 @@ impl RenderCommandEncoder {
+         if self.begun {
+             return;
+         }
++        self.preempt_feedback();
+         self.begun = true;
+         // A secondary inherits the rendering. Its primary begins it in execute_secondary.
+         if !self.secondary {
+-- 
+2.98.0
+

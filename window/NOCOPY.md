@@ -294,3 +294,21 @@ Script: `window/test/fps/trace-gpu-groups.py TRACE` (assigns each `cbdone` to th
 - metal2vulkan-runtime begins every pass with a render area of the whole smallest attachment (`pass.rs` `reach`; the draws' scissors only cut inside it) and the loads and stores Metal named. On a tile-based GPU (this host: Apple M2 Pro, Borealis) each pass with LOAD then reads and STORE writes back the attachment's tiles whatever the draws cover.
 
 Likeliest causes, in order: (1) each of the 31 passes loads and stores a display-sized attachment (per-pixel part, about 0.4 ms a pass at 3024x1964), (2) a fixed cost per pass and per barrier pair (fixed part), (3) the GPU's clock under this load (not looked at: nothing in the trace). Not the cause: ring copy (1.5-2 ms), over-copies, texture clears, ScreenCaptureKit, the CPU.
+
+## 17. 60 fps on full.html: what the pass timing says (night of 24 Dec)
+
+Tools: `window/test/fps/fps-expA.sh` (nested session, VM with the changed Reims, legs of 15 s with the Reims pacing line, one table at the end; `LEGS="1512x982 1512x982:preempt 1512x982:skip 1512x982:timed"`), `fps-summary.py`, the metal2vulkan patches in `window/test/fps/m2v/` (opt-in `M2V_PASS_TIMES=<file>`, recording only while `<file>.on` exists; `.skip`, `.preempt` switch the two experiments in a running process), `build-reims-fps.sh` (Reims branch `fps-passes` of the public fork, own build folder).
+
+What was measured (one Safari window with full.html at 3024x1964 guest pixels, 1176x676 point tile):
+- GPU timestamps around each rendering cost a lot on this tile GPU (36 -> 115 ms per frame in one run, 28 -> 46 in another): use them for shares, not for absolute times.
+- Not the render area: a full-window (2560x1470, 8 bytes a pixel) rendering that loads and stores everything costs 100-180 us; the whole-attachment load/store of cause 1 is cheap here.
+- Not merging: only 204 of 25 567 renderings load what the previous one in the same command buffer stored into the same image.
+- It is renderings that were interrupted and resumed: 15% of the renderings, 59-67% of the rendering time, all from one place, `feedback_moves` (render_encoder.rs: a draw reads an attachment of its own pass as a texture, so the rendering ends, one barrier moves the whole image to the attachment feedback loop layout, the rendering begins again and loads it). A resumed 2560x1470 rendering costs 2.5 ms (9.7 draws), a fresh one 0.35 ms. Every one of those draws reads at its own pixel (`beyond=0`), so the read does not need a layout change in principle.
+- Bound: with `.skip` (feedback_moves does nothing, pictures wrong, a timing probe only) the same page, same session: 28-32 -> 15-19 ms GPU per frame, heavy command buffers 11 -> 1.8 ms, presents 25 -> 30-37/s (the page itself runs at 30 there). That is what the interruption and the layout moves cost together.
+- `M2V_NO_FEEDBACK_LOOP=1` (input attachments, render pass objects, shadow copies, the path of a device without the loop) is worse: 11.7 presents/s, 59 ms.
+- `.preempt` (a pass of a shape that needed a move before begins with the move recorded ahead of the rendering, no interrupt; correct pictures by construction) got the heavy command buffers from 8.4 to 3.1 ms in the best leg but the whole frame only from 28 to 26 ms; the runs are noisy (the page's state changes between runs), so it is not proven yet. The rest of the bound must be the two whole-image layout moves and rendering in the loop layout.
+- Driver: Mesa Borealis has `VK_EXT_attachment_feedback_loop_layout` and `VK_KHR_dynamic_rendering_local_read` but not `VK_EXT_shader_tile_image`.
+
+Cause 2 (barriers): the two barriers a pass costs are `PassStartBarriers` (memory barrier + layout moves of the attachments, render_encoder.rs ~1626) and `PassHomeBarriers` (~6503); a draw that reads an attachment adds a by-region barrier inside the rendering (`InPassBarriers`) and the move at `feedback_moves`. Merging consecutive passes on one attachment would save little (204 mergeable of 25 567).
+
+Next: use `dynamicRenderingLocalRead` input attachments for the own-pixel reads (no layout move, no interruption), which is the tile-native path a Metal framebuffer fetch maps to.

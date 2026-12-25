@@ -1,0 +1,310 @@
+From 18ad23d2e94c41a97341ff9584874e249758f663 Mon Sep 17 00:00:00 2001
+From: Justin Pfister <git@jjrpf.com>
+Date: Thu, 24 Dec 2026 19:17:39 -0500
+Subject: [PATCH 1/4] pass timing: opt-in GPU time of each rendering
+ (M2V_PASS_TIMES, toggled by <file>.on)
+
+---
+ crates/metal2vulkan-runtime/src/device.rs     |   1 +
+ crates/metal2vulkan-runtime/src/lib.rs        |   1 +
+ crates/metal2vulkan-runtime/src/pass.rs       |   4 +
+ .../metal2vulkan-runtime/src/pass_timing.rs   | 241 ++++++++++++++++++
+ 4 files changed, 247 insertions(+)
+ create mode 100644 crates/metal2vulkan-runtime/src/pass_timing.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 5668f5dff..042fce5d3 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1117,6 +1117,7 @@ impl Device {
+         );
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         let unified_memory = unified_memory && !options.two_copies;
++        crate::pass_timing::set_period(properties.properties.limits.timestamp_period);
+         let ticks = Ticks::new(
+             properties.properties.limits.timestamp_period,
+             families[family as usize].timestamp_valid_bits,
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index abdfc0328..bc66da1f8 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -52,6 +52,7 @@ mod mesh_draw;
+ mod over;
+ mod own;
+ mod pass;
++mod pass_timing;
+ mod pipeline;
+ mod pixel_format_info;
+ mod places;
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 8ae96c3c5..4cd79ef3c 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1146,6 +1146,8 @@ impl Pass {
+         command: vk::CommandBuffer,
+         resumed: bool,
+     ) {
++        // SAFETY: as the caller states: `command` records outside any rendering.
++        unsafe { crate::pass_timing::before(self, device, command, resumed) };
+         if let Some(objects) = &self.objects {
+             // SAFETY: as the caller states.
+             unsafe { objects.begin(device, command, self, resumed) };
+@@ -1218,6 +1220,8 @@ impl Pass {
+             // SAFETY: as the caller states.
+             None => unsafe { device.cmd_end_rendering(command) },
+         }
++        // SAFETY: the rendering has just ended in `command`.
++        unsafe { crate::pass_timing::after(device, command) };
+     }
+ 
+     /// Each two-plane RGB colour attachment's image of floats on `device`, made at the first pass
+diff --git a/crates/metal2vulkan-runtime/src/pass_timing.rs b/crates/metal2vulkan-runtime/src/pass_timing.rs
+new file mode 100644
+index 000000000..0b262c16b
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/pass_timing.rs
+@@ -0,0 +1,241 @@
++//! Opt-in GPU time of each rendering (`Pass::begin` .. `Pass::end`), for finding where a frame's
++//! GPU time goes on a tile GPU (GH-11, 60 fps on full.html): one line per rendering with its
++//! render area, attachments, load and store actions and its duration, written to a file.
++//!
++//! Off unless the environment variable `M2V_PASS_TIMES` names a file. Even then it records only
++//! while the file `<that name>.on` exists, which is looked for about every 250 ms, so one running
++//! process is timed and not timed in turn (to measure the cost of the timestamps themselves)
++//! without a restart: `touch f.on` / `rm f.on`. A timestamp costs something on a tile GPU, which
++//! is why it is opt-in. Each rendering takes two queries of a pool of its own, reset in the command
++//! buffer just before the rendering begins (outside it) and written around it; the host reads them,
++//! without waiting, as later renderings begin, and a rendering whose slot is still waiting to be
++//! read is not timed (counted in the `skipped` field of the file's `# summary` lines).
++//!
++//! Line: `<host ns> cb=<command buffer> w h fmt0 colors depth load store samples layers resolve
++//! resumed ticks ns`, `ns` from the device's `timestampPeriod`.
++
++use ash::vk;
++use std::collections::HashMap;
++use std::io::Write;
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++use crate::pass::Pass;
++
++/// Renderings the pool holds (two queries each); Mesa's Apple driver caps a pool at 4096 queries.
++const SLOTS: usize = 2048;
++
++struct Pending {
++    slot: usize,
++    line: String,
++}
++
++struct State {
++    path: String,
++    out: Option<std::io::BufWriter<std::fs::File>>,
++    pool: Option<vk::QueryPool>,
++    period: f64,
++    next: usize,
++    /// Slots with a rendering recorded and not yet read, in the order given out.
++    waiting: std::collections::VecDeque<usize>,
++    lines: Vec<Option<String>>,
++    last: Vec<[u64; 2]>,
++    open: HashMap<u64, Pending>,
++    on: bool,
++    checked: Instant,
++    started: Instant,
++    taken: u64,
++    skipped: u64,
++    written: u64,
++}
++
++static STATE: Mutex<Option<State>> = Mutex::new(None);
++static PERIOD: Mutex<f64> = Mutex::new(1.0);
++
++/// The device's `timestampPeriod` (nanoseconds per tick), from the device's creation.
++pub(crate) fn set_period(period: f32) {
++    *PERIOD.lock().unwrap() = f64::from(period);
++}
++
++fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
++    let mut guard = STATE.lock().ok()?;
++    if guard.is_none() {
++        let path = std::env::var("M2V_PASS_TIMES").ok().filter(|p| !p.is_empty())?;
++        *guard = Some(State {
++            path,
++            out: None,
++            pool: None,
++            period: 1.0,
++            next: 0,
++            waiting: Default::default(),
++            lines: vec![None; SLOTS],
++            last: vec![[0; 2]; SLOTS],
++            open: HashMap::new(),
++            on: false,
++            checked: Instant::now() - Duration::from_secs(1),
++            started: Instant::now(),
++            taken: 0,
++            skipped: 0,
++            written: 0,
++        });
++    }
++    let s = guard.as_mut()?;
++    if s.checked.elapsed() >= Duration::from_millis(250) {
++        s.checked = Instant::now();
++        s.on = std::path::Path::new(&format!("{}.on", s.path)).exists();
++    }
++    Some(f(s))
++}
++
++impl State {
++    fn write(&mut self, text: &str) {
++        if self.out.is_none() {
++            self.out = std::fs::File::create(&self.path).ok().map(std::io::BufWriter::new);
++        }
++        if let Some(o) = &mut self.out {
++            let _ = writeln!(o, "{text}");
++        }
++    }
++
++    /// Reads the waiting slots in order, without waiting, and writes the ones the GPU finished.
++    fn drain(&mut self, device: &ash::Device) {
++        let Some(pool) = self.pool else { return };
++        let period = self.period;
++        let mut keep = std::collections::VecDeque::new();
++        let waiting = std::mem::take(&mut self.waiting);
++        for slot in waiting {
++            let mut data = [0_u64; 4]; // start, availability, end, availability
++            // SAFETY: two queries of a pool of this device; `data` holds two 64-bit results
++            // with availability each.
++            let read = unsafe {
++                device.get_query_pool_results(
++                    pool,
++                    (slot * 2) as u32,
++                    &mut data,
++                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
++                )
++            };
++            // Two 64-bit values with availability are four u64: query 0 = data[0], data[1]; query 1 = data[2], data[3]
++            let _ = read;
++            let fresh = data[1] != 0 && data[3] != 0 && [data[0], data[2]] != self.last[slot];
++            if fresh {
++                self.last[slot] = [data[0], data[2]];
++                if let Some(line) = self.lines[slot].take() {
++                    let ticks = data[2].wrapping_sub(data[0]);
++                    let ns = ticks as f64 * period;
++                    let text = format!("{} {line} {ticks} {ns:.0}", self.started.elapsed().as_nanos());
++                    self.write(&text);
++                    self.written += 1;
++                }
++            } else {
++                keep.push_back(slot);
++            }
++        }
++        self.waiting = keep;
++        if self.written % 256 == 0 {
++            if let Some(o) = &mut self.out {
++                let _ = o.flush();
++            }
++        }
++    }
++}
++
++fn describe(pass: &Pass, resumed: bool) -> String {
++    let first = pass.colors.iter().flatten().next();
++    let (w, h) = (pass.reach[0], pass.reach[1]);
++    let fmt = first.map_or(0, |t| t.attachment.format.as_raw());
++    let colors = pass.colors.iter().flatten().count() + pass.planes.len();
++    let load = |t: Option<&crate::pass::Target>| t.map_or('-', |t| match t.load {
++        vk::AttachmentLoadOp::LOAD => 'L',
++        vk::AttachmentLoadOp::CLEAR => 'C',
++        _ => 'D',
++    });
++    let store = |t: Option<&crate::pass::Target>| t.map_or('-', |t| match t.store {
++        vk::AttachmentStoreOp::STORE => 'S',
++        _ => 'D',
++    });
++    format!(
++        "{w}x{h} fmt={fmt} colors={colors} depth={} load={}{} store={}{} samples={} layers={} resolve={} resumed={}",
++        pass.depth.is_some() as u8,
++        load(first),
++        load(pass.depth.as_ref()),
++        store(first),
++        store(pass.depth.as_ref()),
++        pass.samples.as_raw(),
++        pass.layers,
++        pass.resolving as u8,
++        resumed as u8,
++    )
++}
++
++/// Before the rendering begins (outside any rendering): reset and write the start timestamp.
++///
++/// # Safety
++///
++/// `command` records outside any rendering, on a graphics queue.
++pub(crate) unsafe fn before(
++    pass: &Pass,
++    device: &ash::Device,
++    command: vk::CommandBuffer,
++    resumed: bool,
++) {
++    let _ = with(|s| {
++        if !s.on {
++            return;
++        }
++        s.period = *PERIOD.lock().unwrap();
++        if s.pool.is_none() {
++            let info = vk::QueryPoolCreateInfo::default()
++                .query_type(vk::QueryType::TIMESTAMP)
++                .query_count((SLOTS * 2) as u32);
++            // SAFETY: a valid create info on this device; the pool lives for the process.
++            s.pool = unsafe { device.create_query_pool(&info, None) }.ok();
++        }
++        let Some(pool) = s.pool else { return };
++        s.drain(device);
++        let slot = s.next % SLOTS;
++        if s.waiting.contains(&slot) {
++            s.skipped += 1;
++            return;
++        }
++        s.next += 1;
++        s.taken += 1;
++        s.lines[slot] = Some(format!("cb={} {}", vk::Handle::as_raw(command), describe(pass, resumed)));
++        s.waiting.push_back(slot);
++        let key = vk::Handle::as_raw(command);
++        s.open.insert(key, Pending { slot, line: String::new() });
++        // SAFETY: as the caller states; the two queries are this slot's.
++        unsafe {
++            device.cmd_reset_query_pool(command, pool, (slot * 2) as u32, 2);
++            device.cmd_write_timestamp(command, vk::PipelineStageFlags::TOP_OF_PIPE, pool, (slot * 2) as u32);
++        }
++        if s.taken % 2048 == 0 {
++            let text = format!("# summary taken={} skipped={} written={}", s.taken, s.skipped, s.written);
++            s.write(&text);
++        }
++    });
++}
++
++/// After the rendering ends: write the end timestamp.
++///
++/// # Safety
++///
++/// `command` records outside any rendering, just after `Pass::end`.
++pub(crate) unsafe fn after(device: &ash::Device, command: vk::CommandBuffer) {
++    let _ = with(|s| {
++        let Some(open) = s.open.remove(&vk::Handle::as_raw(command)) else {
++            return;
++        };
++        let Some(pool) = s.pool else { return };
++        let _ = open.line;
++        // SAFETY: as the caller states.
++        unsafe {
++            device.cmd_write_timestamp(
++                command,
++                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
++                pool,
++                (open.slot * 2 + 1) as u32,
++            )
++        };
++    });
++}
+-- 
+2.98.0
+
