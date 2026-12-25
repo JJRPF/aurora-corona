@@ -1,0 +1,126 @@
+From 7f29e70096ee139e23a999f122ddbd9ae87389d6 Mon Sep 17 00:00:00 2001
+From: Justin Pfister <git@jjrpf.com>
+Date: Fri, 25 Dec 2026 10:01:38 -0500
+Subject: [PATCH] local-read: allow M2V_LOCAL_READ with M2V_NO_FEEDBACK_LOOP
+ (shadow fallback)
+
+---
+ crates/metal2vulkan-runtime/src/device.rs         |  2 ++
+ crates/metal2vulkan-runtime/src/floor.rs          | 13 ++++++++++++-
+ crates/metal2vulkan-runtime/src/render.rs         |  4 ++--
+ crates/metal2vulkan-runtime/src/render_encoder.rs | 12 +++++++-----
+ 4 files changed, 23 insertions(+), 8 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index ea53a3033..f91a1aa04 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -964,6 +964,8 @@ impl Device {
+                 .push_next(&mut feedback_loop)
+                 .push_next(&mut feedback_loop_dynamic)
+                 .push_next(&mut local_read);
++        } else if capabilities.local_read {
++            features = features.push_next(&mut local_read);
+         }
+         if capabilities.tile_image_color_read {
+             features = features.push_next(&mut tile_image);
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 3f96379fd..2e5d80837 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1998,7 +1998,13 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+         }
+     }
+     let local_read_on = std::env::var_os("M2V_LOCAL_READ").is_some_and(|v| v != "0");
+-    let local_read = local_read_on && feedback_loop && !tile_image_color_read;
++    let local_read = local_read_on
++        && !tile_image_color_read
++        && listed(ash::khr::dynamic_rendering_local_read::NAME)
++        && reported.local_read.dynamic_rendering_local_read == vk::TRUE;
++    if local_read {
++        features.local_read.dynamic_rendering_local_read = vk::TRUE;
++    }
+     let unified_layouts = UNIFIED_LAYOUT_EXTENSIONS.iter().all(|&name| listed(name))
+         && (UNIFIED_LAYOUTS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if unified_layouts {
+@@ -2007,6 +2013,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+         }
+     }
+     let raster_order = !feedback_loop
++        && !local_read
+         && RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
+         && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if raster_order {
+@@ -2101,6 +2108,10 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+                     .filter(|&&extension| listed(extension)),
+             )
+             .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
++            .chain(
++                std::iter::once(&ash::khr::dynamic_rendering_local_read::NAME)
++                    .filter(|_| local_read && !feedback_loop),
++            )
+             .chain(RASTER_ORDER_EXTENSIONS.iter().filter(|_| raster_order))
+             .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
+             .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 869adb789..8f1f06548 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2452,7 +2452,7 @@ impl RenderCompiled {
+         })
+         .map_err(Error::translation)?;
+         let colors = (lowered.color_attachments).map(|color| color.map(|c| c.pixel_format));
+-        let inputs = !core.feedback_loop && reads_input_attachments(&pipeline.layout.sets);
++        let inputs = !core.feedback_loop && !core.local_read && reads_input_attachments(&pipeline.layout.sets);
+         // A two-plane colour fetch reads its alpha at the plane's own input binding.
+         // It has no sampled form without the loop. Keep the own-inputs form alone.
+         let plane_input = inputs
+@@ -2650,7 +2650,7 @@ impl RenderCompiled {
+             ..Fixed::of(pipeline)
+         };
+         let made = (|| {
+-            if core.feedback_loop {
++            if core.feedback_loop || core.local_read {
+                 return Ok((None, None));
+             }
+             let passes = &core.render_passes;
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index f218fa4d9..0611ecb0e 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1263,8 +1263,8 @@ impl CommandBuffer {
+                 let tables = building.take_render_tables();
+                 let mut clear_unflushed = 0u8;
+                 if core.local_read {
+-                    for (i, slot) in pass.colors.iter().take(IN_PLACE_COLORS as usize).enumerate() {
+-                        if slot.as_ref().is_some_and(|t| t.load == vk::AttachmentLoadOp::CLEAR) {
++                    for (i, slot) in pass.input_colors().enumerate() {
++                        if slot.is_some_and(|t| t.load == vk::AttachmentLoadOp::CLEAR) {
+                             clear_unflushed |= 1u8 << i;
+                         }
+                     }
+@@ -1274,7 +1274,8 @@ impl CommandBuffer {
+                     core,
+                     building: Some(building),
+                     command,
+-                    discard: crate::render_pass::transient_resolve(&pass, descriptor),
++                    discard: pass.objects.is_some()
++                        && crate::render_pass::transient_resolve(&pass, descriptor),
+                     secondary: false,
+                     tables,
+                     memoryless: false,
+@@ -1478,8 +1479,9 @@ fn begin(
+             wider_clear |= t.load == vk::AttachmentLoadOp::CLEAR && y.reach != pass.reach;
+         }
+     }
+-    // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
+-    if !core.feedback_loop {
++    // Without the loop (and without dynamic rendering local read), the pass renders through
++    // render pass objects (`crate::render_pass`).
++    if !core.feedback_loop && !core.local_read {
+         pass.objects = Some(crate::render_pass::begun(core, &pass)?);
+     }
+     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
+-- 
+2.98.0
+
