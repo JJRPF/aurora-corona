@@ -312,3 +312,18 @@ What was measured (one Safari window with full.html at 3024x1964 guest pixels, 1
 Cause 2 (barriers): the two barriers a pass costs are `PassStartBarriers` (memory barrier + layout moves of the attachments, render_encoder.rs ~1626) and `PassHomeBarriers` (~6503); a draw that reads an attachment adds a by-region barrier inside the rendering (`InPassBarriers`) and the move at `feedback_moves`. Merging consecutive passes on one attachment would save little (204 mergeable of 25 567).
 
 Next: use `dynamicRenderingLocalRead` input attachments for the own-pixel reads (no layout move, no interruption), which is the tile-native path a Metal framebuffer fetch maps to.
+
+### 17.1 Proof: local read against the feedback loop on this GPU (`window/test/fps/localread/`)
+
+A standalone Vulkan program (`bench.c`, `build.sh`) renders 6 passes x 8 draws on one 2560x1470 RGBA16F image per command buffer; every draw after the first reads its own pixel. GPU time per command buffer, Apple M2 Pro (G14S B1), no other GPU work, three interleaved rounds, 200 frames each:
+
+| way of reading | ms per frame | rounds |
+|---|---|---|
+| no read (floor) | 0.66 | 0.43 0.66 0.88 |
+| feedback loop, rendering ended at the first reading draw and resumed (what metal2vulkan does now) | 48.1 | 48.7 48.1 47.6 |
+| feedback loop, layout moved before the rendering begins (`.preempt`) | 46.2 | 47.3 45.1 46.2 |
+| feedback loop, image kept in GENERAL | 46.2 | 48.9 40.7 48.9 |
+| `VK_KHR_dynamic_rendering_local_read` input attachment, layout moved before and after each pass | 5.9 | 5.4 6.2 6.2 |
+| local read input attachment, image kept in `RENDERING_LOCAL_READ` | 1.7 | 1.7 1.6 1.7 |
+
+So the cost is the feedback loop itself, not the interruption: a sampled read of the attachment through the loop costs 46 ms here whether or not the rendering is interrupted, which is why `.preempt` gained little. A local read costs 6 ms (with the layout moves) down to 1.7 ms. The synthetic frame is an upper-bound shape (every pass reads, whole-image draws); the real page's heavy command buffers are 1/6 of this, so the real gain is smaller, but the order is the same.
