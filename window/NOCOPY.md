@@ -412,3 +412,26 @@ With the guest display request at a mode that exists (1280x735 points at scale 2
 - 512 tiles: input attachments 43.2/19/47 + 40.8/20/48, 43.6/19/47 + 40.9/20/49, 40.8/20/49 + 41.1/20/48 (3 sessions); loop 21.9/37/55 + 22.6/40/54, 23.3/38/54 + 22.7/38/54, 22.4/37/55 + 22.5/39/54 (3 sessions). **Input attachments 41-44 presents/s against loop 22-23: 1.9 times.**
 - 1024 tiles: input attachments 16.0/54/116 + 15.9/54/116, 16.0/53/117 + 16.0/53/116, 15.7/54/119 + 16.1/53/116 (3 sessions); loop 9.7/91/121 + 9.7/92/119, 9.5/93/122 + 9.8/92/118, 9.8/91/119 + 9.9/92/119 (3 sessions). **16 against 9.7: 1.65 times.**
 Within a class the sessions agree to 5%: the spread is the class and nothing else. Neither arm reaches 60/s on this page (every pixel changes each frame, the heaviest page). Image comparison and stale-frame check for input attachments: still to do.
+
+### 17.11 CORRECTION to 17.7–17.10: the harness shrank the screen, the "fast class" was scale 1
+
+`fps-expA.sh` set the nested monitor to 1200x700@144 scale 1 after Reims had started. The Reims window shrank with it, the guest's mode list lost its scale-2 modes, and the guest fell to 2560x1470 at scale 1 (page dpr 1) a few seconds to 20 s after the page opened, at 144 Hz (which is also why a nested 60/120 Hz request never applied). Measured windows checked: am-noloop-1, ak-1, al-3, an-noloop-1 and an-loop-1 were at dpr 1, am-noloop-2 at dpr 2. So the 512-tile "fast" class of 17.7–17.10 was the scale-1 guest, the 1024 class was scale 2; the claim "mode fixed from the first probe" in 17.9 is wrong (only the first probe was looked at). What stays valid: the loop vs input-attachment ratios inside each scale. The an-* scroll numbers are scale 1.
+
+Fix: `FPS_KEEP_MONITOR=1` leaves the nested monitor as the user's screen (`FPS_HL_MODE`, `FPS_HL_SCALE`), `LEGS=auto` sets no display override. A plain `corona open` at 3024x1964@120 scale 2 is stable (guest 1512x1012 points at 2x, 120 Hz, Safari window 1488x958).
+
+### 17.12 Scale 2, 120 Hz (3024x1964), 3 sessions per arm: the real case
+
+| page | loop | input attachments |
+|---|---|---|
+| full.html | 13.4–15.4 presents/s, 52–53 ms GPU/frame, ~60 passes, ~134 barriers | 20.5–21.7, 31–33 ms, ~58 passes, ~124 barriers |
+| scroll.html (keys Down/Up) | 10.9–11.6, 59–61 ms, ~90 passes, ~200 barriers | 17.5–17.9, 32 ms, ~86 passes, ~172 barriers |
+
+Sessions agree within a few percent (evidence/fps/tile/ao-*-summary.txt). Scrolling is slower than the heavy test page: more passes and barriers per present.
+
+### 17.13 One scroll frame, input attachments (sf-1, timed)
+
+- ~830 render passes/s; 260/s of them are full 3024x2024 (168 fmt 97, 79 fmt 44, load LOAD, 6–7 draws each); the rest are small (60% under 64k px: cursor, small layers). About 15–20 full-screen load+store passes per presented frame; all passes are separate encoders of the guest (resumed=0, cause=0), alternating over 4 full-size images.
+- Pass GPU time from timestamps (start/end now written as `t0=`, `t1=`): inside the passes only ~5% of the wall (0.58 s of 12 s in the window), the gaps between passes ~60% (7.3 s) and ~35% idle. A full pass is ~0.17 ms inside, but ~1.8 ms gap before it, ~0.8 ms before the others. So the frame's time is not shading; it is what lies between passes. (The timestamps themselves cost: ~0.3 ms per pass, timed legs 61 ms/frame vs 32 untimed, so the gap figures are an upper bound.)
+- Each pass starts and ends with a barrier ALL_COMMANDS -> ALL_COMMANDS (+ layout moves for the full-size images).
+- Experiment `M2V_EXP_BARRIER` (record.rs, measuring only; `none` can give wrong pictures): narrowing (`narrow`) or removing (`none`) the memory barriers the passes owe changed nothing (scroll, input attachments, 2 sessions each): off 16.1/17.3 pres/s 32.7/32.3 ms, narrow 14.2/15.7 33.9/31.6 ms, none 15.3/11.6 33.2/35.6 ms. The memory barriers are not the lever. Layout barriers (image barriers with ALL_COMMANDS) were not changed by it, and are the next suspect, together with the per-pass cost of Metal-style encoders on the tile GPU (~0.37 ms per pass in total).
+- Not yet answered: whether Safari or WindowServer's composite causes the repeated full-screen passes.

@@ -1,0 +1,2 @@
+leg                            Mpx presents gpu/frame heavy n/s heavy ms  passes/s barriers/s
+auto-scroll.html-timed        0.00      9.1      61.4     17.5     24.8       818       1626
