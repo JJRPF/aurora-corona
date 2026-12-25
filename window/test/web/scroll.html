@@ -597,4 +597,12 @@
 <p style="background:hsl(212,35%,92%)"><b>596</b> render host aurora text render image image guest macOS aurora host corona tile text guest Wayland image host guest paint render render window image tile text guest host tile scroll paint latency corona tile paint paint window tile image image</p>
 <p style="background:hsl(219,35%,92%)"><b>597</b> render tile render pixel paint macOS host text window macOS latency text render tile macOS paint image tile guest latency pixel window frame tile guest Wayland guest host scroll host Wayland pixel Wayland latency corona image guest latency paint latency</p>
 <p style="background:hsl(226,35%,92%)"><b>598</b> host window scroll Wayland window tile text paint tile guest text guest Wayland text guest scroll render paint text corona corona tile corona image image aurora pixel scroll Wayland Wayland latency corona scroll corona text aurora window frame aurora render</p>
-<p style="background:hsl(233,35%,92%)"><b>599</b> tile macOS Wayland text guest scroll pixel aurora scroll aurora tile host frame Wayland corona macOS tile paint guest scroll guest scroll aurora scroll text tile macOS pixel Wayland image frame scroll host image macOS window host macOS pixel macOS</p>
+<p style="background:hsl(233,35%,92%)"><b>599</b> tile macOS Wayland text guest scroll pixel aurora scroll aurora tile host frame Wayland corona macOS tile paint guest scroll guest scroll aurora scroll text tile macOS pixel Wayland image frame scroll host image macOS window host macOS pixel macOS</p><script>
+// beacons for the scroll test: frame rate, worst frame gap and scroll position, once a second
+var n=0,last=performance.now(),worst=0,t0=last,gaps=[];
+(function f(t){n++;var g=t-last;last=t;if(g>worst)worst=g;gaps.push(g);
+ if(t-t0>=1000){gaps.sort(function(a,b){return a-b});var p90=gaps[Math.floor(gaps.length*0.9)]||0;
+  (new Image).src='/rep?page=scroll&fps='+(n*1000/(t-t0)).toFixed(1)+'&worst='+worst.toFixed(0)+'&p90='+p90.toFixed(0)+'&y='+Math.round(scrollY)+'&dpr='+devicePixelRatio+'&t='+Date.now();
+  n=0;worst=0;t0=t;gaps=[]}
+ requestAnimationFrame(f)})(performance.now());
+</script>

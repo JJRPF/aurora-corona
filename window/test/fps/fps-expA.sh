@@ -17,7 +17,7 @@ mkdir -p "$OUT"; SP=$OUT/pids; mkdir -p $SP; exec > >(tee -a "$OUT/log.txt") 2>&
 LEGS=${LEGS:-"1512x982 1264x708 1896x1062 2528x1416 1512x982:timed"}      # points at scale 2 (these are modes the 4K scale 1.5 session offers); px = 2 x
 PAGE=${PAGE:-full.html}
 say() { echo "[$(date +%T)] $*"; }
-cleanup() { say "clean stop"; [ -f $SP/sampler.pid ] && kill $(cat $SP/sampler.pid) 2>/dev/null; for f in corona hold kbd http; do [ -f $SP/$f.pid ] && kill $(cat $SP/$f.pid) 2>/dev/null; done; sleep 3
+cleanup() { say "clean stop"; [ -f $SP/sampler.pid ] && kill $(cat $SP/sampler.pid) 2>/dev/null; for f in corona hold kbd http scroll; do [ -f $SP/$f.pid ] && kill $(cat $SP/$f.pid) 2>/dev/null; done; sleep 3
   (cd $ROOT && ./scripts/corona stop >/dev/null 2>&1; window/test/nocopy-hl.sh stop >/dev/null 2>&1); sleep 2; say "stopped"; }
 trap 'cleanup; exit 130' INT TERM
 cd $ROOT
@@ -86,6 +86,7 @@ cmd({"execute":"qmp_capabilities"})
 cmd({"execute":"qom-set","arguments":{"path":"/machine/peripheral/gfx","property":"x-write-counts","value":True}})
 PY
   rm -f $OUT/passes.txt.on; [ $timed = 1 ] && touch $OUT/passes.txt.on
+  if [ -n "${FPS_SCROLL:-}" ]; then (setsid bash -c 'i=0; d=1; while sleep 0.03; do i=$((i+1)); [ $((i % 100)) = 0 ] && d=$((-d)); '"$INJ"' scroll 600 350 $d >/dev/null 2>&1; done' & echo $! > $SP/scroll.pid); fi
   s=$(date +%s%N); g0=$(gpu_active); sleep 10.5
   python3 - <<PY >/dev/null 2>&1
 import socket,json
