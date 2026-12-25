@@ -48,7 +48,7 @@ struct win {
 	int32_t minw, minh, maxw, maxh;
 	int32_t fw, fh;                 /* content (shadow) size, in pixels */
 	int32_t sc;                     /* pixels per point of the content (2 when the guest runs a HiDPI desktop); the tile and the protocol are in points */
-	int nc_on, nc_live, nc_buf, nc_x, nc_y, nc_w, nc_h, nc_sx, nc_sy, nc_sw, nc_sh, nc_dw, nc_dh, nc_gw, nc_gh;   /* no-copy route (plane-client.inc): the guest rectangle, whether a ring buffer is attached now */
+	int nc_on, nc_live, nc_leaving, nc_buf, nc_x, nc_y, nc_w, nc_h, nc_sx, nc_sy, nc_sw, nc_sh, nc_dw, nc_dh, nc_gw, nc_gh;   /* no-copy route (plane-client.inc): the guest rectangle, whether a ring buffer is attached now */
 	struct wp_linux_drm_syncobj_surface_v1 *nc_ss;
 	uint64_t pr_t, pr_hash, pr_shows, pr_changed; uint64_t nc_wd, pr_lastchg; uint32_t pr_gap[512]; int pr_gk; uint32_t pr_s[512]; int pr_k;      /* the probe (CORONA_PROBE=1): input -> first changed picture, same definition on both routes */
 	uint8_t *shadow; struct buf bufs[NBUF]; int dirty; int dx0, dy0, dx1, dy1;
@@ -165,8 +165,13 @@ static void xs_configure(void *d, struct xdg_surface *xs, uint32_t serial) {
 	struct win *w = d; xdg_surface_ack_configure(xs, serial); int first = !w->configured; w->configured = 1;
 	if (w->kind == CW_KIND_TOPLEVEL && w->pend_w > 0 && w->pend_h > 0 && (w->pend_w != w->sent_w || w->pend_h != w->sent_h) && !w->inflight)
 		send_configure(w, w->pend_w, w->pend_h);
+	if (w->nc_live) {
+		int sx, sy, sw, sh;
+		if (w->nc_buf >= 0 && nbuf[w->nc_buf] && nc_source(w, w->nc_buf, &sx, &sy, &sw, &sh)) { w->nc_sx = sx; w->nc_sy = sy; w->nc_sw = sw; w->nc_sh = sh; }
+		fit(w); wl_surface_commit(w->surf); w->dirty = 0; return;
+	}
 	if (first && !w->shadow) wl_surface_commit(w->surf);
-	if (w->shadow) { fit(w); w->dirty = 1; if (first) { w->dx0 = 0; w->dy0 = 0; w->dx1 = w->fw; w->dy1 = w->fh; } present(w); }
+	if (w->shadow) { w->dirty = 1; if (first) { w->dx0 = 0; w->dy0 = 0; w->dx1 = w->fw; w->dy1 = w->fh; } present(w); }
 }
 static const struct xdg_surface_listener xs_l = { xs_configure };
 static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *st) {
@@ -409,7 +414,7 @@ static void on_geom(const uint8_t *b, size_t n) {
 }
 static void on_frame(const uint8_t *b, size_t n) {
 	uint64_t t_in = now_ns(); struct cw_win_frame f; if (n < sizeof f) return; memcpy(&f, b, sizeof f); struct win *w = find(f.id);
-	if (w && w->nc_on) { struct cw_ack a = { f.id }; send_msg(CW_ACK, &a, sizeof a); return; }      /* a frame still on its way from before the guest switched this window to the ring: not needed. (Frames take over again only when the guest sends CW_NC_RECT with enable 0, or after CW_NC_OFF.) */
+	if (w && w->nc_on && !w->nc_leaving) { struct cw_ack a = { f.id }; send_msg(CW_ACK, &a, sizeof a); return; }      /* a frame still on its way from before the guest switched this window to the ring: not needed. (Frames take over again once CW_NC_RECT enable=0 or CW_NC_OFF arrives.) */
 	if (!w || f.w <= 0 || f.h <= 0 || f.w > 16384 || f.h > 16384 || f.nrects > 4096) return;
 	if (n < sizeof f + (size_t)f.nrects * sizeof(struct cw_rect)) return;
 	const struct cw_rect *rs = (const void *)(b + sizeof f); const uint8_t *px = b + sizeof f + (size_t)f.nrects * sizeof(struct cw_rect);
@@ -428,7 +433,7 @@ static void on_frame(const uint8_t *b, size_t n) {
 		for (int y = 0; y < rs[i].h; y++) memcpy(w->shadow + ((size_t)(rs[i].y + y) * w->fw + rs[i].x) * 4, px + (size_t)y * rs[i].w * 4, (size_t)rs[i].w * 4);
 		px += (size_t)rs[i].w * rs[i].h * 4; owe(w, rs[i].x, rs[i].y, rs[i].x + rs[i].w, rs[i].y + rs[i].h); w->dirty = 1;
 	}
-	if (f.nrects) { present(w); probe_hit(w); }
+	if (f.nrects) { if (w->nc_on || w->nc_live || w->nc_leaving) nc_detach(w); present(w); probe_hit(w); }
 	{ struct cw_ack a = { f.id }; send_msg(CW_ACK, &a, sizeof a); }      /* the guest sends the next frame of this window only after this */
 	/* statistics: delivery latency (guest send time moved to our clock with the offset from the ping), and input-to-frame when the frame echoes an input timestamp */
 	w->frames++; w->tot_frames++; w->bytes += n; w->tot_bytes += n;
@@ -466,14 +471,17 @@ static void print_stats(double secs) {
 			fprintf(stderr, "corona-win: probe id=%u ring shows %.1f/s, of them with a different picture %.1f/s (Reims sent %.1f/s, given back %.1f/s)\n", w->id, w->pr_shows / secs, w->pr_changed / secs, (nc_shows - last_shows) / secs, (nc_gaveback - last_back) / secs); last_shows = nc_shows; last_back = nc_gaveback; w->pr_shows = w->pr_changed = 0; }
 		w->pr_k = 0;
 	}
-	for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].frames) {
+	for (int i = 0; i < MAXWIN; i++) if (wins[i].used) {
 		struct win *w = &wins[i];
-		fprintf(stderr, "corona-win: stats id=%u received %.1f fps, committed %.1f fps, %.0f kB/s | delivery avg %.2f ms max %.2f ms (n=%llu) | input->frame avg %.2f ms max %.2f ms (n=%llu) | drops %llu\n",
-			w->id, w->frames / secs, w->commits / secs, w->bytes / 1000.0 / secs, w->lat_n ? w->lat_sum / 1e6 / w->lat_n : 0.0, w->lat_max / 1e6, (unsigned long long)w->lat_n,
-			w->in_n ? w->in_sum / 1e6 / w->in_n : 0.0, w->in_max / 1e6, (unsigned long long)w->in_n, (unsigned long long)w->drops);
-		if (w->in_k >= 5) { qsort(w->in_s, (size_t)w->in_k, 4, cmp_u32); fprintf(stderr, "corona-win: stats id=%u input->frame p50 %.1f ms p95 %.1f ms (n=%d)\n", w->id, w->in_s[w->in_k / 2] / 1000.0, w->in_s[(w->in_k * 95) / 100] / 1000.0, w->in_k); }
-		w->in_k = 0;
-		w->frames = w->commits = w->bytes = w->lat_n = w->lat_sum = w->lat_max = w->in_n = w->in_sum = w->in_max = 0;
+		if (w->frames) {
+			fprintf(stderr, "corona-win: stats id=%u received %.1f fps, committed %.1f fps, %.0f kB/s | delivery avg %.2f ms max %.2f ms (n=%llu) | input->frame avg %.2f ms max %.2f ms (n=%llu) | drops %llu\n",
+				w->id, w->frames / secs, w->commits / secs, w->bytes / 1000.0 / secs, w->lat_n ? w->lat_sum / 1e6 / w->lat_n : 0.0, w->lat_max / 1e6, (unsigned long long)w->lat_n,
+				w->in_n ? w->in_sum / 1e6 / w->in_n : 0.0, w->in_max / 1e6, (unsigned long long)w->in_n, (unsigned long long)w->drops);
+			if (w->in_k >= 5) { qsort(w->in_s, (size_t)w->in_k, 4, cmp_u32); fprintf(stderr, "corona-win: stats id=%u input->frame p50 %.1f ms p95 %.1f ms (n=%d)\n", w->id, w->in_s[w->in_k / 2] / 1000.0, w->in_s[(w->in_k * 95) / 100] / 1000.0, w->in_k); }
+			w->in_k = 0;
+			w->frames = w->bytes = w->lat_n = w->lat_sum = w->lat_max = w->in_n = w->in_sum = w->in_max = 0;
+		}
+		w->commits = 0;
 	}
 }
 
@@ -533,7 +541,7 @@ int main(int argc, char **argv) {
 	else if (clip_on) { fprintf(stderr, "corona-win: clipboard asked for, but the compositor has no data device\n"); clip_on = 0; }
 	if (!comp || !shm || !wm) { fprintf(stderr, "corona-win: compositor lacks wl_compositor/wl_shm/xdg_wm_base\n"); return 1; }
 	fprintf(stderr, "corona-win: viewporter %s, fit=%s, seat %s\n", vpr ? "yes" : "NO", fit_scale ? "scale" : "clip", seat ? "yes" : "NO (no input)");
-	probe_on = getenv("CORONA_PROBE") && !strcmp(getenv("CORONA_PROBE"), "1"); nc_init();
+	probe_on = getenv("CORONA_PROBE") && !strcmp(getenv("CORONA_PROBE"), "1"); nc_init(); bar_init();
 	int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
 	if (bind(ls, (void *)&sa, sizeof sa) < 0 || listen(ls, 1) < 0) { perror("corona-win: listen"); return 1; }
@@ -542,14 +550,15 @@ int main(int argc, char **argv) {
 	uint64_t last_stats = now_ns(), last_ping = 0;
 	while (!quitting) {
 		wl_display_flush(dpy);
-		struct pollfd p[3 + NCONN]; p[2 + NCONN] = (struct pollfd){ nc_fd, POLLIN, 0 }; p[0] = (struct pollfd){ wl_display_get_fd(dpy), POLLIN, 0 }; p[1] = (struct pollfd){ ls, POLLIN, 0 };
+		struct pollfd p[4 + NCONN]; p[2 + NCONN] = (struct pollfd){ nc_fd, POLLIN, 0 }; p[3 + NCONN] = (struct pollfd){ theme_ifd, POLLIN, 0 }; p[0] = (struct pollfd){ wl_display_get_fd(dpy), POLLIN, 0 }; p[1] = (struct pollfd){ ls, POLLIN, 0 };
 		for (int i = 0; i < NCONN; i++) p[2 + i] = (struct pollfd){ conns[i].fd, POLLIN, 0 };    /* fd -1 is ignored by poll */
 		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
 		wl_display_flush(dpy);
-		int r = poll(p, 3 + NCONN, nc_pending() ? 2 : bar_pending() ? 40 : 500);
+		int r = poll(p, 4 + NCONN, nc_pending() ? 2 : bar_pending() ? 40 : 500);
 		if (r > 0 && (p[0].revents & POLLIN)) wl_display_read_events(dpy); else wl_display_cancel_read(dpy);
 		wl_display_dispatch_pending(dpy);
 		flush_motion(); bar_tick(); nc_tick(); if (nc_fd >= 0 && r > 0 && (p[2 + NCONN].revents & (POLLIN | POLLHUP))) nc_read();
+		if (theme_ifd >= 0 && r > 0 && (p[3 + NCONN].revents & POLLIN)) bar_theme_event();
 		for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].dirty) present(&wins[i]);   /* retry frames that found no free buffer */
 		if (r > 0 && (p[1].revents & POLLIN)) {
 			int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC), slot = -1; for (int i = 0; i < NCONN; i++) if (conns[i].fd < 0) { slot = i; break; }

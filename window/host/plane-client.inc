@@ -54,7 +54,8 @@ static int nc_init(void) {
 }
 static void nc_send(const void *m, size_t n) { if (nc_fd >= 0) send(nc_fd, m, n, MSG_DONTWAIT | MSG_NOSIGNAL); }
 /* back to shared-memory frames: the compositor refuses a buffer without sync points on a surface that has a sync object, so the object goes first */
-static void nc_leave(struct win *w) { w->nc_on = w->nc_live = 0; if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; } w->dirty = w->shadow != NULL; w->dx0 = w->dy0 = 0; w->dx1 = w->fw; w->dy1 = w->fh; }
+static void nc_detach(struct win *w) { w->nc_on = w->nc_live = w->nc_leaving = 0; if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; } }
+static void nc_leave(struct win *w) { nc_detach(w); w->dirty = w->shadow != NULL; w->dx0 = w->dy0 = 0; w->dx1 = w->fw; w->dy1 = w->fh; }
 static void nc_tell_off(struct win *w, uint32_t why) { use(w); struct cw_nc_off o = { w->id, why }; send_msg(CW_NC_OFF, &o, sizeof o); }
 static void nc_give_back(int buf, uint64_t pt) { drmSyncobjTimelineSignal(drmfd, &bufrel_h[buf], &pt, 1); nc_gaveback++; }
 /* a buffer a window still shows is the compositor's until the next one replaces it: a still picture holds it for as long as it stays still */
@@ -96,7 +97,7 @@ static int nc_attach(struct win *w, int buf, uint64_t acq, uint64_t *pt) {
 	wl_surface_attach(w->surf, nbuf[buf], 0, 0); wl_surface_damage_buffer(w->surf, sx, sy, sw, sh);
 	wp_linux_drm_syncobj_surface_v1_set_acquire_point(w->nc_ss, acq_tl, acq >> 32, (uint32_t)acq);
 	wp_linux_drm_syncobj_surface_v1_set_release_point(w->nc_ss, rel_tl[idx], *pt >> 32, (uint32_t)*pt);
-	wl_surface_commit(w->surf); w->commits++; return 1;
+	wl_surface_commit(w->surf); w->dirty = 0; w->commits++; return 1;
 }
 static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
 	uint32_t tag; if (n < 4) goto out; memcpy(&tag, m, 4);
@@ -136,7 +137,7 @@ static void nc_read(void) {
 static int nc_forced_off(void) { const char *f = getenv("CORONA_NOCOPY_OFFFILE"); return f && *f && access(f, F_OK) == 0; }
 /* the watchdog: input went to a window on the ring and no picture came in 3 s: the route may have stopped (or the picture is still): that window goes back to frames at once, which are never stale */
 static void nc_arm(struct win *w) { if (w && w->nc_on && !w->nc_wd) w->nc_wd = now_ns() + 3000000000ull; }
-static void nc_watchdog(void) { uint64_t t = now_ns(); for (int i = 0; i < MAXWIN; i++) { struct win *w = &wins[i]; if (w->used && w->nc_on && w->nc_wd && t > w->nc_wd) { w->nc_wd = 0; fprintf(stderr, "corona-win: id=%u: no picture from the ring 3 s after input: back to frames\n", w->id); nc_tell_off(w, 3); nc_leave(w); } } }
+static void nc_watchdog(void) { uint64_t t = now_ns(); for (int i = 0; i < MAXWIN; i++) { struct win *w = &wins[i]; if (w->used && w->nc_on && !w->nc_leaving && w->nc_wd && t > w->nc_wd) { w->nc_wd = 0; fprintf(stderr, "corona-win: id=%u: no picture from the ring 3 s after input: back to frames\n", w->id); nc_tell_off(w, 3); nc_leave(w); } } }
 static void nc_tick(void) {        /* connect (again) to Reims; the hello lists the formats this compositor takes */
 	if (!nc_on_env) return;
 	if (nc_forced_off()) { if (nc_fd >= 0) nc_drop("route switched off"); return; }
@@ -154,11 +155,11 @@ static int nc_anybuf(void) { for (int i = 0; i < NCB; i++) if (nbuf[i]) return i
 /* the guest agent's rectangle for a window (or none) */
 static void nc_rect(const uint8_t *b, size_t n) {
 	struct cw_nc_rect r; if (n < sizeof r) return; memcpy(&r, b, sizeof r); struct win *w = find(r.id); if (!w || w->kind != CW_KIND_TOPLEVEL) return;
-	if (!r.enable) { if (w->nc_on) fprintf(stderr, "corona-win: id=%u back to frames\n", w->id); nc_leave(w); return; }
+	if (!r.enable) { if (w->nc_on && !w->nc_leaving) fprintf(stderr, "corona-win: id=%u back to frames\n", w->id); if (w->nc_live) w->nc_leaving = 1; else nc_leave(w); return; }
 	int ab = nc_anybuf(); int ok = nc_on_env && !nc_forced_off() && nc_fd >= 0 && nc_have_tl && r.w > 0 && r.h > 0 && r.x >= 0 && r.y >= 0 && ab >= 0 && r.dispw > 0 && r.disph > 0 && llabs((long long)nbsz[ab].w * r.disph - (long long)nbsz[ab].h * r.dispw) <= r.dispw;      /* the ring has the screen's shape (any size) */
 	if (!ok) { fprintf(stderr, "corona-win: id=%u: no-copy not possible now (route %s, ring %ux%u, guest screen %dx%d)\n", w->id, nc_fd >= 0 ? "up" : "down", ab >= 0 ? nbsz[ab].w : 0, ab >= 0 ? nbsz[ab].h : 0, r.dispw, r.disph); nc_tell_off(w, nc_fd >= 0 ? 2 : 1); nc_leave(w); return; }
-	if (!w->nc_on) fprintf(stderr, "corona-win: id=%u takes its pixels from the ring: %d,%d %dx%d of %dx%d\n", w->id, r.x, r.y, r.w, r.h, r.dispw, r.disph);
-	w->nc_x = r.x; w->nc_y = r.y; w->nc_w = r.w; w->nc_h = r.h; w->nc_dw = r.dispw; w->nc_dh = r.disph; w->nc_on = 1;
+	if (!w->nc_on || w->nc_leaving) fprintf(stderr, "corona-win: id=%u takes its pixels from the ring: %d,%d %dx%d of %dx%d\n", w->id, r.x, r.y, r.w, r.h, r.dispw, r.disph);
+	w->nc_x = r.x; w->nc_y = r.y; w->nc_w = r.w; w->nc_h = r.h; w->nc_dw = r.dispw; w->nc_dh = r.disph; w->nc_on = 1; w->nc_leaving = 0;
 }
 static void nc_win_gone(struct win *w) {      /* the window is destroyed: its release points will never be signalled by the compositor, so we do it */
 	int idx = (int)(w - wins); if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; }
