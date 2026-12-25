@@ -670,15 +670,16 @@ int main(int argc, char **argv) {
 	uint64_t last_stats = now_ns(), last_ping = 0;
 	while (!quitting) {
 		wl_display_flush(dpy);
-		struct pollfd p[4 + NCONN]; p[2 + NCONN] = (struct pollfd){ nc_fd, POLLIN, 0 }; p[3 + NCONN] = (struct pollfd){ theme_ifd, POLLIN, 0 }; p[0] = (struct pollfd){ wl_display_get_fd(dpy), POLLIN, 0 }; p[1] = (struct pollfd){ ls, POLLIN, 0 };
+		struct pollfd p[5 + NCONN]; p[2 + NCONN] = (struct pollfd){ nc_fd, POLLIN, 0 }; p[3 + NCONN] = (struct pollfd){ theme_ifd, POLLIN, 0 }; p[4 + NCONN] = (struct pollfd){ nc_evfd, POLLIN, 0 }; p[0] = (struct pollfd){ wl_display_get_fd(dpy), POLLIN, 0 }; p[1] = (struct pollfd){ ls, POLLIN, 0 };
 		for (int i = 0; i < NCONN; i++) p[2 + i] = (struct pollfd){ conns[i].fd, POLLIN, 0 };    /* fd -1 is ignored by poll */
 		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
 		wl_display_flush(dpy);
 		int ncp = nc_pending();
 		int tmo = ncp == 2 ? 2 : cfg_pending() ? 20 : (bar_pending() || menu_pending()) ? 40 : ncp ? 50 : stats_pending() ? 250 : 500;
-		int r = poll(p, 4 + NCONN, tmo);
+		int r = poll(p, 5 + NCONN, tmo);
 		if (r > 0 && (p[0].revents & POLLIN)) wl_display_read_events(dpy); else wl_display_cancel_read(dpy);
 		wl_display_dispatch_pending(dpy);
+		if (nc_evfd >= 0 && r > 0 && (p[4 + NCONN].revents & POLLIN)) nc_evfd_drain();
 		flush_motion(); cfg_tick(); nc_tick(); if (nc_fd >= 0 && r > 0 && (p[2 + NCONN].revents & (POLLIN | POLLHUP))) nc_read();
 		bar_tick(); menu_tick(); stats_tick();
 		if (theme_ifd >= 0 && r > 0 && (p[3 + NCONN].revents & POLLIN)) bar_theme_event();
