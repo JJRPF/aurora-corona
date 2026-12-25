@@ -282,3 +282,15 @@ The default (sharp, the guest at 2x of the tile's points) costs speed on a 4K sc
 Plain `corona open` on that screen works, but its guest display follows the `macos` VM's own resolution setting (3024x2024): for a 4K screen run `reims-ctl set macos --resolution 2560x1470` once, with the VM stopped.
 Two monitors in one nested session: the tile moved from HEADLESS-1 (scale 1.5) to HEADLESS-2 (scale 2) and back, resized each time, ring route kept; the guest display follows the focused monitor at start only.
 Memory: macos-nocopy runs with 6 GB: Safari with 4 tabs, macOS 67% free, no swap-outs; it took about 8.4 GB of the host's available memory. `corona-e2e.sh warm Safari second` (plain route, merged branch): PASS.
+
+## 16. 60 fps on full.html: what the trace says (2026-12-24, read with no VM; branch GH-11-SixtyFps)
+
+Script: `window/test/fps/trace-gpu-groups.py TRACE` (assigns each `cbdone` to the guest buffer whose `cenc`..`cbwalked` span holds its commit time, then groups GPU time by the buffer's encoders and dispatches). Trace: the 15.8 s full.html run in section 14 (ring12).
+
+- One kind of guest command buffer holds 64% of all GPU time: 31 render encoders, 0 dispatches, 30.4-31.2 KB of ops, always on the same guest queue. 550 of them in 15.8 s (35/s, one every 22 ms at the median), 13.0 ms median (p10 9.1, p90 17.6, p99 27.6), 7.3 s of the 11.3 s. The next: 6 encoders (4-5 KB of ops), 742 buffers, 3.1 s, about 4.2 ms each. 715 one-encoder buffers cost 0.3 s in all.
+- Counters over the same 15.7 s (`rtcounts`): 894 render passes/s, 1787 barriers/s (two per pass), 47 texture clears/s (167 MB/s), 63 over-copies/s of 4 KB each (258 KB/s). So the 31-encoder buffer is almost all of the 894 passes/s, the over-copies (a pass that reads what it renders) and the texture clears are small.
+- A frame is about 2 such buffers plus about 2.5 of the 6-encoder ones: 34-42 ms of GPU per presented frame; 60 fps leaves 16.6 ms in all.
+- The cost does not follow the window: a tile of 1/5 the area took 29 ms a frame instead of 34-42 (section 14). It follows the guest display: gpu per frame at 3792x2124 / 5120x2938 px was 43.7 / 64 ms (section 15), a fit of about 20 ms fixed plus 2.9 ms per megapixel of the display.
+- metal2vulkan-runtime begins every pass with a render area of the whole smallest attachment (`pass.rs` `reach`; the draws' scissors only cut inside it) and the loads and stores Metal named. On a tile-based GPU (this host: Apple M2 Pro, Borealis) each pass with LOAD then reads and STORE writes back the attachment's tiles whatever the draws cover.
+
+Likeliest causes, in order: (1) each of the 31 passes loads and stores a display-sized attachment (per-pixel part, about 0.4 ms a pass at 3024x1964), (2) a fixed cost per pass and per barrier pair (fixed part), (3) the GPU's clock under this load (not looked at: nothing in the trace). Not the cause: ring copy (1.5-2 ms), over-copies, texture clears, ScreenCaptureKit, the CPU.
