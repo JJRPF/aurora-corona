@@ -108,7 +108,8 @@ static void stats_draw_win(struct win *w, uint64_t now) {
 	if (!stats_on || !subc || !w->used || w->kind != CW_KIND_TOPLEVEL || !w->surf || !w->configured) return;
 	struct stats_ov *ov = &stats_ovs[w - wins];
 	struct wstat *st = &wstats[w - wins];
-	int sc = w->sc > 0 ? w->sc : 1;
+	int gsc = w->sc > 0 ? w->sc : 1;
+	int sc = host_chrome_scale(w);
 	int cw = 0, ch = 0;
 	win_content_pts(w, &cw, &ch);
 	int tw = w->pend_w > 0 ? w->pend_w : to_host_pt(cw);
@@ -139,9 +140,9 @@ static void stats_draw_win(struct win *w, uint64_t now) {
 	int rbw = 0, rbh = 0;
 	int ring_ok = w->nc_live && w->nc_buf >= 0 && nc_buf_dims(w->nc_buf, &rbw, &rbh);
 	if (ring_ok)
-		snprintf(l1, sizeof l1, "no-copy  %dx%d@%d / %dx%d", tw, th, sc, rbw, rbh);
+		snprintf(l1, sizeof l1, "no-copy  %dx%d@%d / %dx%d", tw, th, gsc, rbw, rbh);
 	else
-		snprintf(l1, sizeof l1, "frames   %dx%d@%d", tw, th, sc);
+		snprintf(l1, sizeof l1, "frames   %dx%d@%d", tw, th, gsc);
 
 	if (w->nc_live && probe_on)
 		snprintf(l2, sizeof l2, "shows %5.1f/s  chg %5.1f/s", fps, chg_fps);

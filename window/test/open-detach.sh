@@ -124,7 +124,7 @@ case "$cmd" in
     vm=$1; shift
     echo "$vm" > "$TMP/vm.running"
     echo "special:corona" > "$TMP/reims.ws"
-    echo "reims_start:$vm:CORONA_STATS=${CORONA_STATS:-<unset>}" >> "$TMP/events.log"
+    echo "reims_start:$vm:CORONA_STATS=${CORONA_STATS:-<unset>}:HIDPI=${REIMS_VGPU_WINDOW_HIDPI:-<unset>}:BAR=${REIMS_VGPU_WINDOW_BAR:-<unset>}" >> "$TMP/events.log"
     sleep 300 </dev/null >/dev/null 2>&1 9>&- &
     echo $! > "$TMP/vm/qemu.pid"
     ;;
@@ -280,31 +280,59 @@ eval_display() {
     unset CORONA_DISPLAY CORONA_GUEST_ZOOM
     display_arg
     sz=$(reims_hide_size)
-    printf "dispspec=%s|zoom=%s|hide=%s\n" "$dispspec" "${CORONA_GUEST_ZOOM:-<unset>}" "$sz"
+    printf "dispspec=%s|zoom=%s|hidpi=%s|hide=%s\n" "$dispspec" "${CORONA_GUEST_ZOOM:-<unset>}" "$hidpi" "$sz"
   ' _ "$tmp/state" "$root" "$scale_arg" "$maxpx_arg"
 }
 
 echo "=== 1. CORONA_MAX_PX / maxpx math: 5K (5120x2880 @ scale 2) ==="
+r=$(eval_display 5120 2880 2.0 auto)
+echo "  5K default (auto): $r"
+check "5K auto: 2560x1470@1, zoom unset, hidpi=0, hide 2560 1470" '[ "$r" = "dispspec=2560x1470@1|zoom=<unset>|hidpi=0|hide=2560 1470" ]'
+
 r=$(eval_display 5120 2880 2.0 0)
-echo "  5K default (maxpx=0): $r"
-check "5K default: 2560x1470@2, zoom unset, hide 2560 1470" '[ "$r" = "dispspec=2560x1470@2|zoom=<unset>|hide=2560 1470" ]'
+echo "  5K explicit maxpx=0: $r"
+check "5K maxpx=0: 2560x1470@2, zoom unset, hidpi=1, hide 2560 1470" '[ "$r" = "dispspec=2560x1470@2|zoom=<unset>|hidpi=1|hide=2560 1470" ]'
 
 r=$(eval_display 5120 2880 2.0 3200)
 echo "  5K maxpx=3200: $r"
-check "5K maxpx=3200: 1600x930@2 (3200x1860 px), zoom=0.625000, hide=1600 930" '[ "$r" = "dispspec=1600x930@2|zoom=0.625000|hide=1600 930" ]'
+check "5K maxpx=3200: 1600x930@2 (3200x1860 px), zoom=0.625000, hidpi=1, hide=1600 930" '[ "$r" = "dispspec=1600x930@2|zoom=0.625000|hidpi=1|hide=1600 930" ]'
 
 r=$(eval_display 5120 2880 2.0 3840)
 echo "  5K maxpx=3840: $r"
-check "5K maxpx=3840: 1920x1110@2 (3840x2220 px), zoom=0.750000, hide=1920 1110" '[ "$r" = "dispspec=1920x1110@2|zoom=0.750000|hide=1920 1110" ]'
+check "5K maxpx=3840: 1920x1110@2 (3840x2220 px), zoom=0.750000, hidpi=1, hide=1920 1110" '[ "$r" = "dispspec=1920x1110@2|zoom=0.750000|hidpi=1|hide=1920 1110" ]'
 
-echo "=== 2. CORONA_MAX_PX / maxpx math: 4K fractional (3840x2160 @ scale 1.5) ==="
+r=$(eval_display 5120 2880 2.0 auto 1)
+echo "  5K explicit scale=1 (auto): $r"
+check "5K scale=1 auto: 2560x1470@1, zoom unset, hidpi=0, hide=2560 1470" '[ "$r" = "dispspec=2560x1470@1|zoom=<unset>|hidpi=0|hide=2560 1470" ]'
+
+r=$(eval_display 5120 2880 2.0 1920 1)
+echo "  5K explicit scale=1 maxpx=1920: $r"
+check "5K scale=1 maxpx=1920: 1920x1110@1, zoom=0.750000, hidpi=0, hide=1920 1110" '[ "$r" = "dispspec=1920x1110@1|zoom=0.750000|hidpi=0|hide=1920 1110" ]'
+
+r=$(eval_display 5120 2880 2.0 auto 2)
+echo "  5K explicit scale=2 (auto): $r"
+check "5K scale=2 auto: 1280x750@2, zoom=0.500000, hidpi=1, hide=1280 750" '[ "$r" = "dispspec=1280x750@2|zoom=0.500000|hidpi=1|hide=1280 750" ]'
+
+r=$(eval_display 5120 2880 2.0 0 2)
+echo "  5K explicit scale=2 maxpx=0: $r"
+check "5K scale=2 maxpx=0: 2560x1470@2, zoom unset, hidpi=1, hide=2560 1470" '[ "$r" = "dispspec=2560x1470@2|zoom=<unset>|hidpi=1|hide=2560 1470" ]'
+
+echo "=== 2. CORONA_MAX_PX / maxpx math: 4K (3840x2160 @ 1.5 and @ 2.0) ==="
+r=$(eval_display 3840 2160 1.5 auto)
+echo "  4K@1.5 default (auto): $r"
+check "4K@1.5 auto: 2560x1470@1, zoom unset, hidpi=0, hide 2560 1470" '[ "$r" = "dispspec=2560x1470@1|zoom=<unset>|hidpi=0|hide=2560 1470" ]'
+
+r=$(eval_display 3840 2160 2.0 auto)
+echo "  4K@2 default (auto): $r"
+check "4K@2 auto: 1920x1110@1, zoom unset, hidpi=0, hide 1920 1110" '[ "$r" = "dispspec=1920x1110@1|zoom=<unset>|hidpi=0|hide=1920 1110" ]'
+
 r=$(eval_display 3840 2160 1.5 0)
-echo "  4K@1.5 default (maxpx=0): $r"
-check "4K@1.5 default: 2560x1470@2, zoom unset, hide 2560 1470" '[ "$r" = "dispspec=2560x1470@2|zoom=<unset>|hide=2560 1470" ]'
+echo "  4K@1.5 maxpx=0: $r"
+check "4K@1.5 maxpx=0: 2560x1470@2, zoom unset, hidpi=1, hide 3413 1960 (k/s scaled)" '[ "$r" = "dispspec=2560x1470@2|zoom=<unset>|hidpi=1|hide=3413 1960" ]'
 
 r=$(eval_display 3840 2160 1.5 3200)
 echo "  4K@1.5 maxpx=3200: $r"
-check "4K@1.5 maxpx=3200: 1600x930@2, zoom=0.625000, hide=2133 1240 (scales cleanly for 1.5x)" '[ "$r" = "dispspec=1600x930@2|zoom=0.625000|hide=2133 1240" ]'
+check "4K@1.5 maxpx=3200: 1600x930@2, zoom=0.625000, hidpi=1, hide=2133 1240 (scales cleanly for 1.5x)" '[ "$r" = "dispspec=1600x930@2|zoom=0.625000|hidpi=1|hide=2133 1240" ]'
 check "4K@1.5 hide aspect ratio matches 1600/930 and backing px ~3200x1860" 'python3 -c "
 hw, hh = 2133, 1240
 gw, gh = 1600, 930
@@ -314,29 +342,45 @@ assert round(hw * 1.5) == 3200 and round(hh * 1.5) == 1860
 
 r=$(eval_display 3840 2160 1.5 3412)
 echo "  4K@1.5 maxpx=3412: $r"
-check "4K@1.5 maxpx=3412: 1706x990@2, zoom=0.666406, hide=2275 1320" '[ "$r" = "dispspec=1706x990@2|zoom=0.666406|hide=2275 1320" ]'
+check "4K@1.5 maxpx=3412: 1706x990@2, zoom=0.666406, hidpi=1, hide=2275 1320" '[ "$r" = "dispspec=1706x990@2|zoom=0.666406|hidpi=1|hide=2275 1320" ]'
 
 echo "=== 3. CORONA_MAX_PX / maxpx math: Laptop 3K (3024x1964 @ scale 2) & zoom clamp ==="
+r=$(eval_display 3024 1964 2.0 auto)
+echo "  3K@2 default (auto): $r"
+check "3K@2 auto: native Retina 1512x1012@2, zoom unset, hidpi=1, hide=1512 1012" '[ "$r" = "dispspec=1512x1012@2|zoom=<unset>|hidpi=1|hide=1512 1012" ]'
+
 r=$(eval_display 3024 1964 2.0 3200)
 echo "  3K@2 maxpx=3200: $r"
-check "3K@2 maxpx=3200: no cap (3024 <= 3200), 1512x1012@2, zoom unset, hide=1512 1012" '[ "$r" = "dispspec=1512x1012@2|zoom=<unset>|hide=1512 1012" ]'
+check "3K@2 maxpx=3200: no cap (3024 <= 3200), 1512x1012@2, zoom unset, hidpi=1, hide=1512 1012" '[ "$r" = "dispspec=1512x1012@2|zoom=<unset>|hidpi=1|hide=1512 1012" ]'
 
 r=$(eval_display 7680 4320 2.0 2000)
 echo "  8K@2 maxpx=2000 (clamp): $r"
-check "8K@2 maxpx=2000: zoom clamped to 0.400000, 1536x894@2, hide=1536 894" '[ "$r" = "dispspec=1536x894@2|zoom=0.400000|hide=1536 894" ]'
+check "8K@2 maxpx=2000: zoom clamped to 0.400000, 1536x894@2, hidpi=1, hide=1536 894" '[ "$r" = "dispspec=1536x894@2|zoom=0.400000|hidpi=1|hide=1536 894" ]'
 
-echo "=== 4. End-to-end --stats, maxpx=3200, and CORONA_STATS forwarding in corona open ==="
+echo "=== 4. End-to-end auto 1440p, --stats, maxpx=3200/0, HIDPI env & mismatch note in corona open ==="
 set_monitor 5120 2880 2.0
 rm -f "$tmp/win.env" "$tmp/last.agent.args"
-unset CORONA_STATS CORONA_MAX_PX CORONA_GUEST_ZOOM CORONA_DIRECT_TCP
+unset CORONA_STATS CORONA_MAX_PX CORONA_GUEST_ZOOM CORONA_DIRECT_TCP REIMS_VGPU_WINDOW_HIDPI REIMS_VGPU_WINDOW_BAR
 
+ev_before=$(wc -l < "$tmp/events.log")
 out=$("$CORONA" open Safari nocopy=fast 2>&1); rc=$?
-check "default open exited 0" '[ "$rc" = "0" ]'
-check "default open does NOT pass CORONA_STATS to corona-win" '! grep -q "^CORONA_STATS=" "$tmp/win.env"'
-check "default open does NOT pass CORONA_GUEST_ZOOM to corona-win" '! grep -q "^CORONA_GUEST_ZOOM=" "$tmp/win.env"'
-check "default open passes uncapped 2560x1470@2 to guest agent" 'grep -q "display=2560x1470@2" "$tmp/last.agent.args"'
-check "default open uses reverse tunnel (host=127.0.0.1)" 'grep -q "host=127.0.0.1" "$tmp/last.agent.args" && grep -q "^tunnel_start:" "$tmp/events.log"'
+check "5K default (auto) open exited 0" '[ "$rc" = "0" ]'
+check "5K default open does NOT pass CORONA_STATS to corona-win" '! grep -q "^CORONA_STATS=" "$tmp/win.env"'
+check "5K default open does NOT pass CORONA_GUEST_ZOOM to corona-win" '! grep -q "^CORONA_GUEST_ZOOM=" "$tmp/win.env"'
+check "5K default open passes 1440p 1x display=2560x1470@1 to guest agent" 'grep -q "display=2560x1470@1" "$tmp/last.agent.args"'
+check "5K default open starts VM with REIMS_VGPU_WINDOW_HIDPI=0 and BAR=1" 'tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "reims_start:macos-nocopy:CORONA_STATS=<unset>:HIDPI=0:BAR=1"'
+check "5K default open hides Reims at 2560 1470" 'tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "size=\"2560 1470\""'
+check "5K default open uses reverse tunnel (host=127.0.0.1)" 'grep -q "host=127.0.0.1" "$tmp/last.agent.args" && grep -q "^tunnel_start:" "$tmp/events.log"'
 
+# Running VM has HIDPI=0; explicitly requesting maxpx=0 (HIDPI=1) should print a stderr note without killing the VM
+rm -f "$tmp/win.env" "$tmp/last.agent.args"
+qpid_before=$(cat "$tmp/vm/qemu.pid")
+out=$("$CORONA" open Safari maxpx=0 nocopy=fast 2>&1); rc=$?
+check "open maxpx=0 on running HIDPI=0 VM exited 0 without killing VM" '[ "$rc" = "0" ] && [ "$(cat "$tmp/vm/qemu.pid")" = "$qpid_before" ]'
+check "open maxpx=0 printed HiDPI mismatch note telling user to run corona stop" 'echo "$out" | grep -q "REIMS_VGPU_WINDOW_HIDPI=0" && echo "$out" | grep -q "corona stop"'
+
+# Stop VM and start fresh with --stats maxpx=3200 -> HIDPI=1, zoom=0.625000
+"$CORONA" stop >/dev/null 2>&1
 rm -f "$tmp/win.env" "$tmp/last.agent.args"
 ev_before=$(wc -l < "$tmp/events.log")
 out=$("$CORONA" open Safari --stats maxpx=3200 nocopy=fast 2>&1); rc=$?
@@ -344,6 +388,7 @@ check "open --stats maxpx=3200 exited 0" '[ "$rc" = "0" ]'
 check "--stats forwards CORONA_STATS=1 to corona-win" 'grep -q "^CORONA_STATS=1$" "$tmp/win.env"'
 check "maxpx=3200 forwards CORONA_GUEST_ZOOM=0.625000 to corona-win" 'grep -q "^CORONA_GUEST_ZOOM=0.625000$" "$tmp/win.env"'
 check "maxpx=3200 passes capped display=1600x930@2 to guest agent" 'grep -q "display=1600x930@2" "$tmp/last.agent.args"'
+check "maxpx=3200 starts VM with REIMS_VGPU_WINDOW_HIDPI=1 and BAR=1" 'tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "reims_start:macos-nocopy:CORONA_STATS=1:HIDPI=1:BAR=1"'
 check "maxpx=3200 hides Reims at capped 1600 930" 'tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "size=\"1600 930\""'
 
 rm -f "$tmp/win.env" "$tmp/last.agent.args"
@@ -352,31 +397,62 @@ check "env CORONA_STATS=1 CORONA_MAX_PX=3200 open exited 0" '[ "$rc" = "0" ]'
 check "env CORONA_STATS=1 forwards CORONA_STATS=1 to corona-win" 'grep -q "^CORONA_STATS=1$" "$tmp/win.env"'
 check "env CORONA_MAX_PX=3200 forwards CORONA_GUEST_ZOOM=0.625000 to corona-win" 'grep -q "^CORONA_GUEST_ZOOM=0.625000$" "$tmp/win.env"'
 
-# Laptop 3K with maxpx=3200: ensure stale CORONA_GUEST_ZOOM is cleared and CORONA_STATS=0 is NOT forwarded
+# Laptop 3K with default auto (and maxpx=3200): ensure stale CORONA_GUEST_ZOOM is cleared and HIDPI=1
+"$CORONA" stop >/dev/null 2>&1
 set_monitor 3024 1964 2.0
 rm -f "$tmp/win.env" "$tmp/last.agent.args"
-out=$(CORONA_STATS=0 CORONA_GUEST_ZOOM=0.5 "$CORONA" open Safari maxpx=3200 nocopy=fast 2>&1); rc=$?
-check "3K maxpx=3200 open exited 0" '[ "$rc" = "0" ]'
+ev_before=$(wc -l < "$tmp/events.log")
+out=$(CORONA_STATS=0 CORONA_GUEST_ZOOM=0.5 "$CORONA" open Safari nocopy=fast 2>&1); rc=$?
+check "3K auto open exited 0" '[ "$rc" = "0" ]'
 check "CORONA_STATS=0 does NOT leak CORONA_STATS to corona-win" '! grep -q "^CORONA_STATS=" "$tmp/win.env"'
-check "3K maxpx=3200 unsets CORONA_GUEST_ZOOM in corona-win" '! grep -q "^CORONA_GUEST_ZOOM=" "$tmp/win.env"'
-check "3K maxpx=3200 passes uncapped display=1512x1012@2" 'grep -q "display=1512x1012@2" "$tmp/last.agent.args"'
+check "3K auto unsets CORONA_GUEST_ZOOM in corona-win" '! grep -q "^CORONA_GUEST_ZOOM=" "$tmp/win.env"'
+check "3K auto passes native Retina display=1512x1012@2" 'grep -q "display=1512x1012@2" "$tmp/last.agent.args"'
+check "3K auto starts VM with REIMS_VGPU_WINDOW_HIDPI=1 and BAR=1" 'tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "reims_start:macos-nocopy:.*:HIDPI=1:BAR=1"'
 
 # Invalid maxpx rejected cleanly
 out=$("$CORONA" open Safari maxpx=notanumber 2>&1); rc=$?
 check "invalid maxpx exits 2" '[ "$rc" = "2" ] && echo "$out" | grep -qi "maxpx"'
 
-echo "=== 5. --stats parsing & env forwarding in corona desktop ==="
+echo "=== 5. --stats, maxpx=auto/0, scale=1/2 & HIDPI forwarding in corona desktop ==="
+set_monitor 5120 2880 2.0
 "$CORONA" stop >/dev/null 2>&1
 ev_before=$(wc -l < "$tmp/events.log")
 out=$("$CORONA" desktop --stats nocopy=fast 2>&1); rc=$?
-check "corona desktop --stats exited 0" '[ "$rc" = "0" ]'
-check "corona desktop --stats exported CORONA_STATS=1" 'tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "reims_start:macos-nocopy:CORONA_STATS=1"'
+check "5K corona desktop --stats (auto) exited 0" '[ "$rc" = "0" ]'
+check "5K corona desktop --stats exported CORONA_STATS=1, HIDPI=0, BAR=1" 'tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "reims_start:macos-nocopy:CORONA_STATS=1:HIDPI=0:BAR=1"'
+
+# Running HIDPI=0 VM: explicit desktop maxpx=0 prints mismatch note without killing VM
+qpid_before=$(cat "$tmp/vm/qemu.pid")
+out=$("$CORONA" desktop maxpx=0 nocopy=fast 2>&1); rc=$?
+check "5K corona desktop maxpx=0 on running HIDPI=0 VM exited 0 without killing VM" '[ "$rc" = "0" ] && [ "$(cat "$tmp/vm/qemu.pid")" = "$qpid_before" ]'
+check "5K corona desktop maxpx=0 printed HiDPI mismatch note" 'echo "$out" | grep -q "REIMS_VGPU_WINDOW_HIDPI=0" && echo "$out" | grep -q "corona stop"'
+
+"$CORONA" stop >/dev/null 2>&1
+ev_before=$(wc -l < "$tmp/events.log")
+out=$("$CORONA" desktop maxpx=0 nocopy=fast 2>&1); rc=$?
+check "5K corona desktop maxpx=0 fresh start exited 0" '[ "$rc" = "0" ]'
+check "5K corona desktop maxpx=0 starts VM with HIDPI=1 and BAR=1" 'tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "reims_start:macos-nocopy:CORONA_STATS=<unset>:HIDPI=1:BAR=1"'
 
 "$CORONA" stop >/dev/null 2>&1
 ev_before=$(wc -l < "$tmp/events.log")
 out=$(CORONA_STATS=1 "$CORONA" desktop nocopy=fast 2>&1); rc=$?
 check "CORONA_STATS=1 corona desktop exited 0" '[ "$rc" = "0" ]'
-check "CORONA_STATS=1 corona desktop preserved CORONA_STATS=1" 'tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "reims_start:macos-nocopy:CORONA_STATS=1"'
+check "CORONA_STATS=1 corona desktop preserved CORONA_STATS=1, HIDPI=0, BAR=1" 'tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "reims_start:macos-nocopy:CORONA_STATS=1:HIDPI=0:BAR=1"'
+
+# 3K laptop desktop with explicit scale=1 forces HIDPI=0
+set_monitor 3024 1964 2.0
+"$CORONA" stop >/dev/null 2>&1
+ev_before=$(wc -l < "$tmp/events.log")
+out=$("$CORONA" desktop scale=1 nocopy=fast 2>&1); rc=$?
+check "3K corona desktop scale=1 exited 0 and passed HIDPI=0, BAR=1" '[ "$rc" = "0" ] && tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "reims_start:macos-nocopy:CORONA_STATS=<unset>:HIDPI=0:BAR=1"'
+
+"$CORONA" stop >/dev/null 2>&1
+ev_before=$(wc -l < "$tmp/events.log")
+out=$(REIMS_VGPU_WINDOW_BAR=0 "$CORONA" desktop nocopy=fast 2>&1); rc=$?
+check "REIMS_VGPU_WINDOW_BAR=0 override respected on desktop start" '[ "$rc" = "0" ] && tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "reims_start:macos-nocopy:CORONA_STATS=<unset>:HIDPI=1:BAR=0"'
+
+out=$("$CORONA" desktop maxpx=bad 2>&1); rc=$?
+check "corona desktop invalid maxpx exits 2" '[ "$rc" = "2" ] && echo "$out" | grep -qi "maxpx"'
 
 echo "=== 6. Opt-in CORONA_DIRECT_TCP=1 skips ssh -R tunnel and targets 10.0.2.2 ==="
 ev_before=$(wc -l < "$tmp/events.log")

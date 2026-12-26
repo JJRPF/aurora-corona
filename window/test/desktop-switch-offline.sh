@@ -354,7 +354,8 @@ check "nocopy=fast sets proven M2V/REIMS env defaults" '
   grep -qx "REIMS_RING_ASYNC_FENCE=1" "$tmp/vm_start.env" &&
   grep -qx "REIMS_RING_TILED_MOD=1" "$tmp/vm_start.env" &&
   grep -qx "REIMS_ANSWER_EARLY=late" "$tmp/vm_start.env" &&
-  grep -qx "REIMS_RING_SLOTS=8" "$tmp/vm_start.env"
+  grep -qx "REIMS_RING_SLOTS=8" "$tmp/vm_start.env" &&
+  grep -qx "REIMS_VGPU_WINDOW_HIDPI=0" "$tmp/vm_start.env"
 '
 check "nocopy=fast omits regressive/unproven M2V/REIMS flags" '
   ! grep -qE "^(M2V_SCOPED_RENDER_AREA|M2V_NO_IMPLICIT_SRGB_MUTABLE|M2V_LOCAL_READ_TRUST_CLEAR|REIMS_NO_SPLIT|M2V_DEFER_OWN_INPUTS)=" "$tmp/vm_start.env"
@@ -482,8 +483,13 @@ echo 0 > "$tmp/guest/dock_autohide"
 sleep 0.5
 st=$("$CORONA" status --json)
 check "desktop from stopped VM works and shows Reims window" '[ "$(echo "$st" | jget mode)" = "desktop" ] && [ -n "$(reims_ws)" ]'
+check "desktop from stopped VM passes REIMS_VGPU_WINDOW_HIDPI=0 on 1x headless monitor" 'grep -qx "REIMS_VGPU_WINDOW_HIDPI=0" "$tmp/vm_start.env"'
 check "desktop from stopped VM leaves Dock autohide untouched (0)" '[ "$(cat "$tmp/guest/dock_autohide")" = "0" ]'
 "$CORONA" stop >"$tmp/stop3.log" 2>&1
+"$CORONA" desktop scale=2 maxpx=0 >"$tmp/desk5b.log" 2>&1
+sleep 0.5
+check "desktop scale=2 maxpx=0 from stopped VM passes REIMS_VGPU_WINDOW_HIDPI=1" 'grep -qx "REIMS_VGPU_WINDOW_HIDPI=1" "$tmp/vm_start.env"'
+"$CORONA" stop >"$tmp/stop3b.log" 2>&1
 
 echo "=== 10. Foreground --fg mode: stays attached, warm switch from --fg, and Ctrl-C ==="
 python3 -c 'import os,signal,sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv(sys.argv[1], sys.argv[1:])' \

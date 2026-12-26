@@ -1,13 +1,13 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # corona: run a macOS app from the guest VM as tiles in the current Wayland session.
-#   corona open APP [--fg] [--stats] [maxpx=N] [--file GUESTPATH] [--clipboard] [fps=N]   start what is needed (VM, helper, tunnel, host client), open APP, show its windows as tiles;
+#   corona open APP [--fg] [--stats] [maxpx=N|auto] [--file GUESTPATH] [--clipboard] [fps=N]   start what is needed (VM, helper, tunnel, host client), open APP, show its windows as tiles;
 #                             detaches once APP is on screen (use --fg to stay attached until the last window is closed or Ctrl-C). New windows of APP become new tiles.
 #   corona open APP nocopy=on    the same, with the pixels of the macOS windows shown without a copy (GH-11, opt in, off by default): see window/README.md.
 #                             It runs the changed Reims (the VM "macos-nocopy", a copy of the macOS disk) instead of the installed one (the VM "macos"),
 #                             stops the other VM first (one macOS VM at a time), and keeps Reims' own window on a hidden workspace.
 #   corona open APP nocopy=fast  the same, on the speed2 build with M2V_NO_FEEDBACK_LOOP=1, M2V_SUBMIT_DEEP=1, M2V_LOCAL_READ=1, REIMS_RING_ASYNC_FENCE=1, REIMS_RING_TILED_MOD=1, REIMS_ANSWER_EARLY=late, REIMS_RING_SLOTS=8 and sckidle=stop.
-#   corona desktop [--fullscreen] [--stats] [nocopy=fast|on|off]   show the full macOS desktop in Reims' window (Hyprland), sharing the VM.
+#   corona desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2] [nocopy=fast|on|off]   show the full macOS desktop in Reims' window (Hyprland), sharing the VM.
 #   corona status [--json] | corona stop     (stop = shut the VM down cleanly from any state)
 # The helper lives at /private/tmp/winstream because the Screen Recording and Accessibility grants of the test VM are for that path.
 # --clipboard shares plain text both ways between the Linux and the macOS clipboard (off unless asked for; the text is never logged).
@@ -32,7 +32,7 @@ reims_env() { XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:p
 guest_up() { G ssh true 2>/dev/null; }
 # shut a VM down cleanly (guest first, then reims-ctl); $1 = VM name, $2 = its ssh port
 stop_vm() { say "stopping the VM $1 (one macOS VM at a time)"; CORONA_SSH_PORT=$2 "$GS" ssh "sudo -S shutdown -h now" < "$PWF" >/dev/null 2>&1; for i in $(seq 25); do vm_running "$1" || break; sleep 1; done; reims_env stop "$1"; }
-FAST_QEMU=$HOME/.local/share/corona-reims-fps-out/qemu/20261225-174542-speed2-a392a3093/bin/qemu-system-aarch64
+FAST_QEMU=$HOME/.local/share/corona-reims-fps-out/qemu/20261225-201727-speed2-hidpi-bar-29259cd19/bin/qemu-system-aarch64
 nocopy_qemu() {
   if [ "${fast:-0}" = 1 ]; then
     q=${CORONA_NOCOPY_QEMU:-$FAST_QEMU}
@@ -57,6 +57,8 @@ ensure_vm() {
         WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY \
         REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} \
         REIMS_VGPU_WINDOW_EXPORT=$NCSOCK \
+        REIMS_VGPU_WINDOW_HIDPI=${REIMS_VGPU_WINDOW_HIDPI:-${hidpi:-1}} \
+        REIMS_VGPU_WINDOW_BAR=${REIMS_VGPU_WINDOW_BAR:-1} \
         REIMS_CTL_QEMU=$q \
         M2V_NO_FEEDBACK_LOOP=${M2V_NO_FEEDBACK_LOOP:-1} \
         M2V_SUBMIT_DEEP=${M2V_SUBMIT_DEEP:-1} \
@@ -67,7 +69,7 @@ ensure_vm() {
         REIMS_RING_SLOTS=${REIMS_RING_SLOTS:-8} \
         reims_env start "$VM" >/dev/null 9>&- || exit 1; started_vm=1
       else
-        WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} REIMS_VGPU_WINDOW_EXPORT=$NCSOCK REIMS_CTL_QEMU=$q reims_env start "$VM" >/dev/null 9>&- || exit 1; started_vm=1
+        WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} REIMS_VGPU_WINDOW_EXPORT=$NCSOCK REIMS_VGPU_WINDOW_HIDPI=${REIMS_VGPU_WINDOW_HIDPI:-${hidpi:-1}} REIMS_VGPU_WINDOW_BAR=${REIMS_VGPU_WINDOW_BAR:-1} REIMS_CTL_QEMU=$q reims_env start "$VM" >/dev/null 9>&- || exit 1; started_vm=1
       fi
     elif [ "${desktop_window:-0}" = 1 ]; then
       hide_reims
@@ -117,35 +119,9 @@ PL
 launchctl bootstrap gui/\$(id -u) \$P; fi"
 }
 
-# display_arg: the guest display follows the host screen: its mode gets the focused monitor's size in points at the monitor's scale
-# (2 on a scale-2 laptop screen, so the tiles are sharp). scale=1|2 overrides the scale; with no hyprctl the guest display is left alone.
-# When CORONA_MAX_PX > 0 and native Retina width (host_pts_w * scale_k) exceeds CORONA_MAX_PX, compute a uniform zoom z in [0.4, 1.0],
-# cap dispspec to round(host_pts_w * z) x (round(host_pts_h * z) + 30) @ scale_k, and export CORONA_GUEST_ZOOM.
+# display_arg: delegates to resolve_display_scaling in corona-mode.sh (shared with corona desktop).
 display_arg() {
-  dispspec=; guest_zoom=; local j res
-  j=$(hyprctl monitors -j 2>/dev/null) || j=
-  if [ -n "$j" ]; then
-    [ -n "$CORONA_DISPLAY" ] && { dispspec=$CORONA_DISPLAY; return; }      # WxH@K points and scale, to try another guest size
-    res=$(printf '%s' "$j" | python3 -c '
-import json, sys, math
-ms = [x for x in json.load(sys.stdin) if x.get("width", 0) > 0 and x.get("height", 0) > 0 and not x.get("disabled")]      # a monitor with no size (a placeholder) is no screen
-m = next((x for x in ms if x.get("focused")), ms[0] if ms else None)
-if m:
-    s = float(m["scale"]); o = sys.argv[1]; k = int(o) if o else max(1, int(math.ceil(s - 1e-6)))
-    pts_w = m["width"] / s; pts_h = m["height"] / s
-    max_px = int(sys.argv[2]) if sys.argv[2].isdigit() else 0
-    native_px_w = pts_w * k
-    if max_px > 0 and native_px_w > max_px:
-        z = max(0.4, min(1.0, max_px / native_px_w))
-        print("%dx%d@%d %.6f" % (round(pts_w * z), round(pts_h * z) + 30, k, z))
-    else:
-        print("%dx%d@%d" % (round(pts_w), round(pts_h) + 30, k))      # +30: the guest menu bar takes the top 30 points, so a window as tall as the tile fits' "${scale:-}" "${maxpx:-${CORONA_MAX_PX:-0}}" 2>/dev/null)
-    read -r dispspec guest_zoom <<< "$res"
-    if [ -n "$guest_zoom" ]; then export CORONA_GUEST_ZOOM="$guest_zoom"
-    else unset CORONA_GUEST_ZOOM; fi
-  else
-    unset CORONA_GUEST_ZOOM
-  fi
+  resolve_display_scaling
 }
 # Close all inherited FDs above stderr in a detached child so subshells/SSH/flock never hang waiting on pipes or locks.
 close_extra_fds() {
@@ -220,19 +196,18 @@ cmd_watch() {
 }
 
 cmd_open() {
-  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--fg] [--stats] [maxpx=N] [--clipboard] [fps=N] [scale=1|2] [bar=auto|always|off]"; exit 2; }
+  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--fg] [--stats] [maxpx=N|auto] [--clipboard] [fps=N] [scale=1|2] [bar=auto|always|off]"; exit 2; }
   [ -n "$WAYLAND_DISPLAY" ] || { say "no WAYLAND_DISPLAY: run it inside the Wayland session whose tiles you want"; exit 1; }
   win_pid=; tun_pid=; agent_started=0; done_clean=0; switched=0; own_session=0; poll_tmp=
   trap 'switched=1; say "switched to another command"; session_cleanup; exit 0' USR1
   trap 'session_cleanup; exit 130' INT TERM; trap session_cleanup EXIT
-  fps=60; clip=0; fg=0; stats=0; file=; scale=; maxpx=${CORONA_MAX_PX:-0}; nocopy=0; fast=0; nocopy_set=0; bar=${CORONA_BAR:-auto}
+  fps=60; clip=0; fg=0; stats=0; file=; scale=; maxpx=${CORONA_MAX_PX:-auto}; maxpx_explicit=0; scale_explicit=0; nocopy=0; fast=0; nocopy_set=0; bar=${CORONA_BAR:-auto}
   direct_tcp=0
   case "${CORONA_STATS:-0}" in 1|true|on|yes) stats=1;; esac
   case "${CORONA_DIRECT_TCP:-0}" in 1|true|on|yes) direct_tcp=1;; esac
-  while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;; nocopy=fast) nocopy=1; fast=1; nocopy_set=1;; nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;; nocopy=*) say "nocopy must be on, fast or off"; exit 2;; fps=*) fps=${1#fps=};; --fg|--foreground) fg=1;; --stats) stats=1;; maxpx=*) maxpx=${1#maxpx=};; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1;; scale=*) scale=${1#scale=};; bar=*) bar=${1#bar=};; esac; shift; done
+  while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;; nocopy=fast) nocopy=1; fast=1; nocopy_set=1;; nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;; nocopy=*) say "nocopy must be on, fast or off"; exit 2;; fps=*) fps=${1#fps=};; --fg|--foreground) fg=1;; --stats) stats=1;; maxpx=*) maxpx=${1#maxpx=}; maxpx_explicit=1;; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1; scale_explicit=1;; scale=*) scale=${1#scale=}; scale_explicit=1;; bar=*) bar=${1#bar=};; esac; shift; done
   case $bar in auto|always|off) ;; *) say "bar must be auto, always or off"; exit 1;; esac
-  case $scale in ""|1|2|3) ;; *) say "scale must be 1 or 2"; exit 1;; esac
-  case "$maxpx" in ""|*[!0-9]*) say "maxpx must be a non-negative integer"; exit 2;; esac
+  validate_display_opts
   export CORONA_MAX_PX="$maxpx"
   [ "$stats" = 1 ] && export CORONA_STATS=1
   display_arg
@@ -251,6 +226,7 @@ cmd_open() {
     VM=macos; export CORONA_SSH_PORT=2222; QMP=${CORONA_QMP:-$HOME/.local/share/reims-ctl/vms/macos/qmp.sock}
     speed=copy
   fi
+  check_running_hidpi_mismatch
   stop_session
   echo $$ > "$S/open.pid"; own_session=1
   reims_moved=0; desktop_window=0
@@ -450,5 +426,5 @@ case $1 in
   desktop) shift; cmd_desktop "$@";;
   status) shift; cmd_status "$@";;
   stop) cmd_stop;;
-  *) echo "usage: corona open APP [--fg] [--stats] [maxpx=N] [fps=N] [nocopy=on|fast|off] | desktop [--fullscreen] [--stats] [nocopy=fast|on|off] | status [--json] | stop"; exit 2;;
+  *) echo "usage: corona open APP [--fg] [--stats] [maxpx=N|auto] [fps=N] [nocopy=on|fast|off] | desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2] [nocopy=fast|on|off] | status [--json] | stop"; exit 2;;
 esac

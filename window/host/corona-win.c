@@ -86,6 +86,12 @@ static void use(struct win *w) { cur_ci = w->ci; }
 static struct win *find(uint32_t id) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].id == id && wins[i].ci == cur_ci) return &wins[i]; return NULL; }   /* ids are per guest connection */
 static struct win *by_surface(struct wl_surface *s) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].surf == s) return &wins[i]; return NULL; }
 static int probe_on, stats_on;         /* CORONA_PROBE=1: time from an input event to the first picture that differs from the one before; CORONA_STATS=1/--stats/F9: live overlay */
+static int out_px_h, out_scale = 1;
+static int host_chrome_scale(struct win *w) {
+	int s = (w && w->sc > 0) ? w->sc : 1;
+	if (out_scale > s) s = out_scale;
+	return s > 0 ? s : 1;
+}
 static void nc_arm(struct win *w);
 static int nc_buf_dims(int buf, int *bw, int *bh);
 static void nc_dmg_sync(struct win *w);
@@ -295,12 +301,15 @@ static void pop_repos(void *d, struct xdg_popup *p, uint32_t t) { (void)d; (void
 static const struct xdg_popup_listener pop_l = { pop_configure, pop_done, pop_repos };
 
 /* ---- seat ---- */
+static uint32_t btn_serial; static int last_py;      /* pointer height in the tile, in points */
 static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
 	(void)d; (void)p; last_serial = s;
 	int mp = menu_of_surface(sf); if (mp >= 0) { ptr_win = NULL; bar_ptr = NULL; menu_ptr_enter(mp, wl_fixed_to_int(x), wl_fixed_to_int(y)); return; }
 	struct win *bw = win_of_bar_surface(sf); if (bw) { ptr_win = NULL; bar_ptr = bar_of(bw); bar_motion(bar_ptr, wl_fixed_to_int(x)); return; }
 	ptr_win = by_surface(sf); if (!ptr_win) return; use(ptr_win);
 	int ix = wl_fixed_to_int(x), iy = wl_fixed_to_int(y);
+	last_py = iy;
+	bar_main_motion(ptr_win, ix, iy);
 	int32_t gx = ix, gy = iy; host_to_guest(ptr_win, ix, iy, &gx, &gy);
 	struct cw_pointer m = { ptr_win->id, CW_PTR_ENTER, gx, gy, 0, 0, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m);
 }
@@ -311,7 +320,6 @@ static void p_leave(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface
 	struct win *w = by_surface(sf); if (!w) return; bar_pointer_gone(w); use(w);
 	struct cw_pointer m = { w->id, CW_PTR_LEAVE, 0, 0, 0, 0, 0, 0, 0, now_ns() }; send_msg(CW_POINTER, &m, sizeof m); if (ptr_win == w) ptr_win = NULL;
 }
-static uint32_t btn_serial; static int last_py;      /* pointer height in the tile, in points */
 static void p_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
 	(void)d; (void)p; (void)t;
 	if (m_ptr_pop >= 0) { menu_ptr_motion(wl_fixed_to_int(x), wl_fixed_to_int(y)); return; }
@@ -454,7 +462,6 @@ static void dd_selection(void *d, struct wl_data_device *dd, struct wl_data_offe
 	close(fds[0]); free(om); wl_data_offer_destroy(o);
 }
 static const struct wl_data_device_listener dd_l = { dd_data_offer, dd_enter, dd_leave, dd_motion, dd_drop, dd_selection };
-static int out_px_h, out_scale = 1;
 static void out_geom(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sub, const char *mk, const char *md, int32_t tr) { (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sub; (void)mk; (void)md; (void)tr; }
 static void out_mode(void *d, struct wl_output *o, uint32_t fl, int32_t w, int32_t h, int32_t r) { (void)d; (void)o; (void)w; (void)r; if (fl & WL_OUTPUT_MODE_CURRENT) { out_px_h = h; m_out_h = out_px_h / (out_scale > 0 ? out_scale : 1); } }
 static void out_done(void *d, struct wl_output *o) { (void)d; (void)o; }
@@ -717,7 +724,7 @@ int main(int argc, char **argv) {
 		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
 		wl_display_flush(dpy);
 		int ncp = nc_pending();
-		int tmo = ncp == 2 ? 2 : cfg_pending() ? 20 : (bar_pending() || menu_pending()) ? 40 : ncp ? 50 : stats_pending() ? 250 : 500;
+		int tmo = ncp == 2 ? 2 : cfg_pending() ? 20 : (bar_pending() || menu_pending()) ? 25 : ncp ? 50 : stats_pending() ? 250 : 500;
 		int r = poll(p, 5 + NCONN, tmo);
 		if (r > 0 && (p[0].revents & POLLIN)) wl_display_read_events(dpy); else wl_display_cancel_read(dpy);
 		wl_display_dispatch_pending(dpy);

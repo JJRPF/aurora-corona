@@ -137,9 +137,34 @@ kill $cpid 2>/dev/null; wait $cpid 2>/dev/null
 echo "== 6 CORONA_STATS=1 env var enables overlay without --stats flag"
 : > "$out/corona-win-env.log"
 CORONA_STATS=1 "$host/corona-win" $((PORT + 1)) 2>>"$out/corona-win-env.log" & cpid2=$!; pids="$pids $cpid2"; sleep 0.5
-"$host/fake-guest" port=$((PORT + 1)) secs=5 n=1 fps=15 2>"$out/fake-guest-env.log" & g2=$!; pids="$pids $g2"; sleep 2.0
+"$host/fake-guest" port=$((PORT + 1)) secs=15 n=2 fps=15 menus=host 2>"$out/fake-guest-env.log" & g2=$!; pids="$pids $g2"; sleep 2.0
 check "CORONA_STATS=1 logged stats overlay ON" 'grep -q "stats overlay ON" "$out/corona-win-env.log"'
 check "corona-win alive with CORONA_STATS=1" 'kill -0 "$cpid2"'
+
+echo "== 7 Top-edge bar reveal: p_enter at y=6 without follow-up motion + horizontal drift in y<8"
+read S1X S1Y S1W S1H S2X S2Y S2W S2H <<< "$(hyprctl clients -j | python3 -c "import json,sys;ws=sorted(json.load(sys.stdin),key=lambda w:(w['at'][0],w['at'][1]));print(ws[0]['at'][0],ws[0]['at'][1],ws[0]['size'][0],ws[0]['size'][1],ws[1]['at'][0],ws[1]['at'][1],ws[1]['size'][0],ws[1]['size'][1])")"
+# 7a) Wide strip (y=5..7) + horizontal drift (+45pt) on tile 1: must reveal within ~240ms without resetting dwell
+"$host/inject" move $((S1X + S1W / 2)) $((S1Y + S1H / 2))
+sleep 0.7
+bars_b0=$(grep -c "bar of id=1 shown" "$out/corona-win-env.log" || true)
+"$host/inject" move $((S1X + 120)) $((S1Y + 6))
+sleep 0.04
+"$host/inject" move $((S1X + 145)) $((S1Y + 5))
+sleep 0.04
+"$host/inject" move $((S1X + 165)) $((S1Y + 7))
+sleep 0.16
+bars_b1=$(grep -c "bar of id=1 shown" "$out/corona-win-env.log" || true)
+check "bar reveals within ~240ms on y=5..7 with horizontal drift (+45pt)" '[ "$bars_b1" -gt "$bars_b0" ]'
+
+# 7b) Single jump from tile 1 center straight onto tile 2 top edge (y=6) with ZERO follow-up motion -> exercises p_enter path!
+"$host/inject" move $((S1X + S1W / 2)) $((S1Y + S1H / 2))
+sleep 0.75
+bars_b2=$(grep -c "bar of id=2 shown" "$out/corona-win-env.log" || true)
+"$host/inject" move $((S2X + 100)) $((S2Y + 6))
+sleep 0.25
+bars_b3=$(grep -c "bar of id=2 shown" "$out/corona-win-env.log" || true)
+check "bar reveals on single p_enter at y=6 without follow-up motion" '[ "$bars_b3" -gt "$bars_b2" ]'
+
 kill $g2 2>/dev/null; wait $g2 2>/dev/null
 kill $cpid2 2>/dev/null; wait $cpid2 2>/dev/null
 

@@ -10,13 +10,13 @@
 #include <wayland-client.h>
 
 #define BAR_H 30            /* points */
-#define BAR_REST_NS 250000000ull
+#define BAR_REST_NS 100000000ull
 #define BAR_HIDE_NS 500000000ull
 enum { BAR_AUTO, BAR_ALWAYS, BAR_OFF };
 static int bar_mode = BAR_AUTO; static struct wl_subcompositor *subc;
 static struct { double bg[3], fg[3], accent[3]; char font[64]; } theme = { {0.08, 0.09, 0.15}, {0.9, 0.89, 0.93}, {0.95, 0.45, 0.35}, "monospace" };
 static int theme_ifd = -1;
-struct bar { struct wl_surface *s; struct wl_subsurface *sub; int vis, hover, w_pts; uint64_t rest_ns, leave_ns, hold_ns; int nm; char menus[1024]; int mx0[24], mx1[24], rest_x, px; uint64_t ign_ns; int bx[3]; struct win *owner; };
+struct bar { struct wl_surface *s; struct wl_subsurface *sub; int vis, hover, w_pts; uint64_t rest_ns, leave_ns, hold_ns; int nm; char menus[1024]; int mx0[24], mx1[24], px; uint64_t ign_ns; int bx[3]; struct win *owner; };
 static void bar_motion(struct bar *b, int x);
 static int menu_is_open(struct win *w);
 static int menu_active_index(struct win *w);
@@ -80,7 +80,7 @@ static void bar_release(void *d, struct wl_buffer *b) { (void)d; wl_buffer_destr
 static const struct wl_buffer_listener bar_buf_l = { bar_release };
 static void bar_draw(struct win *w) {
 	struct bar *b = bar_of(w); if (!b->vis || w->kind != CW_KIND_TOPLEVEL || !w->surf || !subc) return;
-	int sc = w->sc > 0 ? w->sc : 1, cw = 0, ch = 0; win_content_pts(w, &cw, &ch);
+	int sc = host_chrome_scale(w), cw = 0, ch = 0; win_content_pts(w, &cw, &ch);
 	int tw = w->pend_w > 0 ? w->pend_w : to_host_pt(cw); if (tw < 120) return;
 	if (!b->s) { b->s = wl_compositor_create_surface(comp); b->sub = wl_subcompositor_get_subsurface(subc, b->s, w->surf); wl_subsurface_set_position(b->sub, 0, 0); wl_subsurface_set_desync(b->sub); b->owner = w; }
 	b->w_pts = tw; int pw = tw * sc, ph = BAR_H * sc, stride = pw * 4; size_t size = (size_t)stride * (size_t)ph;
@@ -139,7 +139,7 @@ static void bar_main_motion(struct win *w, int x, int y) {
 	struct bar *b = bar_of(w);
 	if (b->vis && menu_is_open(w) && y >= 0 && y < BAR_H) { bar_motion(b, x); return; }
 	if (bar_mode != BAR_AUTO) return;
-	if (y < 3 && !b->vis) { if (!b->rest_ns || x - b->rest_x > 8 || b->rest_x - x > 8) { b->rest_ns = now_ns(); b->rest_x = x; } } else b->rest_ns = 0;
+	if (y >= 0 && y < 8 && !b->vis) { if (!b->rest_ns) b->rest_ns = now_ns(); } else b->rest_ns = 0;
 	if (b->vis) { if (y > BAR_H + 6) { if (!b->leave_ns) b->leave_ns = now_ns(); } else b->leave_ns = 0; }
 }
 static void bar_pointer_gone(struct win *w) { struct bar *b = bar_of(w); b->rest_ns = 0; if (b->hover) { b->hover = 0; if (b->vis) bar_draw(w); } if (b->vis && !b->leave_ns) b->leave_ns = now_ns(); }

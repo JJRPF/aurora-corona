@@ -417,7 +417,7 @@ static int menu_open_level(int depth, int parent_item, int ax, int ay, int aw, i
 	if (p->nitems <= 0) return 0;
 
 	p->active = 1;
-	p->sc = m_win->sc > 0 ? m_win->sc : 1;
+	p->sc = host_chrome_scale(m_win);
 	p->s = wl_compositor_create_surface(comp);
 	p->xs = xdg_wm_base_get_xdg_surface(wm, p->s);
 	xdg_surface_add_listener(p->xs, &mxs_l, p);

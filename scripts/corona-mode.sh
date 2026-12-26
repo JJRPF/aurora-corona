@@ -152,39 +152,139 @@ hypr_has_lua() {
   hyprctl eval 'return 1' >/dev/null 2>&1
 }
 
-reims_hide_size() {
+# Shared display/scaling resolver for both `corona open` and `corona desktop`.
+# Prints: dispspec zoom_or_dash hidpi hide_w hide_h (or empty if no monitor).
+_display_scaling_plan() {
   hyprctl monitors -j 2>/dev/null | python3 -c '
 import json, math, sys
-ms = [m for m in json.load(sys.stdin) if m.get("width", 0) > 0 and m.get("disabled") is not True]
+ms = [m for m in json.load(sys.stdin) if m.get("width", 0) > 0 and m.get("height", 0) > 0 and m.get("disabled") is not True]
 m = next((x for x in ms if x.get("focused")), ms[0] if ms else None)
 if not m:
     sys.exit(0)
 s = float(m["scale"])
-o = sys.argv[1]
-k = int(o) if o else max(1, int(math.ceil(s - 1e-6)))
 pts_w = m["width"] / s
 pts_h = m["height"] / s
+scale_arg = sys.argv[1].strip()
+raw_maxpx = sys.argv[2].strip()
+zoom_override = sys.argv[3].strip() if len(sys.argv) > 3 else ""
+
+k_auto = max(1, int(math.ceil(s - 1e-6)))
+native_px_w_auto = pts_w * k_auto
+if raw_maxpx == "0":
+    eff_maxpx = 0
+elif raw_maxpx in ("", "auto"):
+    eff_maxpx = 2560 if native_px_w_auto > 3200 else 0
+else:
+    eff_maxpx = int(raw_maxpx)
+
 z = None
-if sys.argv[2]:
+if scale_arg:
+    k = int(scale_arg)
+    hidpi = 1 if k > 1 else 0
+    if k == 1:
+        if eff_maxpx > 0 and pts_w > eff_maxpx:
+            z = max(0.4, min(1.0, eff_maxpx / pts_w))
+    else:
+        if eff_maxpx > 0 and pts_w * k > eff_maxpx:
+            z = max(0.4, min(1.0, eff_maxpx / (pts_w * k)))
+else:
+    k = k_auto
+    native_px_w = pts_w * k
+    if k > 1 and eff_maxpx > 0 and native_px_w > eff_maxpx:
+        if pts_w >= 1800 and pts_w <= eff_maxpx and (eff_maxpx <= 2560 or eff_maxpx < pts_w * 1.15):
+            k = 1
+            hidpi = 0
+        else:
+            hidpi = 1
+            z = max(0.4, min(1.0, eff_maxpx / native_px_w))
+    else:
+        hidpi = 1 if k > 1 else 0
+        if k == 1 and eff_maxpx > 0 and pts_w > eff_maxpx:
+            z = max(0.4, min(1.0, eff_maxpx / pts_w))
+
+if z is None and zoom_override:
     try:
-        zv = float(sys.argv[2])
+        zv = float(zoom_override)
         if 0.0 < zv < 1.0:
             z = zv
     except ValueError:
         pass
-if z is None and sys.argv[3].isdigit() and int(sys.argv[3]) > 0:
-    max_px = int(sys.argv[3])
-    native_px_w = pts_w * k
-    if native_px_w > max_px:
-        z = max(0.4, min(1.0, max_px / native_px_w))
+
 if z is not None:
     gw = round(pts_w * z)
     gh = round(pts_h * z) + 30
-    # Scale by k/s so fractional host scales (e.g. 1.5 -> k=2) give Reims gw*k x gh*k backing pixels.
-    print("%d %d" % (round(gw * k / s), round(gh * k / s)))
+    zoom_str = "%.6f" % z
 else:
-    print("%d %d" % (round(pts_w), round(pts_h) + 30))
-' "${scale:-}" "${CORONA_GUEST_ZOOM:-}" "${CORONA_MAX_PX:-0}" 2>/dev/null
+    gw = round(pts_w)
+    gh = round(pts_h) + 30
+    zoom_str = "-"
+
+dispspec = "%dx%d@%d" % (gw, gh, k)
+if hidpi == 0:
+    hw, hh = gw, gh
+else:
+    if z is not None or abs(k - s) > 1e-6:
+        hw, hh = round(gw * k / s), round(gh * k / s)
+    else:
+        hw, hh = gw, gh
+print("%s %s %d %d %d" % (dispspec, zoom_str, hidpi, hw, hh))
+' "${1:-}" "${2:-auto}" "${3:-}" 2>/dev/null
+}
+
+validate_display_opts() {
+  case "${scale:-}" in ""|1|2|3) ;; *) say "scale must be 1 or 2"; exit 1;; esac
+  case "${maxpx:-auto}" in
+    auto) ;;
+    ""|*[!0-9]*) say "maxpx must be auto or a non-negative integer"; exit 2;;
+  esac
+}
+
+resolve_display_scaling() {
+  dispspec=; guest_zoom=; hidpi=1
+  if [ -n "${CORONA_DISPLAY:-}" ]; then
+    dispspec=$CORONA_DISPLAY
+    case "$dispspec" in *@1) hidpi=0;; *) hidpi=1;; esac
+    unset CORONA_GUEST_ZOOM
+    return 0
+  fi
+  local plan z _hw _hh
+  plan=$(_display_scaling_plan "${scale:-}" "${maxpx:-${CORONA_MAX_PX:-auto}}")
+  if [ -n "$plan" ]; then
+    read -r dispspec z hidpi _hw _hh <<< "$plan"
+    if [ -n "$z" ] && [ "$z" != "-" ]; then
+      guest_zoom=$z
+      export CORONA_GUEST_ZOOM="$guest_zoom"
+    else
+      guest_zoom=
+      unset CORONA_GUEST_ZOOM
+    fi
+  else
+    unset CORONA_GUEST_ZOOM
+  fi
+}
+
+check_running_hidpi_mismatch() {
+  [ "${VM:-}" = "$NCVM" ] || return 0
+  [ "${maxpx_explicit:-0}" = 1 ] || [ "${scale_explicit:-0}" = 1 ] || return 0
+  vm_running "$NCVM" || return 0
+  local qp cur_raw cur_hidpi want_raw want_hidpi
+  qp=$(vm_qemu_pid "$NCVM")
+  [ -n "$qp" ] && [ -r "/proc/$qp/environ" ] || return 0
+  cur_raw=$(tr '\0' '\n' < "/proc/$qp/environ" 2>/dev/null | awk -F= '$1=="REIMS_VGPU_WINDOW_HIDPI"{print $2; exit}')
+  case "${cur_raw,,}" in 0|false|off|no) cur_hidpi=0;; *) cur_hidpi=1;; esac
+  want_raw=${REIMS_VGPU_WINDOW_HIDPI:-${hidpi:-1}}
+  case "${want_raw,,}" in 0|false|off|no) want_hidpi=0;; *) want_hidpi=1;; esac
+  if [ "$cur_hidpi" != "$want_hidpi" ]; then
+    say "note: VM $NCVM is already running with REIMS_VGPU_WINDOW_HIDPI=$cur_hidpi (requested $want_hidpi); run 'corona stop' first to switch HiDPI mode"
+  fi
+}
+
+reims_hide_size() {
+  local plan _ds _z _hi hw hh
+  plan=$(_display_scaling_plan "${scale:-}" "${maxpx:-${CORONA_MAX_PX:-auto}}" "${CORONA_GUEST_ZOOM:-}")
+  [ -n "$plan" ] || return 0
+  read -r _ds _z _hi hw hh <<< "$plan"
+  printf '%s %s\n' "$hw" "$hh"
 }
 
 # Prints: address<TAB>workspace_name<TAB>floating<TAB>w<TAB>h<TAB>fullscreen (or empty if none)
@@ -437,26 +537,33 @@ stop_session() {
 # ---- corona desktop ----
 cmd_desktop() {
   local fs=0 nocopy=0 fast=0 nocopy_set=0 stats=0 cur_vm speed
+  local scale="" maxpx="${CORONA_MAX_PX:-auto}" maxpx_explicit=0 scale_explicit=0
   case "${CORONA_STATS:-0}" in 1|true|on|yes) stats=1;; esac
   while [ $# -gt 0 ]; do
     case $1 in
       --fullscreen|fullscreen=on|fullscreen=1|fullscreen) fs=1;;
       fullscreen=off|fullscreen=0) fs=0;;
       --stats) stats=1;;
+      maxpx=*) maxpx=${1#maxpx=}; maxpx_explicit=1;;
+      --scale) shift; scale=$1; scale_explicit=1;;
+      scale=*) scale=${1#scale=}; scale_explicit=1;;
       nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;;
       nocopy=fast) nocopy=1; fast=1; nocopy_set=1;;
       nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;;
-      -h|--help) echo "usage: corona desktop [--fullscreen] [--stats] [nocopy=fast|on|off]"; exit 0;;
-      *) say "unknown option for desktop: $1"; echo "usage: corona desktop [--fullscreen] [--stats] [nocopy=fast|on|off]" >&2; exit 2;;
+      -h|--help) echo "usage: corona desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2] [nocopy=fast|on|off]"; exit 0;;
+      *) say "unknown option for desktop: $1"; echo "usage: corona desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2] [nocopy=fast|on|off]" >&2; exit 2;;
     esac
     shift
   done
+  validate_display_opts
+  export CORONA_MAX_PX="$maxpx"
   [ "$stats" = 1 ] && export CORONA_STATS=1
   [ -n "$WAYLAND_DISPLAY" ] || { say "no WAYLAND_DISPLAY: run corona desktop inside your Wayland session"; exit 1; }
   if ! is_hyprland; then
     say "corona desktop needs Hyprland to move Reims' window between the hidden workspace and the current workspace (and to set full screen). This session is not Hyprland, so corona cannot switch to the desktop automatically."
     exit 1
   fi
+  resolve_display_scaling
   lock_acquire
   trap 'lock_release' EXIT INT TERM
   cur_vm=$(active_vm)
@@ -485,6 +592,7 @@ cmd_desktop() {
     QMP=${CORONA_QMP:-$HOME/.local/share/reims-ctl/vms/macos/qmp.sock}
     speed=copy
   fi
+  check_running_hidpi_mismatch
   stop_session
   started_vm=0; logged_in=0; desktop_window=1
   ensure_vm
