@@ -52,7 +52,7 @@ struct win {
 	int32_t fw, fh;                 /* content (shadow) size, in pixels */
 	int32_t sc;                     /* pixels per point of the content (2 when the guest runs a HiDPI desktop); the tile and the protocol are in points */
 	int nc_on, nc_live, nc_leaving, nc_buf, nc_x, nc_y, nc_w, nc_h, nc_sx, nc_sy, nc_sw, nc_sh, nc_dw, nc_dh, nc_gw, nc_gh, nc_dst_w, nc_dst_h;   /* no-copy route (plane-client.inc): the guest rectangle, whether a ring buffer is attached now */
-	uint64_t nc_pt;
+	uint64_t nc_pt, nc_wait_ns;
 	struct wp_linux_drm_syncobj_surface_v1 *nc_ss;
 	struct wl_surface *nc_dmg_s; struct wl_subsurface *nc_dmg_sub; struct wp_viewport *nc_dmg_vp; int nc_dmg_att;
 	uint64_t pr_t, pr_hash, pr_shows, pr_changed; uint64_t nc_wd, pr_lastchg; uint32_t pr_gap[512]; int pr_gk; uint32_t pr_s[512]; int pr_k;      /* the probe (CORONA_PROBE=1): input -> first changed picture, same definition on both routes */
@@ -592,7 +592,7 @@ static void on_frame(const uint8_t *b, size_t n) {
 		for (int y = 0; y < rs[i].h; y++) memcpy(w->shadow + ((size_t)(rs[i].y + y) * w->fw + rs[i].x) * 4, px + (size_t)y * rs[i].w * 4, (size_t)rs[i].w * 4);
 		px += (size_t)rs[i].w * rs[i].h * 4; owe(w, rs[i].x, rs[i].y, rs[i].x + rs[i].w, rs[i].y + rs[i].h); w->dirty = 1;
 	}
-	if (f.nrects) { if (w->nc_on || w->nc_live || w->nc_leaving) nc_detach(w); if (f.input_ns && t_in >= f.input_ns) stats_record_input(w, t_in - f.input_ns); present(w); probe_hit(w); }
+	if (f.nrects) { w->nc_wait_ns = 0; if (w->nc_on || w->nc_live || w->nc_leaving) nc_detach(w); if (f.input_ns && t_in >= f.input_ns) stats_record_input(w, t_in - f.input_ns); present(w); probe_hit(w); }
 	{ struct cw_ack a = { f.id }; send_msg(CW_ACK, &a, sizeof a); }      /* the guest sends the next frame of this window only after this */
 	/* statistics: delivery latency (guest send time moved to our clock with the offset from the ping), and input-to-frame when the frame echoes an input timestamp */
 	w->frames++; w->tot_frames++; w->bytes += n; w->tot_bytes += n;

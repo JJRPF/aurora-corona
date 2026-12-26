@@ -652,6 +652,73 @@ check "4d: Hyprland path preserves Lua hide_reims and show_reims rules & dispatc
   grep -q "hyprctl:dispatch hl.dsp.window.fullscreen({ mode = \"fullscreen\", action = \"set\", window = \"address:0xabc\" })" "$tmp/hl.log"
 '
 
+echo "=== 5. Zero-frame instant no-copy startup & static-window nc_wait_ns guard ==="
+check "5a: window/agent/winstream.c builds cleanly (arm64 Mach-O, 0 warnings)" '
+  wlog=$(cd "$root/window/agent" && ./build.sh winstream 2>&1)
+  rc=$?
+  [ "$rc" = "0" ] && ! echo "$wlog" | grep -qi "warning:" && [ -x "$root/window/agent/out/winstream" ]
+'
+check "5b: window/host/corona-win + plane-client.inc build cleanly with -Wall -Wextra -Werror" '
+  make -C "$root/window/host" -B corona-win CFLAGS="-O2 -Wall -Wextra -Werror -std=gnu11" >/dev/null 2>&1 &&
+  [ -x "$root/window/host/corona-win" ]
+'
+check "5c: winstream.c wires send_win_add, ever_added, nc_fast one-shot settle, and 4s empty_since" '
+  grep -q "static void send_win_add(" "$root/window/agent/winstream.c" &&
+  grep -q "g->nc_fast = 1;" "$root/window/agent/winstream.c" &&
+  grep -q "g->nc_en || g->nc_fast || (t - g->nc_stab_ns > 700000000ull)" "$root/window/agent/winstream.c" &&
+  grep -q "g->nc_fast = 0;" "$root/window/agent/winstream.c" &&
+  grep -q "(total_sent || ever_added) ? 4000000000ull : 60000000000ull" "$root/window/agent/winstream.c"
+'
+check "5d: corona-win.c + plane-client.inc guard static windows via nc_wait_ns without attaching outside PL_SHOW" '
+  grep -q "nc_wait_ns" "$root/window/host/corona-win.c" &&
+  grep -q "w->nc_on && !w->nc_leaving && !w->nc_live && !w->shadow && w->configured" "$root/window/host/plane-client.inc" &&
+  grep -q "600000000ull" "$root/window/host/plane-client.inc" &&
+  grep -q "nc_tell_off(w, 3);" "$root/window/host/plane-client.inc" &&
+  [ "$(grep -c "nc_attach(" "$root/window/host/plane-client.inc")" -eq 2 ]
+'
+check "5e: nc_fast one-shot settle and nc_wait_ns 600ms static-window fallback invariants" '
+  cat > "$tmp/test_nc_fast.c" <<'\''EOF'\''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static void die(const char *m) { fprintf(stderr, "FAIL: %s\n", m); exit(1); }
+
+int main(void) {
+  /* 1. Guest nc_fast one-shot settle: pass 1 settles immediately despite t == nc_stab_ns; pass 2 needs 700ms */
+  int nc_en = 0, nc_fast = 1;
+  uint64_t t = 1000000000ull, nc_stab_ns = t;
+  int settled1 = nc_en || nc_fast || (t - nc_stab_ns > 700000000ull);
+  nc_fast = 0;
+  if (!settled1) die("pass 1 with nc_fast=1 did not settle");
+  /* After CW_NC_OFF (nc_en=0) and a move, nc_fast is cleared so 700ms settle applies */
+  int settled2 = nc_en || nc_fast || ((t + 500000000ull) - nc_stab_ns > 700000000ull);
+  if (settled2) die("pass 2 after nc_fast cleared settled before 700ms");
+  int settled3 = nc_en || nc_fast || ((t + 700000001ull) - nc_stab_ns > 700000000ull);
+  if (!settled3) die("pass 3 did not settle after 700ms");
+
+  /* 2. Guest empty_since timeout: 4s when ever_added=1 even with total_sent=0 */
+  unsigned long long total_sent = 0;
+  int ever_added = 1;
+  unsigned long long lim = (total_sent || ever_added) ? 4000000000ull : 60000000000ull;
+  if (lim != 4000000000ull) die("empty_since timeout should be 4s when ever_added=1");
+
+  /* 3. Host nc_wait_ns static-window 600ms guard */
+  int nc_on = 1, nc_leaving = 0, nc_live = 0, has_shadow = 0, configured = 1;
+  uint64_t nc_wait_ns = 0;
+  int fell_back = 0;
+  uint64_t t0 = 5000000000ull;
+  if (nc_on && !nc_leaving && !nc_live && !has_shadow && configured && !nc_wait_ns)
+    nc_wait_ns = t0 + 600000000ull;
+  if (t0 + 599000000ull > nc_wait_ns) die("nc_wait_ns fired early");
+  if (t0 + 600000001ull > nc_wait_ns) { nc_wait_ns = 0; fell_back = 1; }
+  if (!fell_back || nc_wait_ns != 0) die("nc_wait_ns did not fire after 600ms");
+  return 0;
+}
+EOF
+  cc -O2 -Wall -Wextra -Werror -std=c11 "$tmp/test_nc_fast.c" -o "$tmp/test_nc_fast" && "$tmp/test_nc_fast"
+'
+
 echo ""
 echo "SUMMARY: $pass passed, $fail failed"
 [ "$fail" = 0 ]

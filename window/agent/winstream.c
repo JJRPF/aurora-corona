@@ -138,11 +138,19 @@ static int ax_resize(AXRef win, int lx, int ly, int w, int h, int *rw, int *rh) 
 #define MAXW 16
 static int corner_r = 16; static int sc = 1;   /* backing scale of the guest display: frame pixels per point (2 on a HiDPI desktop) */
 #define MAXTOP 8
-static unsigned long long total_sent; static int nosend_px;   /* nosend=1: measuring only, pixels are not sent */
-struct gw { char menus[1024]; unsigned long long menus_ns; int nc_en, nc_x, nc_y, nc_w, nc_h; unsigned long long nc_block, nc_back, nc_last_off, nc_stab_ns; int nc_sx, nc_sy, nc_sw, nc_sh; int want_w, want_h, cfg_retry, no_space; unsigned long long cfg_retry_ns; int fs_sent, drag_cand, drag_ignore, green_swallow; unsigned long long fs_ns, fix_ns; int rw, rh, lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
+static unsigned long long total_sent; static int ever_added, nosend_px;   /* nosend=1: measuring only, pixels are not sent */
+struct gw { char menus[1024]; unsigned long long menus_ns; int nc_en, nc_fast, nc_x, nc_y, nc_w, nc_h; unsigned long long nc_block, nc_back, nc_last_off, nc_stab_ns; int nc_sx, nc_sy, nc_sw, nc_sh; int want_w, want_h, cfg_retry, no_space; unsigned long long cfg_retry_ns; int fs_sent, drag_cand, drag_ignore, green_swallow; unsigned long long fs_ns, fix_ns; int rw, rh, lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
 static unsigned long long acc_cap, acc_copy, acc_send, acc_caps, acc_sent;   /* ns spent per stage, for the perf line */
 static struct gw gws[MAXW]; static int ngw;
 static struct CGRect nullrect = { __builtin_inf(), __builtin_inf(), 0, 0 };
+
+static void send_win_add(struct gw *g, int w_pts, int h_pts) {
+	struct target *t = &g->t;
+	struct cw_win_add a = { (unsigned)t->id, g->is_popup ? CW_KIND_POPUP : CW_KIND_TOPLEVEL, (unsigned)g->parent, w_pts, h_pts, (unsigned)sc * 1000, g->fixw, g->fixh, g->fixw, g->fixh, g->px, g->py, (uint16_t)strlen(t->owner), (uint16_t)strlen(t->name) };
+	char x[256]; memcpy(x, t->owner, a.applen); memcpy(x + a.applen, t->name, a.titlelen);
+	send_msg(CW_WIN_ADD, &a, sizeof a, x, a.applen + a.titlelen);
+	g->added = 1; ever_added = 1;
+}
 
 /* capture one window and send what changed; returns 0 if the host is gone */
 /* take a BGRA frame (w x h, rows bpr bytes apart), find what changed since the last one and send that */
@@ -157,10 +165,7 @@ static int emit(struct gw *g, const unsigned char *src, int w, int h, int bpr, u
 				float dx = R - cx - 0.5f, dy = R - cy - 0.5f, d = __builtin_sqrtf(dx * dx + dy * dy), a = (float)R - d + 0.5f; if (a >= 1.0f) continue; if (a < 0) a = 0;
 				int xs[2] = { cx, w - 1 - cx }, ys[2] = { cy, h - 1 - cy };
 				for (int q = 0; q < 4; q++) { uint8_t *p = cur + ((size_t)ys[q >> 1] * w + xs[q & 1]) * 4; for (int c = 0; c < 4; c++) p[c] = (uint8_t)(p[c] * a); } } }
-		if (!g->added) {
-			struct cw_win_add a = { (unsigned)t->id, g->is_popup ? CW_KIND_POPUP : CW_KIND_TOPLEVEL, (unsigned)g->parent, w / sc, h / sc, (unsigned)sc * 1000, g->fixw, g->fixh, g->fixw, g->fixh, g->px, g->py, (uint16_t)strlen(t->owner), (uint16_t)strlen(t->name) };
-			char x[256]; memcpy(x, t->owner, a.applen); memcpy(x + a.applen, t->name, a.titlelen); send_msg(CW_WIN_ADD, &a, sizeof a, x, a.applen + a.titlelen); g->added = 1;
-		}
+		if (!g->added) send_win_add(g, w / sc, h / sc);
 		struct cw_rect r = { 0, 0, w, h }; int send = 1;
 		if (prev) { int x0 = w, y0 = h, x1 = -1, y1 = -1;                  /* box of changed pixels since the last capture */
 			for (int y = 0; y < h; y++) if (memcmp(cur + (size_t)y * w * 4, prev + (size_t)y * w * 4, (size_t)w * 4)) {
@@ -585,7 +590,9 @@ static int add_toplevel(int id, int pid, const char *owner, const char *name, do
 		g->ax = find_ax_window(pid, &g->t, 1); if (!g->ax) { g->dead = 1; return 0; }
 		probe_fixed(g);
 		g->slot = i; g->cw = (int)w; g->ch = (int)h; g->ox = (int)x; g->oy = (int)y; g->added_ok = 1;
-		printf("window %d appeared: %s %dx%d, it gets its own tile\n", id, owner, (int)w, (int)h); relayout(); return 1; }
+		printf("window %d appeared: %s %dx%d, it gets its own tile\n", id, owner, (int)w, (int)h); relayout();
+		if (fd >= 0 && nocopy_on && g->added_ok && !g->added && g->cw > 0 && g->ch > 0) { send_win_add(g, g->cw, g->ch); g->nc_fast = 1; }
+		return 1; }
 	return 0;
 }
 
@@ -800,7 +807,8 @@ static void nc_update(void) {
 	for (int i = 0; i < ngw; i++) { struct gw *g = &gws[i]; if (g->dead || g->is_popup || !g->added) continue;
 		int x = g->ox * sc, y = g->oy * sc, w = g->cw * sc, h = g->ch * sc;
 		if (g->nc_sx != x || g->nc_sy != y || g->nc_sw != w || g->nc_sh != h) { g->nc_sx = x; g->nc_sy = y; g->nc_sw = w; g->nc_sh = h; g->nc_stab_ns = t; }
-		int settled = g->nc_en || t - g->nc_stab_ns > 700000000ull;      /* a new window is shown from the ring only once its place has not changed for 0.7 s (at start the windows are still being put in their slots) */
+		int settled = g->nc_en || g->nc_fast || (t - g->nc_stab_ns > 700000000ull);      /* a new window is shown from the ring only once its place has not changed for 0.7 s, except on its first instant no-copy pass */
+		g->nc_fast = 0;
 		int in_slot = g->ox - g->lx <= 6 && g->lx - g->ox <= 6 && g->oy - g->ly <= 6 && g->ly - g->oy <= 6;
 		int want = settled && t >= g->nc_block && g->cw > 0 && g->ch > 0 && in_slot && x >= 0 && y >= 0 && x + w <= dw && y + h <= dh && !nc_overlap(g, x, y, w, h);
 		if (want && (!g->nc_en || g->nc_x != x || g->nc_y != y || g->nc_w != w || g->nc_h != h)) {
@@ -1457,13 +1465,13 @@ int main(int argc, char **argv) {
 		for (int k = 0; app_name && trusted && !g->ax && k < 120; k++) { usleep(500000); memset(&g->t, 0, sizeof g->t); if (!find_window(want[i], &g->t)) continue; g->ax = find_ax_window(g->t.pid, &g->t, 0); }
 		if (!g->t.id) { printf("no window found for \"%s\"\n", want[i]); continue; }
 		printf("window %d (slot %d): pid=%d %dx%d owner=\"%s\" title=\"%s\", accessibility element %s\n", g->t.id, g->slot, g->t.pid, (int)g->t.w, (int)g->t.h, g->t.owner, g->t.name, g->ax ? "found" : "not found");
-		probe_fixed(g); g->cw = (int)g->t.w; g->ch = (int)g->t.h; g->added_ok = 1;
+		probe_fixed(g); g->ox = (int)g->t.x; g->oy = (int)g->t.y; g->cw = (int)g->t.w; g->ch = (int)g->t.h; g->added_ok = 1;
 		ngw++;
 	}
 	if (!ngw) { printf("no window to show\n"); return 1; }
 	for (int i = ngw; i < MAXW; i++) { gws[i].dead = 1; gws[i].is_popup = i >= MAXTOP; }       /* the rest of the table is for popups, as they appear */
 	int ntop = ngw; ngw = MAXW; for (int i = ntop; i < MAXTOP; i++) gws[i].is_popup = 0; relayout();
-	usleep(300000); g_fps = fps;
+	usleep(50000); g_fps = fps;
 	if (use_sck) { if (!sck_init()) return 1; }
 	if (clip_on) clip_init();
 	if (trusted) axbg_init();
@@ -1473,13 +1481,22 @@ int main(int argc, char **argv) {
 	{ int one = 1; setsockopt(fd, 6 /* IPPROTO_TCP */, 1 /* TCP_NODELAY */, &one, sizeof one); }
 	struct cw_hello hello = { CW_VERSION, "winstream" }; send_msg(CW_HELLO, &hello, sizeof hello, 0, 0);
 	if (axm_started && host_menus) { struct cw_caps caps = { CW_CAP_MENU_TREE }; send_msg(CW_CAPS, &caps, sizeof caps, 0, 0); }
+	if (nocopy_on) {
+		for (int i = 0; i < MAXTOP; i++) {
+			struct gw *g = &gws[i];
+			if (!g->dead && !g->is_popup && g->added_ok && !g->added && g->cw > 0 && g->ch > 0) {
+				send_win_add(g, g->cw, g->ch);
+				g->nc_fast = 1;
+			}
+		}
+	}
 	unsigned long long t0 = now_ns(), last_perf = t0;
 	while ((now_ns() - t0) / 1000000000ull < (unsigned long long)secs) {
 		unsigned long long ts = now_ns(); int alive = 0;
 		axbg_poll(); scan_windows(); cfg_poll(); if (sck_idle >= 2) { nc_update(); if (use_sck) sck_sync(); } else { if (use_sck) sck_sync(); nc_update(); } clip_poll(); axmenu_poll();
 		for (int i = 0; i < ngw; i++) { if (gws[i].dead) continue; if (!gws[i].is_popup) alive++; if (nocopy_on && gws[i].nc_en) continue; if (!(use_sck ? stream_sck(&gws[i]) : stream_one(&gws[i]))) goto done; }
 		if (!alive && app_name) {      /* an app can close a start-up window and open the real one: wait a little before ending */
-			if (!empty_since) empty_since = now_ns(); if (now_ns() - empty_since > (total_sent ? 4000000000ull : 60000000000ull)) { printf("every streamed window is gone\n"); break; }
+			if (!empty_since) empty_since = now_ns(); if (now_ns() - empty_since > ((total_sent || ever_added) ? 4000000000ull : 60000000000ull)) { printf("every streamed window is gone\n"); break; }
 		} else if (!alive) { printf("every streamed window is gone\n"); break; } else empty_since = 0; if (!handle_host()) break;
 		if (now_ns() - last_perf >= 2000000000ull) { double s = (now_ns() - last_perf) / 1e9; last_perf = now_ns();
 			printf("perf: %.1f captures/s, %.1f frames sent/s | per capture: grab %.1f ms, copy+diff %.1f ms | per frame sent: write %.1f ms\n", acc_caps / s, acc_sent / s,

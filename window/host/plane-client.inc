@@ -127,7 +127,7 @@ static void nc_dmg_sync(struct win *w) {
 }
 static void nc_send(const void *m, size_t n) { if (nc_fd >= 0) send(nc_fd, m, n, MSG_DONTWAIT | MSG_NOSIGNAL); }
 /* back to shared-memory frames: the compositor refuses a buffer without sync points on a surface that has a sync object, so the object goes first */
-static void nc_detach(struct win *w) { nc_dmg_hide(w); w->nc_on = w->nc_live = w->nc_leaving = 0; w->nc_buf = -1; w->nc_pt = 0; if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; } }
+static void nc_detach(struct win *w) { nc_dmg_hide(w); w->nc_on = w->nc_live = w->nc_leaving = 0; w->nc_buf = -1; w->nc_pt = 0; w->nc_wait_ns = 0; if (w->nc_ss) { wp_linux_drm_syncobj_surface_v1_destroy(w->nc_ss); w->nc_ss = NULL; } }
 static void nc_leave(struct win *w) { nc_detach(w); w->dirty = w->shadow != NULL; w->dx0 = w->dy0 = 0; w->dx1 = w->fw; w->dy1 = w->fh; }
 static void nc_tell_off(struct win *w, uint32_t why) { use(w); struct cw_nc_off o = { w->id, why }; send_msg(CW_NC_OFF, &o, sizeof o); }
 static void nc_give_back(int buf, uint64_t pt) { drmSyncobjTimelineSignal(drmfd, &bufrel_h[buf], &pt, 1); nc_gaveback++; }
@@ -163,6 +163,7 @@ static void nc_evfd_drain(void) {
 /* 2 = urgent (2 ms poll: recently committed, replaced, or recovering from detach), 1 = idle still buffer (50 ms poll), 0 = none */
 static int nc_pending(void) {
 	if (nc_detach_ns) return nc_use_evfd ? 1 : 2;
+	for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_wait_ns) return 1;
 	if (nc_use_evfd) return 0;   /* eventfd wakes poll() immediately on syncobj release; 500 ms idle loop handles 2 s safety net */
 	uint64_t t = now_ns(); int mode = 0;
 	for (int i = 0; i < 16; i++) {
@@ -212,7 +213,7 @@ static int nc_source(struct win *w, int buf, int *sx, int *sy, int *sw, int *sh)
 static int nc_attach(struct win *w, int buf, uint64_t acq, uint64_t *pt) {
 	int sx, sy, sw, sh; if (!w->configured || !w->vp || !nbuf[buf] || !nc_source(w, buf, &sx, &sy, &sw, &sh)) return 0;
 	if (!w->nc_ss) w->nc_ss = wp_linux_drm_syncobj_manager_v1_get_surface(smgr, w->surf);
-	int idx = (int)(w - wins); *pt = ++wnext[idx]; w->nc_buf = buf; w->nc_pt = *pt; w->nc_live = 1; w->nc_sx = sx; w->nc_sy = sy; w->nc_sw = sw; w->nc_sh = sh; fit(w);
+	int idx = (int)(w - wins); *pt = ++wnext[idx]; w->nc_buf = buf; w->nc_pt = *pt; w->nc_wait_ns = 0; w->nc_live = 1; w->nc_sx = sx; w->nc_sy = sy; w->nc_sw = sw; w->nc_sh = sh; fit(w);
 	wl_surface_attach(w->surf, nbuf[buf], 0, 0); wl_surface_damage_buffer(w->surf, sx, sy, sw, sh);
 	wp_linux_drm_syncobj_surface_v1_set_acquire_point(w->nc_ss, acq_tl, acq >> 32, (uint32_t)acq);
 	wp_linux_drm_syncobj_surface_v1_set_release_point(w->nc_ss, rel_tl[idx], *pt >> 32, (uint32_t)*pt);
@@ -327,6 +328,22 @@ static void nc_tick(void) {        /* connect (again) to Reims; the hello lists 
 	if (nc_forced_off()) { if (nc_fd >= 0) nc_drop("route switched off"); return; }
 	nc_watchdog();
 	uint64_t t = now_ns();
+	for (int i = 0; i < MAXWIN; i++) {
+		struct win *w = &wins[i];
+		if (!w->used || w->kind != CW_KIND_TOPLEVEL) continue;
+		if (w->nc_on && !w->nc_leaving && !w->nc_live && !w->shadow && w->configured) {
+			if (!w->nc_wait_ns) {
+				w->nc_wait_ns = t + 600000000ull;
+			} else if (t > w->nc_wait_ns) {
+				w->nc_wait_ns = 0;
+				fprintf(stderr, "corona-win: id=%u: no ring show within 600 ms of configure: requesting 1 fallback frame\n", w->id);
+				nc_tell_off(w, 3);
+				nc_leave(w);
+			}
+		} else if (w->nc_wait_ns) {
+			w->nc_wait_ns = 0;
+		}
+	}
 	if (nc_detach_ns) {
 		int any = 0; for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].nc_on && !wins[i].nc_leaving) any = 1;
 		if (!any) nc_detach_ns = 0;
