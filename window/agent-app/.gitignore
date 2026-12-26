@@ -1,0 +1,3 @@
+packer.o
+test_packer
+.check_*.tmp
