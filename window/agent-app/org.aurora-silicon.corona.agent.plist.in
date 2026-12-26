@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later -->
+<!--
+  macOS LaunchAgent template for CoronaAgent.app.
+  Installs into ~/Library/LaunchAgents/org.aurora-silicon.corona.agent.plist
+  so CoronaAgent starts automatically on GUI login with SIP enabled and no
+  hardcoded usernames.
+
+  Template placeholders substituted by `make render-launchagent` /
+  `make install-launchagent`:
+    @CORONA_AGENT_EXEC@   path to CoronaAgent.app/Contents/MacOS/CoronaAgent
+    @CORONA_HOST@         host bridge IP (default 127.0.0.1)
+    @CORONA_PORT@         host bridge TCP port (default 7077)
+    @CORONA_SHARED_MOUNT@ guest virtiofs shared mount root (default /Volumes/CoronaHost)
+    @CORONA_LOG_PATH@     guest log file path (e.g. $HOME/Library/Logs/CoronaAgent.log)
+
+  Valid XML and plist as checked in. Contains zero proprietary Apple code.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.aurora-silicon.corona.agent</string>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>org.aurora-silicon.corona.agent</string>
+	</array>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@CORONA_AGENT_EXEC@</string>
+		<string>--host</string>
+		<string>@CORONA_HOST@</string>
+		<string>--port</string>
+		<string>@CORONA_PORT@</string>
+		<string>--shared-mount</string>
+		<string>@CORONA_SHARED_MOUNT@</string>
+		<string>--clipboard</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>StandardOutPath</key>
+	<string>@CORONA_LOG_PATH@</string>
+	<key>StandardErrorPath</key>
+	<string>@CORONA_LOG_PATH@</string>
+</dict>
+</plist>

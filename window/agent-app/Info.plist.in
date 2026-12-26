@@ -53,6 +53,8 @@
 		<string>/Volumes/CoronaHost</string>
 		<key>EnableDocumentHandoff</key>
 		<true/>
+		<key>EnableRichClipboard</key>
+		<true/>
 	</dict>
 	<key>CFBundleURLTypes</key>
 	<array>

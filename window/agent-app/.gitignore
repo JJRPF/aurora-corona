@@ -1,3 +1,6 @@
 packer.o
 test_packer
+test_handoff_proto
 .check_*.tmp
+.check_launchagent.plist
+org.aurora-silicon.corona.agent.plist

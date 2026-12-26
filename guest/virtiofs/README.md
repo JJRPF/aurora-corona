@@ -23,7 +23,7 @@ macOS 13+ ships Apple's signed `AppleVirtIOFS` driver and `/sbin/mount_virtiofs`
    launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/org.aurora.corona.virtiofs.plist
    ```
 
-Each attached tag is mounted at `$HOME/Linux/<tag>`. Already-mounted tags are skipped, and tags not currently attached to the VM are logged non-fatally so login never blocks.
+Each attached tag is mounted at `$HOME/Linux/<tag>` (or `--mount-root /Volumes` with tag `CoronaHost` to mount directly at Corona's default shared path `/Volumes/CoronaHost`). Already-mounted tags are skipped, and tags not currently attached to the VM are logged non-fatally so login never blocks. If mounting under `$HOME/Linux/<tag>`, set `CORONA_SHARED_MOUNT` / `CORONA_GUEST_ROOT` (or `guest_root` in `~/.config/corona/config.json`) to match that guest path; otherwise Corona defaults to `/Volumes/CoronaHost` across the guest agent, Linux handoff tools, and GUI.
 
 ## Host `virtiofsd` UID Mapping
 
