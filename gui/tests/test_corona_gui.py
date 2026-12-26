@@ -23,6 +23,7 @@ from corona_gui.backend import (  # noqa: E402
     VMStatus,
     app_shortcut_key,
     build_desktop_argv,
+    build_handoff_argv,
     build_open_argv,
     build_status_argv,
     build_stop_argv,
@@ -420,6 +421,32 @@ class TestCLIArgvGeneration(unittest.TestCase):
         self.assertEqual(
             build_sync_launchers_argv("-", corona_bin="/bin/corona", sync_bin="/bin/sync"),
             ["/bin/sync", "--corona-bin", "/bin/corona", "-"],
+        )
+        self.assertEqual(
+            build_sync_launchers_argv("-", corona_bin="/bin/corona", sync_bin=None),
+            ["/bin/corona", "sync-apps", "--corona-bin", "/bin/corona", "-"],
+        )
+        self.assertEqual(
+            build_handoff_argv(corona_bin="/bin/corona", url="https://example.com", dry_run=True),
+            ["/bin/corona", "handoff", "--url", "https://example.com", "--dry-run"],
+        )
+        self.assertEqual(
+            build_handoff_argv(
+                corona_bin="/bin/corona",
+                guest_file="/Volumes/Linux/doc.pdf",
+                guest_root="/Volumes/Linux",
+                host_root="/tmp/share",
+            ),
+            [
+                "/bin/corona",
+                "handoff",
+                "--file",
+                "/Volumes/Linux/doc.pdf",
+                "--guest-root",
+                "/Volumes/Linux",
+                "--host-root",
+                "/tmp/share",
+            ],
         )
 
 

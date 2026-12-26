@@ -7,12 +7,60 @@
 #                             It runs the changed Reims (the VM "macos-nocopy", a copy of the macOS disk) instead of the installed one (the VM "macos"),
 #                             stops the other VM first (one macOS VM at a time), and keeps Reims' own window on a hidden workspace.
 #   corona open APP nocopy=fast  the same, on the speed2 build with M2V_NO_FEEDBACK_LOOP=1, M2V_SUBMIT_DEEP=1, M2V_LOCAL_READ=1, REIMS_RING_ASYNC_FENCE=1, REIMS_RING_TILED_MOD=1, REIMS_ANSWER_EARLY=late, REIMS_RING_SLOTS=8 and sckidle=stop.
-#   corona desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2] [nocopy=fast|on|off]   show the full macOS desktop in Reims' window (Hyprland), sharing the VM.
+#   corona desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2] [nocopy=fast|on|off]   show the full macOS desktop in Reims' window, sharing the VM.
+#   corona gui [...] | corona sync-apps [...] | corona handoff [...]
 #   corona status [--json] | corona stop     (stop = shut the VM down cleanly from any state)
 # The helper lives at /private/tmp/winstream because the Screen Recording and Accessibility grants of the test VM are for that path.
 # --clipboard shares plain text both ways between the Linux and the macOS clipboard (off unless asked for; the text is never logged).
 # What it starts it also stops (by pid). The VM is left running unless `corona stop`.
-here=$(cd "$(dirname "$0")" && pwd); root=$here/..; self=$here/$(basename "$0"); [ -x "$self" ] || self=$here/corona; GS=${CORONA_GUEST_SH:-$here/guest.sh}; V="python3 -I $here/vmin.py"
+here=$(cd "$(dirname "$0")" && pwd); root=$here/..; self=$here/$(basename "$0"); [ -x "$self" ] || self=$here/corona
+say() { echo "corona: $*" >&2; }
+
+_corona_tool_path() {
+  local rel=$1 fallback=$2 real_here real_root
+  if [ -x "$root/$rel" ]; then
+    printf '%s\n' "$root/$rel"
+    return 0
+  fi
+  if command -v readlink >/dev/null 2>&1; then
+    real_here=$(dirname "$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")")
+    real_root=$real_here/..
+    if [ -x "$real_root/$rel" ]; then
+      printf '%s\n' "$real_root/$rel"
+      return 0
+    fi
+  fi
+  if [ -n "$fallback" ] && command -v "$fallback" >/dev/null 2>&1; then
+    command -v "$fallback"
+    return 0
+  fi
+  return 1
+}
+
+# Fast-path dispatch for standalone tools (zero VM/state startup overhead).
+case "${1:-}" in
+  gui)
+    shift
+    tool=$(_corona_tool_path gui/corona-gui corona-gui) || { say "gui/corona-gui not found"; exit 1; }
+    exec "$tool" "$@"
+    ;;
+  sync-apps)
+    shift
+    tool=$(_corona_tool_path linux/corona-sync-apps corona-sync-apps) || { say "linux/corona-sync-apps not found"; exit 1; }
+    exec "$tool" "$@"
+    ;;
+  handoff)
+    shift
+    tool=$(_corona_tool_path linux/corona-handoff corona-handoff) || { say "linux/corona-handoff not found"; exit 1; }
+    exec "$tool" "$@"
+    ;;
+  -h|--help|help)
+    echo "usage: corona open APP [--fg] [--stats] [maxpx=N|auto] [fps=N] [scale=1|2|auto] [bar=auto|always|off] [--clipboard] [nocopy=on|fast|off] | desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2|auto] [nocopy=fast|on|off] | gui [...] | sync-apps [...] | handoff [...] | status [--json] | stop"
+    exit 0
+    ;;
+esac
+
+GS=${CORONA_GUEST_SH:-$here/guest.sh}; V="python3 -I $here/vmin.py"
 PORT=${CORONA_PORT:-7077}; S=${CORONA_STATE_DIR:-$HOME/.cache/corona}; mkdir -p "$S"
 REIMS=${REIMS_CTL:-$(ls $HOME/.local/opt/reims/pkg/*/bin/reims-ctl 2>/dev/null | tail -1)}
 VM=macos; NCVM=macos-nocopy; NCPORT=2223        # the VM in use: macos (installed Reims) or, with nocopy=on, its copy run with the changed Reims
@@ -24,7 +72,6 @@ GH=/Users/testtesttest; D=.corona        # guest home and the helper's directory
 G() { "$GS" "$@" </dev/null 9>&- & wait $!; }
 Gs() { timeout -k 3 "${CORONA_SSH_TIMEOUT:-20}" "$GS" ssh "$@" </dev/null 9>&- & wait $!; }
 nap() { sleep "$1" & wait $!; }
-say() { echo "corona: $*" >&2; }
 vm_running() { "$REIMS" list 2>/dev/null | grep -q "^${1:-$VM} .*running"; }
 # reims-ctl wants to put the VM in its own systemd user scope: give it the real user runtime dir and bus even when this shell runs
 # inside a nested test session whose XDG_RUNTIME_DIR points elsewhere.
@@ -196,20 +243,63 @@ cmd_watch() {
 }
 
 cmd_open() {
-  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--fg] [--stats] [maxpx=N|auto] [--clipboard] [fps=N] [scale=1|2] [bar=auto|always|off]"; exit 2; }
+  case "${1:-}" in
+    -h|--help)
+      echo "usage: corona open APP [--fg] [--stats] [maxpx=N|auto] [--file GUESTPATH] [--clipboard] [fps=N] [scale=1|2|auto] [bar=auto|always|off] [nocopy=on|fast|off]"
+      exit 0
+      ;;
+  esac
+  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--fg] [--stats] [maxpx=N|auto] [--clipboard] [fps=N] [scale=1|2|auto] [bar=auto|always|off] [nocopy=on|fast|off]"; exit 2; }
   [ -n "$WAYLAND_DISPLAY" ] || { say "no WAYLAND_DISPLAY: run it inside the Wayland session whose tiles you want"; exit 1; }
   win_pid=; tun_pid=; agent_started=0; done_clean=0; switched=0; own_session=0; poll_tmp=
   trap 'switched=1; say "switched to another command"; session_cleanup; exit 0' USR1
   trap 'session_cleanup; exit 130' INT TERM; trap session_cleanup EXIT
-  fps=60; clip=0; fg=0; stats=0; file=; scale=; maxpx=${CORONA_MAX_PX:-auto}; maxpx_explicit=0; scale_explicit=0; nocopy=0; fast=0; nocopy_set=0; bar=${CORONA_BAR:-auto}
+  load_corona_config
+  fps=60; clip=0; fg=0; stats=0; file=; scale=; maxpx=auto; maxpx_explicit=0; scale_explicit=0; nocopy=0; fast=0; nocopy_set=0; bar=auto; idle_stop_min=
   direct_tcp=0
-  case "${CORONA_STATS:-0}" in 1|true|on|yes) stats=1;; esac
+  local env_nc bval
+  # 1) config.json defaults
+  [ -n "$CFG_FPS" ] && fps=$CFG_FPS
+  [ -n "$CFG_CLIPBOARD" ] && clip=$CFG_CLIPBOARD
+  [ -n "$CFG_STATS" ] && stats=$CFG_STATS
+  [ -n "$CFG_SCALE" ] && scale=$CFG_SCALE
+  [ -n "$CFG_MAXPX" ] && maxpx=$CFG_MAXPX
+  [ -n "$CFG_BAR" ] && bar=$CFG_BAR
+  [ -n "$CFG_IDLE_STOP_MIN" ] && idle_stop_min=$CFG_IDLE_STOP_MIN
+  if [ -n "$CFG_NOCOPY" ]; then
+    case "$CFG_NOCOPY" in
+      fast) nocopy=1; fast=1 ;;
+      on) nocopy=1; fast=0 ;;
+      off) nocopy=0; fast=0 ;;
+    esac
+  fi
+  # 2) env var overrides
+  [ -n "${CORONA_FPS:-}" ] && fps=$CORONA_FPS
+  if [ -n "${CORONA_CLIPBOARD:-}" ] && bval=$(_corona_parse_bool "$CORONA_CLIPBOARD"); then clip=$bval; fi
+  if [ -n "${CORONA_STATS:-}" ] && bval=$(_corona_parse_bool "$CORONA_STATS"); then stats=$bval; fi
+  if [ -n "${CORONA_SCALE:-}" ]; then
+    if [ "${CORONA_SCALE,,}" = "auto" ]; then scale=""; else scale=$CORONA_SCALE; fi
+  fi
+  [ -n "${CORONA_MAX_PX:-}" ] && maxpx=$CORONA_MAX_PX
+  [ -n "${CORONA_BAR:-}" ] && bar=$CORONA_BAR
+  [ -n "${CORONA_IDLE_STOP_MIN:-}" ] && idle_stop_min=$CORONA_IDLE_STOP_MIN
+  env_nc=${CORONA_NOCOPY:-${CORONA_SPEED:-}}
+  if [ -n "$env_nc" ]; then
+    env_nc=$(_corona_norm_nocopy "$env_nc") || { say "CORONA_NOCOPY/CORONA_SPEED must be on, fast or off"; exit 2; }
+    case "$env_nc" in
+      fast) nocopy=1; fast=1; nocopy_set=1 ;;
+      on) nocopy=1; fast=0; nocopy_set=1 ;;
+      off) nocopy=0; fast=0; nocopy_set=1 ;;
+    esac
+  fi
   case "${CORONA_DIRECT_TCP:-0}" in 1|true|on|yes) direct_tcp=1;; esac
-  while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;; nocopy=fast) nocopy=1; fast=1; nocopy_set=1;; nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;; nocopy=*) say "nocopy must be on, fast or off"; exit 2;; fps=*) fps=${1#fps=};; --fg|--foreground) fg=1;; --stats) stats=1;; maxpx=*) maxpx=${1#maxpx=}; maxpx_explicit=1;; --clipboard) clip=1;; --file) shift; file=$1;; --scale) shift; scale=$1; scale_explicit=1;; scale=*) scale=${1#scale=}; scale_explicit=1;; bar=*) bar=${1#bar=};; esac; shift; done
+  # 3) explicit CLI flag overrides
+  while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;; nocopy=fast) nocopy=1; fast=1; nocopy_set=1;; nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;; nocopy=*) say "nocopy must be on, fast or off"; exit 2;; fps=*) fps=${1#fps=};; --fg|--foreground) fg=1;; --stats) stats=1;; --no-stats) stats=0;; maxpx=*) maxpx=${1#maxpx=}; maxpx_explicit=1;; --clipboard) clip=1;; --no-clipboard) clip=0;; --file) shift; file=$1;; --scale) shift; scale=$1; [ "${scale,,}" = "auto" ] && scale=""; scale_explicit=1;; scale=*) scale=${1#scale=}; [ "${scale,,}" = "auto" ] && scale=""; scale_explicit=1;; bar=*) bar=${1#bar=};; idle-stop=*|idle_stop_min=*) idle_stop_min=${1#*=};; esac; shift; done
   case $bar in auto|always|off) ;; *) say "bar must be auto, always or off"; exit 1;; esac
   validate_display_opts
   export CORONA_MAX_PX="$maxpx"
-  [ "$stats" = 1 ] && export CORONA_STATS=1
+  [ "$stats" = 1 ] && export CORONA_STATS=1 || unset CORONA_STATS
+  [ -n "$idle_stop_min" ] && export CORONA_IDLE_STOP_MIN="$idle_stop_min"
   display_arg
   lock_acquire
   # When nocopy= is omitted and a VM is already running, reuse it instead of restarting the VM and losing open apps.
@@ -426,5 +516,5 @@ case $1 in
   desktop) shift; cmd_desktop "$@";;
   status) shift; cmd_status "$@";;
   stop) cmd_stop;;
-  *) echo "usage: corona open APP [--fg] [--stats] [maxpx=N|auto] [fps=N] [nocopy=on|fast|off] | desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2] [nocopy=fast|on|off] | status [--json] | stop"; exit 2;;
+  *) echo "usage: corona open APP [--fg] [--stats] [maxpx=N|auto] [fps=N] [scale=1|2|auto] [bar=auto|always|off] [--clipboard] [nocopy=on|fast|off] | desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2|auto] [nocopy=fast|on|off] | gui [...] | sync-apps [...] | handoff [...] | status [--json] | stop"; exit 2;;
 esac

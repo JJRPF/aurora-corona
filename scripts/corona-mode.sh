@@ -1,7 +1,166 @@
 # SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # corona-mode.sh: sourced by scripts/corona for GH-15 (full macOS desktop,
-# switching apps without restarting the VM, Dock/DND save & restore, status --json).
+# switching apps without restarting the VM, Dock/DND save & restore, status --json),
+# config.json defaults, and pluggable Wayland compositor adapters.
 # Kept separate from scripts/corona to keep diffs small.
+
+_corona_mode_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [ -f "$_corona_mode_dir/../linux/compositor.sh" ]; then
+  . "$_corona_mode_dir/../linux/compositor.sh"
+fi
+
+# ---- config.json defaults ($CORONA_CONFIG_FILE or ~/.config/corona/config.json) ----
+corona_config_path() {
+  if [ "${CORONA_CONFIG_FILE+x}" = "x" ]; then
+    printf '%s\n' "$CORONA_CONFIG_FILE"
+  elif [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    printf '%s\n' "$XDG_CONFIG_HOME/corona/config.json"
+  else
+    printf '%s\n' "$HOME/.config/corona/config.json"
+  fi
+}
+
+# Parse a boolean string into 1 or 0 (returns 1 if unrecognized).
+_corona_parse_bool() {
+  case "${1,,}" in
+    1|true|on|yes) echo 1; return 0 ;;
+    0|false|off|no) echo 0; return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Normalize a nocopy/speed value into "fast", "on", or "off" (returns 1 if invalid).
+_corona_norm_nocopy() {
+  case "${1,,}" in
+    fast) echo fast; return 0 ;;
+    on|1|true|nocopy) echo on; return 0 ;;
+    off|0|false|copy) echo off; return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Single fast python3 read of config.json ONLY if the file exists.
+# Gracefully falls back (empty CFG_*) if missing, empty, or malformed.
+load_corona_config() {
+  [ "${_CORONA_CFG_DONE:-0}" = 1 ] && return 0
+  _CORONA_CFG_DONE=1
+  CFG_SCALE=
+  CFG_MAXPX=
+  CFG_NOCOPY=
+  CFG_STATS=
+  CFG_CLIPBOARD=
+  CFG_BAR=
+  CFG_FPS=
+  CFG_IDLE_STOP_MIN=
+  CFG_RAM_GB=
+  CFG_VIRTIOFS_HOME=
+
+  local cfg_path
+  cfg_path=$(corona_config_path)
+  [ -n "$cfg_path" ] && [ -f "$cfg_path" ] && [ -r "$cfg_path" ] || return 0
+
+  local out
+  out=$(python3 -c '
+import json, shlex, sys
+
+def parse_bool(v):
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, int) and v in (0, 1):
+        return str(v)
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return "1"
+        if s in ("0", "false", "no", "off"):
+            return "0"
+    return ""
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        raw = f.read()
+    if not raw.strip():
+        sys.exit(0)
+    d = json.loads(raw)
+    if not isinstance(d, dict):
+        sys.exit(0)
+except Exception:
+    sys.exit(0)
+
+out = {}
+
+sc = d.get("scale")
+if sc is not None and not isinstance(sc, bool):
+    s = str(sc).strip().lower()
+    if s in ("1", "2", "3"):
+        out["CFG_SCALE"] = s
+
+mp = d.get("maxpx")
+if mp is not None and not isinstance(mp, bool):
+    s = str(mp).strip().lower()
+    if s == "native":
+        out["CFG_MAXPX"] = "0"
+    elif s == "auto" or s.isdigit():
+        out["CFG_MAXPX"] = s
+
+nc = d["nocopy"] if "nocopy" in d else d.get("speed")
+if nc is not None:
+    if isinstance(nc, bool):
+        out["CFG_NOCOPY"] = "on" if nc else "off"
+    else:
+        s = str(nc).strip().lower()
+        if s == "fast":
+            out["CFG_NOCOPY"] = "fast"
+        elif s in ("on", "1", "true", "nocopy"):
+            out["CFG_NOCOPY"] = "on"
+        elif s in ("off", "0", "false", "copy"):
+            out["CFG_NOCOPY"] = "off"
+
+st_val = d["stats"] if "stats" in d else d.get("hud_enabled")
+st = parse_bool(st_val)
+if st:
+    out["CFG_STATS"] = st
+
+cl_val = d["clipboard"] if "clipboard" in d else d.get("clipboard_sync")
+cl = parse_bool(cl_val)
+if cl:
+    out["CFG_CLIPBOARD"] = cl
+
+bar = d.get("bar")
+if isinstance(bar, str):
+    s = bar.strip().lower()
+    if s in ("auto", "always", "off"):
+        out["CFG_BAR"] = s
+
+fps = d.get("fps")
+if isinstance(fps, (int, str)) and not isinstance(fps, bool):
+    s = str(fps).strip()
+    if s.isdigit() and int(s) > 0:
+        out["CFG_FPS"] = s
+
+idle = d["idle_stop_min"] if "idle_stop_min" in d else d.get("idle_stop_minutes")
+if isinstance(idle, (int, str)) and not isinstance(idle, bool):
+    s = str(idle).strip()
+    if s.isdigit():
+        out["CFG_IDLE_STOP_MIN"] = s
+
+ram = d.get("ram_gb")
+if isinstance(ram, (int, str)) and not isinstance(ram, bool):
+    s = str(ram).strip()
+    if s.isdigit() and int(s) > 0:
+        out["CFG_RAM_GB"] = s
+
+vf = parse_bool(d.get("virtiofs_home"))
+if vf:
+    out["CFG_VIRTIOFS_HOME"] = vf
+
+for k, v in out.items():
+    print(f"{k}={shlex.quote(v)}")
+' "$cfg_path" 2>/dev/null) || return 0
+
+  [ -n "$out" ] && eval "$out"
+  return 0
+}
 
 # ---- state file ($S/state.json) and transition lock ----
 STATE_FILE=$S/state.json
@@ -143,9 +302,25 @@ detect_speed() {
   fi
 }
 
-# ---- Hyprland / Reims window control ----
+# ---- Compositor detection & Reims window control ----
 is_hyprland() {
   [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null 2>&1 && hyprctl activeworkspace -j >/dev/null 2>&1
+}
+
+# Active compositor name via linux/compositor.sh (hyprland, sway, niri, generic).
+# Falls back to generic if hyprland was detected from XDG_CURRENT_DESKTOP but
+# HYPRLAND_INSTANCE_SIGNATURE is unset or hyprctl is unreachable.
+active_compositor() {
+  local comp=generic
+  if declare -F compositor_name >/dev/null 2>&1; then
+    comp=$(compositor_name)
+  elif is_hyprland; then
+    comp=hyprland
+  fi
+  if [ "$comp" = "hyprland" ] && ! is_hyprland; then
+    comp=generic
+  fi
+  printf '%s\n' "$comp"
 }
 
 hypr_has_lua() {
@@ -155,7 +330,34 @@ hypr_has_lua() {
 # Shared display/scaling resolver for both `corona open` and `corona desktop`.
 # Prints: dispspec zoom_or_dash hidpi hide_w hide_h (or empty if no monitor).
 _display_scaling_plan() {
-  hyprctl monitors -j 2>/dev/null | python3 -c '
+  local comp mon_json=""
+  comp=$(active_compositor)
+  if [ "$comp" = "hyprland" ]; then
+    mon_json=$(hyprctl monitors -j 2>/dev/null) || return 0
+  elif declare -F compositor_focused_monitor >/dev/null 2>&1; then
+    local spec dims lw lh sc pw ph
+    spec=$(CORONA_COMPOSITOR="$comp" CORONA_DISPLAY= compositor_focused_monitor 0 2>/dev/null) || return 0
+    case "$spec" in
+      *x*@*)
+        dims=${spec%%@*}
+        sc=${spec##*@}
+        lw=${dims%%x*}
+        lh=${dims##*x}
+        case "$lw:$lh:$sc" in
+          ''|*[!0-9:]*) return 0 ;;
+        esac
+        [ "$lw" -gt 0 ] && [ "$lh" -gt 0 ] && [ "$sc" -gt 0 ] || return 0
+        pw=$((lw * sc))
+        ph=$((lh * sc))
+        mon_json="[{\"width\":$pw,\"height\":$ph,\"scale\":$sc,\"focused\":true,\"disabled\":false}]"
+        ;;
+      *) return 0 ;;
+    esac
+  else
+    return 0
+  fi
+  [ -n "$mon_json" ] || return 0
+  printf '%s' "$mon_json" | python3 -c '
 import json, math, sys
 ms = [m for m in json.load(sys.stdin) if m.get("width", 0) > 0 and m.get("height", 0) > 0 and m.get("disabled") is not True]
 m = next((x for x in ms if x.get("focused")), ms[0] if ms else None)
@@ -314,14 +516,24 @@ reims_is_visible() {
   case "$ws" in special:*) return 1;; "") return 1;; *) return 0;; esac
 }
 
-# Set the hide rule AND move any already-existing Reims window back to special:corona.
-# Sets reims_moved=1 when an existing Reims window had to be moved or resized.
+# Set the hide rule AND move any already-existing Reims window back to the hidden workspace.
+# Sets reims_moved=1 when an existing Reims window had to be moved or resized on Hyprland.
 hide_reims() {
   reims_moved=0
-  is_hyprland || return 0
-  local sz sw sh
+  local comp sz sw sh
+  comp=$(active_compositor)
   sz=$(reims_hide_size)
   sw=${sz%% *}; sh=${sz##* }
+  if [ "$comp" != "hyprland" ]; then
+    if declare -F compositor_hide_reims >/dev/null 2>&1; then
+      if [ -n "$sz" ]; then
+        CORONA_COMPOSITOR="$comp" compositor_hide_reims "$sw" "$sh" || true
+      else
+        CORONA_COMPOSITOR="$comp" compositor_hide_reims || true
+      fi
+    fi
+    return 0
+  fi
   if hypr_has_lua; then
     hyprctl eval 'hl.window_rule({name="corona-hide-reims", enabled=true, match={class="^reims.*"}, workspace="special:corona silent"'"${sz:+, float=true, size=\"$sz\"}"'})' >/dev/null 2>&1 \
       || say "cannot hide Reims' window: no Hyprland rule could be set"
@@ -349,9 +561,26 @@ hide_reims() {
   fi
 }
 
-# Bring Reims' window onto the active Hyprland workspace (tiled, or full screen if $1=1).
+# Bring Reims' window onto the active workspace (tiled, or full screen if $1=1).
 show_reims() {
   local want_fs=${1:-0} wait_win=${2:-0}
+  local comp
+  comp=$(active_compositor)
+  if [ "$comp" != "hyprland" ]; then
+    if declare -F compositor_show_reims >/dev/null 2>&1; then
+      CORONA_COMPOSITOR="$comp" compositor_show_reims || true
+    fi
+    if [ "$comp" = "sway" ] && command -v swaymsg >/dev/null 2>&1; then
+      if [ "$want_fs" = 1 ]; then
+        swaymsg '[app_id="^reims.*"] fullscreen enable' >/dev/null 2>&1 || true
+      else
+        swaymsg '[app_id="^reims.*"] fullscreen disable' >/dev/null 2>&1 || true
+      fi
+    elif [ "$comp" = "niri" ] && [ "$want_fs" = 1 ] && command -v niri >/dev/null 2>&1; then
+      niri msg action fullscreen-window >/dev/null 2>&1 || true
+    fi
+    return 0
+  fi
   local info addr ws fl rw rh fs active_ws tries=1
   [ "$wait_win" = 1 ] && tries=40
   for i in $(seq "$tries"); do
@@ -608,31 +837,65 @@ stop_session() {
 
 # ---- corona desktop ----
 cmd_desktop() {
-  local fs=0 nocopy=0 fast=0 nocopy_set=0 stats=0 cur_vm speed
-  local scale="" maxpx="${CORONA_MAX_PX:-auto}" maxpx_explicit=0 scale_explicit=0
-  case "${CORONA_STATS:-0}" in 1|true|on|yes) stats=1;; esac
+  load_corona_config
+  local fs=0 nocopy=0 fast=0 nocopy_set=0 nocopy_from_cfg=0 stats=0 cur_vm speed comp
+  local scale="" maxpx="auto" maxpx_explicit=0 scale_explicit=0 idle_stop_min="" env_nc bval
+  # 1) config.json defaults
+  [ -n "$CFG_SCALE" ] && scale=$CFG_SCALE
+  [ -n "$CFG_MAXPX" ] && maxpx=$CFG_MAXPX
+  [ -n "$CFG_STATS" ] && stats=$CFG_STATS
+  [ -n "$CFG_IDLE_STOP_MIN" ] && idle_stop_min=$CFG_IDLE_STOP_MIN
+  if [ -n "$CFG_NOCOPY" ]; then
+    case "$CFG_NOCOPY" in
+      fast) nocopy=1; fast=1; nocopy_from_cfg=1 ;;
+      on) nocopy=1; fast=0; nocopy_from_cfg=1 ;;
+      off) nocopy=0; fast=0; nocopy_from_cfg=1 ;;
+    esac
+  fi
+  # 2) env var overrides
+  if [ -n "${CORONA_SCALE:-}" ]; then
+    if [ "${CORONA_SCALE,,}" = "auto" ]; then scale=""; else scale=$CORONA_SCALE; fi
+  fi
+  [ -n "${CORONA_MAX_PX:-}" ] && maxpx=$CORONA_MAX_PX
+  if [ -n "${CORONA_STATS:-}" ] && bval=$(_corona_parse_bool "$CORONA_STATS"); then stats=$bval; fi
+  [ -n "${CORONA_IDLE_STOP_MIN:-}" ] && idle_stop_min=$CORONA_IDLE_STOP_MIN
+  env_nc=${CORONA_NOCOPY:-${CORONA_SPEED:-}}
+  if [ -n "$env_nc" ]; then
+    env_nc=$(_corona_norm_nocopy "$env_nc") || { say "CORONA_NOCOPY/CORONA_SPEED must be on, fast or off"; exit 2; }
+    case "$env_nc" in
+      fast) nocopy=1; fast=1; nocopy_set=1 ;;
+      on) nocopy=1; fast=0; nocopy_set=1 ;;
+      off) nocopy=0; fast=0; nocopy_set=1 ;;
+    esac
+  fi
+  # 3) explicit CLI flag overrides
   while [ $# -gt 0 ]; do
     case $1 in
       --fullscreen|fullscreen=on|fullscreen=1|fullscreen) fs=1;;
       fullscreen=off|fullscreen=0) fs=0;;
       --stats) stats=1;;
+      --no-stats) stats=0;;
       maxpx=*) maxpx=${1#maxpx=}; maxpx_explicit=1;;
-      --scale) shift; scale=$1; scale_explicit=1;;
-      scale=*) scale=${1#scale=}; scale_explicit=1;;
+      --scale) shift; scale=$1; [ "${scale,,}" = "auto" ] && scale=""; scale_explicit=1;;
+      scale=*) scale=${1#scale=}; [ "${scale,,}" = "auto" ] && scale=""; scale_explicit=1;;
       nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;;
       nocopy=fast) nocopy=1; fast=1; nocopy_set=1;;
       nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;;
-      -h|--help) echo "usage: corona desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2] [nocopy=fast|on|off]"; exit 0;;
-      *) say "unknown option for desktop: $1"; echo "usage: corona desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2] [nocopy=fast|on|off]" >&2; exit 2;;
+      nocopy=*) say "nocopy must be on, fast or off"; exit 2;;
+      idle-stop=*|idle_stop_min=*) idle_stop_min=${1#*=};;
+      -h|--help) echo "usage: corona desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2|auto] [nocopy=fast|on|off]"; exit 0;;
+      *) say "unknown option for desktop: $1"; echo "usage: corona desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2|auto] [nocopy=fast|on|off]" >&2; exit 2;;
     esac
     shift
   done
   validate_display_opts
   export CORONA_MAX_PX="$maxpx"
-  [ "$stats" = 1 ] && export CORONA_STATS=1
+  [ "$stats" = 1 ] && export CORONA_STATS=1 || unset CORONA_STATS
+  [ -n "$idle_stop_min" ] && export CORONA_IDLE_STOP_MIN="$idle_stop_min"
   [ -n "$WAYLAND_DISPLAY" ] || { say "no WAYLAND_DISPLAY: run corona desktop inside your Wayland session"; exit 1; }
-  if ! is_hyprland; then
-    say "corona desktop needs Hyprland to move Reims' window between the hidden workspace and the current workspace (and to set full screen). This session is not Hyprland, so corona cannot switch to the desktop automatically."
+  comp=$(active_compositor)
+  if [ "$comp" = "generic" ]; then
+    say "corona desktop needs a supported tiling compositor (Hyprland, Sway, or Niri) to move Reims' window between the hidden workspace and the current workspace (and to set full screen). This session is not Hyprland, Sway, or Niri, so corona cannot switch to the desktop automatically."
     exit 1
   fi
   resolve_display_scaling
@@ -644,6 +907,8 @@ cmd_desktop() {
       nocopy=1; [ "$(detect_speed "$NCVM")" = fast ] && fast=1
     elif [ "$cur_vm" = macos ]; then
       nocopy=0; fast=0
+    elif [ "$nocopy_from_cfg" = 1 ]; then
+      : # use speed/nocopy default from config.json
     else
       # VM is stopped: prefer fast build if installed, then nocopy, then plain macos (with window).
       if [ -x "${CORONA_NOCOPY_QEMU:-$FAST_QEMU}" ]; then

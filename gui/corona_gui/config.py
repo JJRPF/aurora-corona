@@ -398,10 +398,13 @@ def get_config_dir(override: Path | str | None = None) -> Path:
 
 
 def get_config_path(override: Path | str | None = None) -> Path:
-    """Resolve the path to ~/.config/corona/config.json."""
+    """Resolve the path to ~/.config/corona/config.json (or $CORONA_CONFIG_FILE)."""
     if override is not None:
         p = Path(override).expanduser()
         return p if p.suffix == ".json" else p / "config.json"
+    env_cfg = os.environ.get("CORONA_CONFIG_FILE", "").strip()
+    if env_cfg:
+        return Path(env_cfg).expanduser()
     return get_config_dir() / "config.json"
 
 

@@ -277,6 +277,7 @@ export PATH="$tmp/bin:$PATH"
 export REIMS_CTL="$tmp/bin/mock-reims-ctl"
 export CORONA_GUEST_SH="$tmp/bin/mock-guest.sh"
 export CORONA_STATE_DIR="$tmp/state"
+export CORONA_CONFIG_FILE="$tmp/config.json"
 export CORONA_QMP="$tmp/vm/qmp.sock"
 export CORONA_CPU_SYSFS="$tmp/cpu-asym"
 export CORONA_PORT=7091

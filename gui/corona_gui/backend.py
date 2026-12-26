@@ -381,10 +381,42 @@ def build_sync_launchers_argv(
     catalog_path: Path | str = "-",
     *,
     corona_bin: str = "corona",
-    sync_bin: str = "corona-sync-apps",
+    sync_bin: str | None = "corona-sync-apps",
 ) -> list[str]:
-    """Build argv for `corona-sync-apps` (supports '-' to read filtered JSON via stdin)."""
-    return [sync_bin, "--corona-bin", corona_bin, str(catalog_path)]
+    """Build argv for `corona-sync-apps` (or `corona sync-apps`), supporting '-' for stdin."""
+    if sync_bin:
+        return [sync_bin, "--corona-bin", corona_bin, str(catalog_path)]
+    return [corona_bin, "sync-apps", "--corona-bin", corona_bin, str(catalog_path)]
+
+
+def build_handoff_argv(
+    *,
+    corona_bin: str = "corona",
+    url: str | None = None,
+    guest_file: str | None = None,
+    guest_root: str | None = None,
+    host_root: str | None = None,
+    allow_schemes: str | None = None,
+    dry_run: bool = False,
+) -> list[str]:
+    """Build exact argv for `corona handoff` matching linux/corona-handoff."""
+    if bool(url) == bool(guest_file):
+        raise ValueError("Specify exactly one of url or guest_file")
+    argv = [corona_bin, "handoff"]
+    if url:
+        argv.extend(["--url", url])
+    else:
+        assert guest_file is not None
+        argv.extend(["--file", guest_file])
+        if guest_root:
+            argv.extend(["--guest-root", guest_root])
+        if host_root:
+            argv.extend(["--host-root", host_root])
+    if allow_schemes:
+        argv.extend(["--allow-schemes", allow_schemes])
+    if dry_run:
+        argv.append("--dry-run")
+    return argv
 
 
 def get_catalog_path(override: Path | str | None = None) -> Path:
@@ -688,16 +720,6 @@ class CoronaBackend:
         on_done: Callable[[ActionResult], None] | None = None,
     ) -> None:
         sync_bin = resolve_sync_apps_bin()
-        if not sync_bin:
-            res = ActionResult(
-                ok=False,
-                message="corona-sync-apps is not installed yet.",
-                returncode=127,
-            )
-            if on_done is not None:
-                self._dispatcher(lambda: on_done(res))
-            return
-
         apps, _is_fb = self.load_apps()
         keys = (
             selected_keys

@@ -428,6 +428,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--capture-page",
+        "--page",
+        dest="capture_page",
         choices=VALID_CAPTURE_PAGES,
         default="apps",
         help="Open directly on a view or modal (apps, settings, wizard, diagnostics, shortcuts).",
