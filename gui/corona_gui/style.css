@@ -1,0 +1,115 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later */
+/* Minimal, theme-aware Libadwaita stylesheet for Corona GUI */
+
+.hero-card {
+  padding: 18px 20px;
+  border-radius: 14px;
+}
+
+.status-pill {
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-weight: 700;
+  font-size: 0.88em;
+}
+
+.status-dot {
+  min-width: 9px;
+  min-height: 9px;
+  border-radius: 999px;
+}
+
+.status-running {
+  background-color: rgba(46, 194, 126, 0.18);
+  color: #26a269;
+}
+
+.status-running .status-dot {
+  background-color: #2ec27e;
+}
+
+.status-starting {
+  background-color: rgba(229, 165, 10, 0.20);
+  color: #c68600;
+}
+
+.status-starting .status-dot {
+  background-color: #e5a50a;
+}
+
+.status-paused {
+  background-color: rgba(53, 132, 228, 0.18);
+  color: #1c71d8;
+}
+
+.status-paused .status-dot {
+  background-color: #3584e4;
+}
+
+.status-stopped {
+  background-color: rgba(142, 142, 147, 0.18);
+}
+
+.status-stopped .status-dot {
+  background-color: #8e8e93;
+}
+
+.preset-badge {
+  border-radius: 999px;
+  padding: 4px 11px;
+  background-color: rgba(128, 128, 128, 0.15);
+  font-size: 0.84em;
+  font-weight: 600;
+}
+
+.demo-badge {
+  border-radius: 999px;
+  padding: 3px 10px;
+  background-color: rgba(53, 132, 228, 0.18);
+  color: #1c71d8;
+  font-size: 0.78em;
+  font-weight: 700;
+}
+
+.app-tile {
+  padding: 14px 14px;
+  border-radius: 12px;
+  transition: background-color 140ms ease;
+}
+
+.app-icon-badge {
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 11px;
+  background-color: rgba(53, 132, 228, 0.14);
+}
+
+.sidebar-status-box {
+  padding: 10px 12px;
+  margin: 8px 10px 12px 10px;
+  border-radius: 10px;
+  background-color: rgba(128, 128, 128, 0.10);
+}
+
+.step-chip {
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 0.86em;
+  font-weight: 600;
+}
+
+.step-chip-active {
+  background-color: rgba(53, 132, 228, 0.20);
+  color: #1c71d8;
+}
+
+.log-card {
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+
+.log-textview {
+  font-family: monospace;
+  font-size: 0.88em;
+  background: transparent;
+}
