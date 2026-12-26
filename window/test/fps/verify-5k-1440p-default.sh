@@ -39,6 +39,58 @@ cd "$ROOT"
 say() { echo "[$(date +%T)] $*"; }
 gssh() { CORONA_SSH_PORT=2223 "$ROOT/scripts/guest.sh" ssh "$@"; }
 
+cur_pos() {
+  hyprctl cursorpos 2>/dev/null | tr '\n' ' ' | sed 's/ *$//'
+}
+
+run_inj() {
+  local out rc
+  out=$("$INJ" "$@" 2>&1)
+  rc=$?
+  if [ "$rc" != 0 ] || [ -n "$out" ]; then
+    say "  [inject $*] rc=$rc out=${out:-<empty>}"
+  fi
+  return "$rc"
+}
+
+move_and_verify() {
+  local tx=$1 ty=$2 label=${3:-move} pos px py dx dy
+  run_inj move "$tx" "$ty" || true
+  pos=$(cur_pos)
+  say "  [$label] move($tx,$ty) -> cursorpos=[$pos]"
+  px=$(echo "$pos" | awk -F'[, ]+' '{print $1}')
+  py=$(echo "$pos" | awk -F'[, ]+' '{print $2}')
+  if [[ "$px" =~ ^-?[0-9]+$ ]] && [[ "$py" =~ ^-?[0-9]+$ ]]; then
+    dx=$((px - tx)); [ "$dx" -lt 0 ] && dx=$((-dx))
+    dy=$((py - ty)); [ "$dy" -lt 0 ] && dy=$((-dy))
+    if [ "$dx" -gt 4 ] || [ "$dy" -gt 4 ]; then
+      say "  [$label] WARN: cursorpos=($px,$py) missed target ($tx,$ty) by ($dx,$dy); retrying once"
+      run_inj move "$tx" "$ty" || true
+      pos=$(cur_pos)
+      say "  [$label] retry move($tx,$ty) -> cursorpos=[$pos]"
+    fi
+  else
+    say "  [$label] WARN: could not parse cursorpos=[$pos]; retrying once"
+    run_inj move "$tx" "$ty" || true
+    pos=$(cur_pos)
+    say "  [$label] retry move($tx,$ty) -> cursorpos=[$pos]"
+  fi
+}
+
+ensure_pointer_hold() {
+  local hp=""
+  [ -f "$OUT/pids/hold.pid" ] && hp=$(cat "$OUT/pids/hold.pid" 2>/dev/null || true)
+  if [ -n "$hp" ] && kill -0 "$hp" 2>/dev/null; then
+    say "  pointer hold alive (pid=$hp)"
+  else
+    say "  WARN: pointer hold dead (pid=${hp:-none}); restarting"
+    (setsid "$INJ" pointer hold 0 0 >/dev/null 2>&1 < /dev/null & echo $! > "$OUT/pids/hold.pid")
+    sleep 0.3
+    hp=$(cat "$OUT/pids/hold.pid" 2>/dev/null || true)
+    say "  pointer hold restarted (pid=${hp:-none})"
+  fi
+}
+
 FAILS=0
 CHECKS=()
 rec_check() {
@@ -401,6 +453,18 @@ elif mode == "desktop_bar_diff":
     ok = (w1, h1) == (5120, 2880) and pill_pct >= 15.0 and left_pct < 20.0 and right_pct < 20.0
     print(f"status={'PASS' if ok else 'FAIL'} pill_diff={pill_pct:.1f}% left_diff={left_pct:.1f}% right_diff={right_pct:.1f}% pill={px},{ry}+{pw}x30")
     sys.exit(0 if ok else 2)
+elif mode == "sidebar_strip":
+    import math
+    w, h, b, buf = load_png(sys.argv[2])
+    tx, ty = int(sys.argv[3]), int(sys.argv[4])
+    sc = max(1, round(w / 2560))
+    lm, lv = region_luma(w, h, b, buf, (tx + 30) * sc, (ty + 180) * sc, (tx + 160) * sc, (ty + 600) * sc, 4)
+    mm, mv = region_luma(w, h, b, buf, (tx + 800) * sc, (ty + 300) * sc, (tx + 1400) * sc, (ty + 900) * sc, 8)
+    ls, ms = math.sqrt(lv), math.sqrt(mv)
+    delta = lm - mm
+    is_open = (lm > 200.0 and delta > 60.0 and ls < 60.0)
+    print(f"open={1 if is_open else 0} left_mean={lm:.1f} left_std={ls:.1f} mid_mean={mm:.1f} mid_std={ms:.1f} delta={delta:.1f}")
+    sys.exit(0)
 PY
 }
 
@@ -488,25 +552,35 @@ read -r ow oh opw oph osc <<< "${open_disp:-0 0 0 0 0}"
 rec_check "$(echo "$agent_args" | grep -q 'display=2560x1470@1' && echo 1 || echo 0)" "phase_a_agent_display_arg" "args=$agent_args"
 rec_check "$([ "$ow" = 2560 ] && [ "$oh" = 1470 ] && [ "$opw" = 2560 ] && [ "$oph" = 1470 ] && [ "$osc" = 1 ] && echo 1 || echo 0)" "phase_a_guest_2560x1470_1x" "pt=${ow}x${oh} px=${opw}x${oph} sc=$osc"
 
-# Idempotently close Safari's left Tab/Bookmarks sidebar if open (never opens it if already hidden)
-say "  Phase A0: closing Safari sidebar if open"
-sb_state=$(gssh 'osascript <<'\''APPLESCRIPT'\''
-tell application "System Events"
-  tell process "Safari"
-    set vm to menu "View" of menu bar 1
-    if exists menu item "Hide Sidebar" of vm then
-      click menu item "Hide Sidebar" of vm
-      return "closed:Hide Sidebar"
-    else if exists menu item "Hide Tab Group Sidebar" of vm then
-      click menu item "Hide Tab Group Sidebar" of vm
-      return "closed:Hide Tab Group Sidebar"
-    else
-      return "already_hidden"
-    end if
-  end tell
-end tell
-APPLESCRIPT' 2>/dev/null | tail -n 1 || echo "skipped")
-say "  Safari sidebar: ${sb_state:-skipped}"
+# Idempotently close Safari's left Tab/Bookmarks sidebar if open using a TCC-free pixel check
+# on the dark full.html page (bright uniform left strip vs dark center content -> Cmd+Shift+L).
+say "  Phase A0: checking Safari sidebar on full.html (TCC-free pixel check)"
+gssh "open -a Safari http://10.0.2.2:8099/full.html" >/dev/null 2>&1 || true
+sleep 3.5
+if grim -o HEADLESS-1 "$OUT/shot-sidebar-before.png" 2>/dev/null; then
+  sb_before=$(check_png_stats sidebar_strip "$OUT/shot-sidebar-before.png" "$tx" "$ty" "$tw" "$th" 2>/dev/null || echo "open=0 err=1")
+  say "  Safari sidebar before: $sb_before"
+  case "$sb_before" in
+    open=1*)
+      say "  Safari sidebar detected open — clicking Safari center ($cx,$cy) and sending Cmd+Shift+L"
+      run_inj click "$cx" "$cy" || true
+      sleep 0.3
+      run_inj key +125 +42 38 -42 -125 || true
+      sleep 0.9
+      if grim -o HEADLESS-1 "$OUT/shot-sidebar-after.png" 2>/dev/null; then
+        sb_after=$(check_png_stats sidebar_strip "$OUT/shot-sidebar-after.png" "$tx" "$ty" "$tw" "$th" 2>/dev/null || echo "open=0 err=1")
+        say "  Safari sidebar after:  $sb_after"
+      else
+        say "  Safari sidebar after: grim failed"
+      fi
+      ;;
+    *)
+      say "  Safari sidebar: already closed (no keystroke sent)"
+      ;;
+  esac
+else
+  say "  Safari sidebar: skipped (grim failed)"
+fi
 sleep 0.5
 
 # Measure scroll.html (2.5s warmup + 12s)
@@ -637,19 +711,48 @@ reims_geom() {
 import json, re, sys
 cs = [c for c in json.load(sys.stdin) if re.match(r"^reims", c.get("class") or "")]
 if not cs:
-    print("0 0 0 0 0")
+    print("none 0 0 0 0 0")
 else:
     c = cs[0]
-    print(c["at"][0], c["at"][1], c["size"][0], c["size"][1], 1 if c.get("floating") else 0)
-' 2>/dev/null || echo "0 0 0 0 0"
+    print(c.get("address", "none"), c["at"][0], c["at"][1], c["size"][0], c["size"][1], 1 if c.get("floating") else 0)
+' 2>/dev/null || echo "none 0 0 0 0 0"
 }
-read -r rx ry rw rh flt0 < <(reims_geom)
+focus_reims() {
+  local addr=$1
+  if [ -n "$addr" ] && [ "$addr" != "none" ]; then
+    hyprctl dispatch "hl.dsp.focus({ window = 'address:$addr' })" >/dev/null 2>&1 || true
+    hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1 || true
+  fi
+  sleep 0.2
+  local aw
+  aw=$(hyprctl activewindow -j 2>/dev/null | python3 -c '
+import json, sys
+try:
+    w = json.load(sys.stdin)
+    cls = w.get("class", "")
+    adr = w.get("address", "")
+    ws = w.get("workspace", {}).get("id", "")
+    print(f"class={cls} addr={adr} ws={ws}")
+except Exception:
+    print("parse_err")
+' 2>/dev/null || echo "err")
+  say "  focus_reims($addr): active=[$aw] cursorpos=[$(cur_pos)]"
+}
+
+ensure_pointer_hold
+read -r raddr rx ry rw rh flt0 < <(reims_geom)
+say "  Phase C2 reims_geom: addr=$raddr pos=${rx},${ry} size=${rw}x${rh} flt=$flt0"
+focus_reims "$raddr"
+
 bar_shown0=$(grep -aEc 'desktop bar shown' "$QL" 2>/dev/null || true); bar_shown0=${bar_shown0:-0}
 bar_cx=$((rx + rw / 2))
-"$INJ" move "$bar_cx" $((ry + 3)) >/dev/null 2>&1
-sleep 0.45
+run_inj move "$bar_cx" $((ry + 200)) || true
+sleep 0.15
+say "  [bar-approach] move($bar_cx,$((ry + 200))) -> cursorpos=[$(cur_pos)]"
+move_and_verify "$bar_cx" $((ry + 3)) "bar-reveal"
+sleep 0.5
 bar_shown1=$(grep -aEc 'desktop bar shown' "$QL" 2>/dev/null || true); bar_shown1=${bar_shown1:-0}
-rec_check "$([ "$bar_shown1" -gt "$bar_shown0" ] && echo 1 || echo 0)" "phase_c_desktop_bar_shown" "shown=$bar_shown0->$bar_shown1 at=($bar_cx,$((ry+3)))"
+rec_check "$([ "$bar_shown1" -gt "$bar_shown0" ] && echo 1 || echo 0)" "phase_c_desktop_bar_shown" "shown=$bar_shown0->$bar_shown1 at=($bar_cx,$((ry+3))) cursorpos=[$(cur_pos)]"
 
 grim -o HEADLESS-1 "$OUT/shot-desktop-bar.png" 2>/dev/null || { say "FATAL: grim shot-desktop-bar failed"; cleanup; exit 1; }
 vis_bar=$(check_png_stats desktop_bar_diff "$OUT/shot-desktop-tiled.png" "$OUT/shot-desktop-bar.png" "$rx" "$ry" "$rw"); rc_vbar=$?
@@ -659,21 +762,29 @@ rec_check "$([ "$rc_vbar" = 0 ] && echo 1 || echo 0)" "phase_c_desktop_bar_visua
 pill_w=$((rw - 16)); [ "$pill_w" -gt 240 ] && pill_w=240; [ "$pill_w" -lt 112 ] && pill_w=112
 pill_x=$((rx + (rw - pill_w) / 2))
 float_cx=$((pill_x + pill_w - 8 - 28 - 4 - 14))
-"$INJ" click "$float_cx" $((ry + 15)) >/dev/null 2>&1
+say "  [float-click] clicking ($float_cx,$((ry + 15))) cursorpos_before=[$(cur_pos)]"
+run_inj click "$float_cx" $((ry + 15)) || true
 sleep 0.7
-read -r fx0 fy0 fw0 fh0 flt1 < <(reims_geom)
+read -r raddr1 fx0 fy0 fw0 fh0 flt1 < <(reims_geom)
+say "  [float-click] after cursorpos=[$(cur_pos)] geom=($raddr1 ${fx0},${fy0} ${fw0}x${fh0} flt=$flt1)"
 rec_check "$([ "$flt1" != "$flt0" ] && echo 1 || echo 0)" "phase_c_desktop_bar_float_toggle" "floating=$flt0->$flt1 pos=${fx0},${fy0} size=${fw0}x${fh0}"
 
 # Re-hover top center of the floating window and drag the pill grip (native xdg_toplevel_move)
 if [ "$flt1" = 1 ] && [ "$fw0" -gt 200 ]; then
+  focus_reims "$raddr1"
   f_cx=$((fx0 + fw0 / 2))
-  "$INJ" move "$f_cx" $((fy0 + 3)) >/dev/null 2>&1
-  sleep 0.45
+  run_inj move "$f_cx" $((fy0 + 200)) || true
+  sleep 0.15
+  say "  [drag-approach] move($f_cx,$((fy0 + 200))) -> cursorpos=[$(cur_pos)]"
+  move_and_verify "$f_cx" $((fy0 + 3)) "drag-bar-reveal"
+  sleep 0.5
   drag_x=$((f_cx - 40))
   drag_y=$((fy0 + 15))
-  "$INJ" drag "$drag_x" "$drag_y" $((drag_x + 110)) $((drag_y + 70)) 12 >/dev/null 2>&1
+  say "  [drag] dragging ($drag_x,$drag_y)->($((drag_x + 110)),$((drag_y + 70))) cursorpos_before=[$(cur_pos)]"
+  run_inj drag "$drag_x" "$drag_y" $((drag_x + 110)) $((drag_y + 70)) 12 || true
   sleep 0.5
-  read -r fx1 fy1 fw1 fh1 flt2 < <(reims_geom)
+  read -r _ fx1 fy1 fw1 fh1 flt2 < <(reims_geom)
+  say "  [drag] after cursorpos=[$(cur_pos)] geom=(${fx1},${fy1} ${fw1}x${fh1} flt=$flt2)"
   dx=$((fx1 - fx0)); [ "$dx" -lt 0 ] && dx=$((-dx))
   dy=$((fy1 - fy0)); [ "$dy" -lt 0 ] && dy=$((-dy))
   rec_check "$([ "$dx" -ge 30 ] || [ "$dy" -ge 20 ] && echo 1 || echo 0)" "phase_c_desktop_bar_drag_move" "pos=${fx0},${fy0}->${fx1},${fy1} delta=${dx},${dy}"
@@ -682,7 +793,7 @@ else
 fi
 
 # Move pointer away from top edge and wait for auto-hide
-"$INJ" move $((rx + rw / 2)) $((ry + rh / 2)) >/dev/null 2>&1
+run_inj move $((rx + rw / 2)) $((ry + rh / 2)) || true
 sleep 0.8
 
 # Save final logs and tear down cleanly
