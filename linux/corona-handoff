@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+"""Safe Linux handoff handler for URLs and shared files requested by macOS.
+
+Validates URLs against a strict scheme allowlist (default: http, https, mailto)
+and rejects control characters and shell metacharacters. Translates guest file
+paths under a shared mount prefix to host Linux paths with realpath containment
+checks to block '..' traversal and symlink escapes. Invokes xdg-open (or
+CORONA_XDG_OPEN) via argv list without a shell.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import os
+import posixpath
+import re
+import subprocess
+import sys
+import urllib.parse
+
+DEFAULT_ALLOWED_SCHEMES: tuple[str, ...] = ("http", "https", "mailto")
+FORBIDDEN_SCHEMES: frozenset[str] = frozenset(
+    {"file", "javascript", "data", "vbscript", "blob", "about", "cmd", "sh"}
+)
+MAX_URL_LENGTH = 8192
+
+SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*$")
+RAW_SCHEME_PREFIX_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):")
+# Shell metacharacters that must never appear in a handoff URL.
+SHELL_META_RE = re.compile(r"""[`$;|<>\\"'(){}*!^]""")
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+MAILTO_ADDR_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$")
+
+
+class HandoffError(Exception):
+    """Raised when a URL or file path fails security validation."""
+
+
+def parse_allowed_schemes(raw: str | None) -> frozenset[str]:
+    """Parse and validate a comma-separated scheme allowlist."""
+    if raw is None or not raw.strip():
+        return frozenset(DEFAULT_ALLOWED_SCHEMES)
+
+    schemes: set[str] = set()
+    for part in raw.split(","):
+        scheme = part.strip().lower()
+        if not scheme:
+            continue
+        if not SCHEME_RE.match(scheme):
+            raise HandoffError(f"Invalid scheme in allowlist: {scheme!r}")
+        if scheme in FORBIDDEN_SCHEMES:
+            raise HandoffError(f"Scheme {scheme!r} is permanently forbidden")
+        schemes.add(scheme)
+
+    if not schemes:
+        raise HandoffError("Allowed scheme list cannot be empty")
+    return frozenset(schemes)
+
+
+def validate_hostname(host: str) -> None:
+    """Validate an HTTP(S) hostname, IPv4 address, or IPv6 address."""
+    if not host or len(host) > 253:
+        raise HandoffError("URL hostname is empty or too long")
+    try:
+        ipaddress.ip_address(host)
+        return
+    except ValueError:
+        pass
+    if not HOSTNAME_RE.match(host):
+        raise HandoffError(f"Invalid URL hostname: {host!r}")
+
+
+def validate_url(url: str, allowed_schemes: frozenset[str]) -> str:
+    """Validate a URL against scheme allowlist, control chars, and shell metachars."""
+    if not url:
+        raise HandoffError("URL must not be empty")
+    if len(url) > MAX_URL_LENGTH:
+        raise HandoffError(f"URL exceeds maximum length ({MAX_URL_LENGTH} bytes)")
+
+    if CONTROL_CHAR_RE.search(url) or any(ch.isspace() for ch in url):
+        raise HandoffError("URL contains control characters or whitespace")
+
+    if SHELL_META_RE.search(url):
+        raise HandoffError("URL contains disallowed shell metacharacters")
+
+    if "&&" in url:
+        raise HandoffError("URL contains disallowed '&&' sequence")
+
+    prefix_match = RAW_SCHEME_PREFIX_RE.match(url)
+    if not prefix_match:
+        raise HandoffError("URL is missing a valid scheme")
+
+    scheme = prefix_match.group(1).lower()
+    if scheme in FORBIDDEN_SCHEMES or scheme not in allowed_schemes:
+        raise HandoffError(f"URL scheme {scheme!r} is not allowed")
+
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != scheme:
+        raise HandoffError("URL scheme mismatch during parsing")
+
+    # Reject '&' outside the query component (only allowed as query param separator).
+    non_query_parts = (parsed.scheme, parsed.netloc, parsed.path, parsed.fragment)
+    if any("&" in part for part in non_query_parts):
+        raise HandoffError("URL contains '&' outside query parameters")
+
+    # Brackets are only permitted around a valid IPv6 host literal in netloc.
+    if any("[" in p or "]" in p for p in (parsed.path, parsed.query, parsed.fragment)):
+        raise HandoffError("URL contains disallowed bracket characters")
+
+    if scheme in ("http", "https"):
+        if not url[len(scheme) + 1 :].startswith("//"):
+            raise HandoffError(f"{scheme} URL must use '{scheme}://'")
+        if not parsed.netloc:
+            raise HandoffError(f"{scheme} URL is missing host")
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise HandoffError(f"{scheme} URL must not contain userinfo")
+        if ("[" in parsed.netloc) != ("]" in parsed.netloc):
+            raise HandoffError("Malformed bracket in URL host")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise HandoffError(f"Invalid port in URL: {exc}") from exc
+        if port is not None and not (1 <= port <= 65535):
+            raise HandoffError("URL port out of range")
+        host = parsed.hostname or ""
+        validate_hostname(host)
+    elif scheme == "mailto":
+        if parsed.netloc or "[" in url or "]" in url:
+            raise HandoffError("mailto URL must not have an authority or brackets")
+        recipients = [addr for addr in parsed.path.split(",") if addr]
+        if not recipients or any(not MAILTO_ADDR_RE.match(addr) for addr in recipients):
+            raise HandoffError("mailto URL has invalid recipient address")
+    else:
+        if "[" in url or "]" in url:
+            raise HandoffError("URL contains disallowed bracket characters")
+
+    return url
+
+
+def translate_guest_file(guest_path: str, guest_root: str, host_root: str) -> str:
+    """Map a guest POSIX path under guest_root to a contained real path under host_root."""
+    for label, val in (
+        ("guest path", guest_path),
+        ("guest root", guest_root),
+        ("host root", host_root),
+    ):
+        if not val:
+            raise HandoffError(f"{label} must not be empty")
+        if CONTROL_CHAR_RE.search(val):
+            raise HandoffError(f"{label} contains disallowed control characters")
+
+    if not guest_path.startswith("/"):
+        raise HandoffError("Guest path must be an absolute POSIX path")
+    if not guest_root.startswith("/"):
+        raise HandoffError("Guest root must be an absolute POSIX path")
+
+    # Reject explicit '..' traversal components before normalization.
+    if ".." in guest_path.split("/"):
+        raise HandoffError("Guest path contains disallowed '..' traversal segment")
+    if ".." in guest_root.split("/"):
+        raise HandoffError("Guest root contains disallowed '..' segment")
+
+    norm_guest_root = posixpath.normpath(guest_root)
+    norm_guest_path = posixpath.normpath(guest_path)
+
+    if norm_guest_root == "/":
+        rel_path = norm_guest_path.lstrip("/")
+    else:
+        prefix = norm_guest_root + "/"
+        if norm_guest_path == norm_guest_root:
+            rel_path = ""
+        elif norm_guest_path.startswith(prefix):
+            rel_path = norm_guest_path[len(prefix) :]
+        else:
+            raise HandoffError(
+                f"Guest path {guest_path!r} is outside guest root {norm_guest_root!r}"
+            )
+
+    host_root_real = os.path.realpath(os.path.expanduser(host_root))
+    if not os.path.isdir(host_root_real):
+        raise HandoffError(f"Host root does not exist or is not a directory: {host_root_real!r}")
+
+    candidate = os.path.join(host_root_real, rel_path) if rel_path else host_root_real
+    candidate_real = os.path.realpath(candidate)
+
+    try:
+        common = os.path.commonpath([host_root_real, candidate_real])
+    except ValueError as exc:
+        raise HandoffError(f"Path containment check failed: {exc}") from exc
+
+    if common != host_root_real:
+        raise HandoffError("Resolved host path escapes host root (symlink or traversal blocked)")
+
+    if not os.path.exists(candidate_real):
+        raise HandoffError(f"Resolved host path does not exist: {candidate_real!r}")
+
+    return candidate_real
+
+
+def invoke_opener(target: str) -> int:
+    """Invoke xdg-open (or CORONA_XDG_OPEN) via argv list without a shell."""
+    opener = os.environ.get("CORONA_XDG_OPEN", "").strip() or "xdg-open"
+    if CONTROL_CHAR_RE.search(opener):
+        raise HandoffError("CORONA_XDG_OPEN contains disallowed control characters")
+
+    try:
+        proc = subprocess.run([opener, target], check=False, shell=False)
+    except FileNotFoundError:
+        print(f"corona-handoff: opener not found: {opener}", file=sys.stderr)
+        return 127
+    except OSError as exc:
+        print(f"corona-handoff: failed to launch {opener}: {exc}", file=sys.stderr)
+        return 1
+    return proc.returncode
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="corona-handoff",
+        description="Safely open a guest-requested URL or shared file on the Linux host.",
+    )
+    target_group = parser.add_mutually_exclusive_group(required=True)
+    target_group.add_argument(
+        "--url",
+        help="URL to validate and open on the Linux host.",
+    )
+    target_group.add_argument(
+        "--file",
+        dest="guest_file",
+        help="Guest POSIX file path under --guest-root to translate and open.",
+    )
+    parser.add_argument(
+        "--guest-root",
+        default=os.environ.get("CORONA_GUEST_ROOT"),
+        help="Guest shared mount prefix (required with --file unless CORONA_GUEST_ROOT is set).",
+    )
+    parser.add_argument(
+        "--host-root",
+        default=os.environ.get("CORONA_HOST_ROOT"),
+        help="Host directory backing --guest-root (required with --file unless CORONA_HOST_ROOT is set).",
+    )
+    parser.add_argument(
+        "--allow-schemes",
+        default=os.environ.get("CORONA_ALLOWED_SCHEMES"),
+        help="Comma-separated URL scheme allowlist (default: http,https,mailto).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate and print the resolved target without invoking xdg-open.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.url is not None:
+            allowed = parse_allowed_schemes(args.allow_schemes)
+            target = validate_url(args.url, allowed)
+        else:
+            if not args.guest_root or not args.host_root:
+                raise HandoffError("--file requires both --guest-root and --host-root")
+            target = translate_guest_file(args.guest_file, args.guest_root, args.host_root)
+
+        if args.dry_run:
+            print(target)
+            return 0
+        return invoke_opener(target)
+    except HandoffError as exc:
+        print(f"corona-handoff: rejected: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
