@@ -108,6 +108,8 @@ rec_check() {
 # --- Pre-flight checks ---
 avail=$(free -m | awk '/^Mem:/{print $7}')
 [ "${avail:-0}" -ge 9500 ] || { say "REFUSING: ${avail} MB available, need 9500"; exit 1; }
+# Preflight already verified >=9500 MB before 5K headless Hyprland allocates ~1.1 GB.
+export CORONA_MIN_MB=${CORONA_MIN_MB:-8000}
 pgrep -f "[s]cripts/corona (open|start|_watch)|[c]orona-win|[q]emu-system-aarch64" >/dev/null && {
   say "REFUSING: a corona or QEMU session is already running"
   exit 1
