@@ -246,7 +246,7 @@ verify_host_xattr() {
 import os, sys
 path, key, want = sys.argv[1], sys.argv[2], sys.argv[3].encode()
 attrs = os.listxattr(path)
-candidates = [f"user.{key}", key]
+candidates = [f"user.virtiofs.{key}", f"user.{key}", key]
 found = None
 for c in candidates:
     if c in attrs:
@@ -397,10 +397,10 @@ PY
 
     # 6. verify_host_xattr (if filesystem supports user xattrs)
     printf 'hello\n' > "$tmp/xfile"
-    if python3 -c "import os,sys; os.setxattr(sys.argv[1], 'user.$XATTR_KEY', b'$XATTR_VAL')" "$tmp/xfile" 2>/dev/null; then
+    if python3 -c "import os,sys; os.setxattr(sys.argv[1], 'user.virtiofs.$XATTR_KEY', b'$XATTR_VAL')" "$tmp/xfile" 2>/dev/null; then
         if verify_host_xattr "$tmp/xfile" "$XATTR_KEY" "$XATTR_VAL" >/dev/null \
             && ! verify_host_xattr "$tmp/xfile" "$XATTR_KEY" "wrong-val" >/dev/null; then
-            echo "  [PASS] verify_host_xattr"; pass=$((pass + 1))
+            echo "  [PASS] verify_host_xattr (user.virtiofs. prefix)"; pass=$((pass + 1))
         else
             echo "  [FAIL] verify_host_xattr"; fail=$((fail + 1))
         fi
@@ -721,6 +721,12 @@ MNT=/tmp/trackb-vfs-mnt
 mkdir -p \"\$MNT\"
 /sbin/mount_virtiofs '${SHARE_TAG}' \"\$MNT\"
 trap '/sbin/umount \"\$MNT\" >/dev/null 2>&1 || true' EXIT
+echo \"--- guest virtiofs diagnostics ---\"
+id
+mount | grep -i virtiofs || true
+ls -la \"\$MNT\" || true
+stat \"\$MNT/host-to-guest.txt\" || true
+echo \"--- end diagnostics ---\"
 GOT_SHA=\$(shasum -a 256 \"\$MNT/host-to-guest.txt\" | awk '{print \$1}')
 echo \"GUEST_READ_SHA=\$GOT_SHA\"
 printf '%s\n' '${GUEST_PAYLOAD}' > \"\$MNT/guest-to-host.txt\"
