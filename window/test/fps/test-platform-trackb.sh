@@ -286,6 +286,129 @@ restore_vm_toml() {
     mv -f "${vm_toml}.trackb-restore" "$vm_toml"
 }
 
+# Emit the POSIX /bin/sh guest probe script executed inside macOS launchd's
+# Aqua session (gui/<uid>) so mount_virtiofs, read, write, xattr, and umount
+# run outside sshd-keygen-wrapper's TCC boundary.
+emit_guest_vfs_probe_script() {
+    local share_tag=$1 guest_payload=$2 xattr_key=$3 xattr_val=$4
+    cat <<'PROBE_HEAD'
+#!/bin/sh
+set +e
+MNT=/tmp/trackb-vfs-mnt
+PROBE_RC=/tmp/trackb-vfs-probe.rc
+MOUNTED=0
+FINAL_RC=1
+PROBE_HEAD
+    printf "SHARE_TAG='%s'\n" "${share_tag//\'/\'\\\'\'}"
+    printf "GUEST_PAYLOAD='%s'\n" "${guest_payload//\'/\'\\\'\'}"
+    printf "XATTR_KEY='%s'\n" "${xattr_key//\'/\'\\\'\'}"
+    printf "XATTR_VAL='%s'\n" "${xattr_val//\'/\'\\\'\'}"
+    cat <<'PROBE_BODY'
+
+finish() {
+    if [ "$MOUNTED" = 1 ]; then
+        /sbin/umount "$MNT" >/dev/null 2>&1 || true
+    fi
+    printf '%s\n' "$FINAL_RC" > "${PROBE_RC}.tmp"
+    /bin/mv -f "${PROBE_RC}.tmp" "$PROBE_RC"
+}
+trap finish EXIT
+
+/bin/mkdir -p "$MNT"
+if /sbin/mount | /usr/bin/grep -q "$MNT"; then
+    /sbin/umount "$MNT" >/dev/null 2>&1 || true
+fi
+
+/sbin/mount_virtiofs "$SHARE_TAG" "$MNT"
+mrc=$?
+if [ "$mrc" -ne 0 ]; then
+    echo "MOUNT_VIRTIOFS_RC=$mrc"
+    /usr/bin/log show --last 2m --style compact --predicate 'subsystem == "com.apple.TCC" OR eventMessage CONTAINS[c] "virtiofs" OR eventMessage CONTAINS[c] "trackb-vfs"' 2>&1 | /usr/bin/tail -n 60 || true
+    FINAL_RC=$mrc
+    exit "$FINAL_RC"
+fi
+MOUNTED=1
+
+echo "--- guest virtiofs diagnostics (Aqua launchd) ---"
+/usr/bin/id
+/sbin/mount -v | /usr/bin/grep -i virtiofs || /sbin/mount | /usr/bin/grep -i virtiofs || true
+/usr/bin/stat "$MNT" || true
+/bin/ls -la "$MNT" || true
+/usr/bin/stat "$MNT/host-to-guest.txt" || true
+echo "--- end diagnostics ---"
+
+probe_fail=0
+GOT_SHA=$(/usr/bin/shasum -a 256 "$MNT/host-to-guest.txt" | /usr/bin/awk '{print $1}')
+echo "GUEST_READ_SHA=$GOT_SHA"
+if [ -z "$GOT_SHA" ]; then
+    probe_fail=1
+fi
+
+if printf '%s\n' "$GUEST_PAYLOAD" > "$MNT/guest-to-host.txt"; then
+    if /usr/bin/xattr -w "$XATTR_KEY" "$XATTR_VAL" "$MNT/guest-to-host.txt"; then
+        GOT_XATTR=$(/usr/bin/xattr -p "$XATTR_KEY" "$MNT/guest-to-host.txt")
+        echo "GUEST_XATTR=$GOT_XATTR"
+    else
+        probe_fail=1
+    fi
+else
+    probe_fail=1
+fi
+
+if [ "$probe_fail" -ne 0 ]; then
+    echo "--- guest failure diagnostics (before unmount) ---"
+    echo "xattr -l root and host-to-guest.txt:"
+    /usr/bin/xattr -l "$MNT" "$MNT/host-to-guest.txt" 2>&1 || true
+    echo "head probe:"
+    /usr/bin/head -c 32 "$MNT/host-to-guest.txt" 2>&1 || true
+    echo ""
+    echo "unified log (TCC / virtiofs / trackb-vfs, last 2m):"
+    /usr/bin/log show --last 2m --style compact --predicate 'subsystem == "com.apple.TCC" OR eventMessage CONTAINS[c] "virtiofs" OR eventMessage CONTAINS[c] "trackb-vfs"' 2>&1 | /usr/bin/tail -n 60 || true
+    echo "--- end failure diagnostics ---"
+fi
+
+/sbin/umount "$MNT"
+urc=$?
+if [ "$urc" -eq 0 ]; then
+    MOUNTED=0
+else
+    echo "UMOUNT_RC=$urc"
+    probe_fail=1
+fi
+
+FINAL_RC=$probe_fail
+exit "$FINAL_RC"
+PROBE_BODY
+}
+
+# Emit the one-shot LaunchAgent plist for macOS Aqua domain (gui/<uid>).
+emit_guest_vfs_probe_plist() {
+    local label=$1 script_path=$2 out_path=$3
+    cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>${script_path}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>StandardOutPath</key>
+  <string>${out_path}</string>
+  <key>StandardErrorPath</key>
+  <string>${out_path}</string>
+</dict>
+</plist>
+PLIST
+}
+
 # ---------------------------------------------------------------------------
 # Offline self-test suite (NEVER starts a VM or touches real VMs)
 # ---------------------------------------------------------------------------
@@ -425,6 +548,29 @@ PY
         echo "  [PASS] find_virtiofsd honors REIMS_VIRTIOFSD"; pass=$((pass + 1))
     else
         echo "  [FAIL] find_virtiofsd"; fail=$((fail + 1))
+    fi
+
+    # 9. Aqua LaunchAgent probe script & plist emitters
+    emit_guest_vfs_probe_script "$SHARE_TAG" "payload-1" "$XATTR_KEY" "$XATTR_VAL" > "$tmp/probe.sh"
+    emit_guest_vfs_probe_plist "com.corona.trackb-vfs-probe" "/tmp/trackb-vfs-probe.sh" "/tmp/trackb-vfs-probe.out" > "$tmp/probe.plist"
+    if sh -n "$tmp/probe.sh" \
+        && grep -q '/usr/bin/log show' "$tmp/probe.sh" \
+        && ! grep -Eq '(^|[[:space:]])log show' "$tmp/probe.sh" \
+        && python3 - "$tmp/probe.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    d = plistlib.load(f)
+assert d["Label"] == "com.corona.trackb-vfs-probe"
+assert d["RunAtLoad"] is True
+assert d["LimitLoadToSessionType"] == "Aqua"
+assert d["ProgramArguments"] == ["/bin/sh", "/tmp/trackb-vfs-probe.sh"]
+assert d["StandardOutPath"] == "/tmp/trackb-vfs-probe.out"
+assert d["StandardErrorPath"] == "/tmp/trackb-vfs-probe.out"
+PY
+    then
+        echo "  [PASS] Aqua LaunchAgent probe script & plist emitters"; pass=$((pass + 1))
+    else
+        echo "  [FAIL] Aqua LaunchAgent probe script & plist emitters"; fail=$((fail + 1))
     fi
 
     echo "== self-test result: $pass passed, $fail failed =="
@@ -716,59 +862,75 @@ if [ "$SKIP_VIRTIOFS" = 0 ]; then
         > "$OUT/virtiofs-ioreg.txt" 2>&1 || true
     say "guest virtiofs ioreg matches: $(wc -l < "$OUT/virtiofs-ioreg.txt")"
 
-    # Mount share in guest, verify host->guest read, write guest->host + xattr, unmount
+    # Mount share and verify host->guest read, guest->host write + xattr, and unmount
+    # from a one-shot LaunchAgent in the logged-in Aqua session (gui/<uid>) so the
+    # operations run outside sshd-keygen-wrapper's macOS TCC removable-volume boundary.
     GUEST_PAYLOAD="trackb-guest-to-host-$(date +%s)-sip-on"
-    guest_vfs_out=$(gssh "set +e
-MNT=/tmp/trackb-vfs-mnt
-mkdir -p \"\$MNT\"
-/sbin/mount_virtiofs '${SHARE_TAG}' \"\$MNT\"
-rc=\$?
-if [ \$rc -ne 0 ]; then
-    echo \"MOUNT_VIRTIOFS_RC=\$rc\"
-    exit \$rc
+    PROBE_LABEL="com.corona.trackb-vfs-probe"
+    probe_sh_b64=$(emit_guest_vfs_probe_script "$SHARE_TAG" "$GUEST_PAYLOAD" "$XATTR_KEY" "$XATTR_VAL" \
+        | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
+    probe_plist_b64=$(emit_guest_vfs_probe_plist "$PROBE_LABEL" "/tmp/trackb-vfs-probe.sh" "/tmp/trackb-vfs-probe.out" \
+        | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
+
+    guest_vfs_out=$(gssh /bin/sh -s -- "$PROBE_LABEL" "$probe_sh_b64" "$probe_plist_b64" <<'GUEST_LAUNCHER' 2>&1
+set +e
+LABEL="$1"
+PROBE_SH_B64="$2"
+PROBE_PLIST_B64="$3"
+UID_NUM=$(/usr/bin/id -u)
+DOMAIN="gui/$UID_NUM"
+PROBE_SH="/tmp/trackb-vfs-probe.sh"
+PROBE_PLIST="/tmp/com.corona.trackb-vfs-probe.plist"
+PROBE_OUT="/tmp/trackb-vfs-probe.out"
+PROBE_RC="/tmp/trackb-vfs-probe.rc"
+
+cleanup_probe() {
+    /bin/launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+    /bin/rm -f "$PROBE_SH" "$PROBE_PLIST" "$PROBE_OUT" "$PROBE_RC" "${PROBE_RC}.tmp"
+}
+trap cleanup_probe EXIT
+
+/bin/launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+/bin/rm -f "$PROBE_SH" "$PROBE_PLIST" "$PROBE_OUT" "$PROBE_RC" "${PROBE_RC}.tmp"
+
+printf '%s' "$PROBE_SH_B64" | /usr/bin/base64 -D > "$PROBE_SH"
+/bin/chmod 755 "$PROBE_SH"
+printf '%s' "$PROBE_PLIST_B64" | /usr/bin/base64 -D > "$PROBE_PLIST"
+/bin/chmod 644 "$PROBE_PLIST"
+
+echo "--- bootstrapping Aqua LaunchAgent $DOMAIN/$LABEL ---"
+/bin/launchctl bootstrap "$DOMAIN" "$PROBE_PLIST" 2>&1
+brc=$?
+if [ "$brc" -ne 0 ]; then
+    echo "LAUNCHCTL_BOOTSTRAP_RC=$brc"
+    /bin/launchctl print "$DOMAIN" 2>&1 | /usr/bin/head -n 30 || true
+    exit "$brc"
 fi
-trap '/sbin/umount \"\$MNT\" >/dev/null 2>&1 || true' EXIT
-echo \"--- guest virtiofs diagnostics ---\"
-id
-mount -v | grep -i virtiofs || mount | grep -i virtiofs || true
-stat \"\$MNT\" || true
-ls -la \"\$MNT\" || true
-stat \"\$MNT/host-to-guest.txt\" || true
-echo \"--- end diagnostics ---\"
-probe_fail=0
-GOT_SHA=\$(shasum -a 256 \"\$MNT/host-to-guest.txt\" | awk '{print \$1}')
-rc=\$?
-echo \"GUEST_READ_SHA=\$GOT_SHA\"
-if [ \$rc -ne 0 ] || [ -z \"\$GOT_SHA\" ]; then
-    probe_fail=1
-fi
-if printf '%s\n' '${GUEST_PAYLOAD}' > \"\$MNT/guest-to-host.txt\"; then
-    if xattr -w '${XATTR_KEY}' '${XATTR_VAL}' \"\$MNT/guest-to-host.txt\"; then
-        GOT_XATTR=\$(xattr -p '${XATTR_KEY}' \"\$MNT/guest-to-host.txt\")
-        echo \"GUEST_XATTR=\$GOT_XATTR\"
-    else
-        probe_fail=1
-    fi
+
+waited=0
+while [ ! -f "$PROBE_RC" ] && [ "$waited" -lt 40 ]; do
+    /bin/sleep 0.5
+    waited=$((waited + 1))
+done
+
+if [ -f "$PROBE_OUT" ]; then
+    /bin/cat "$PROBE_OUT"
 else
-    probe_fail=1
+    echo "PROBE_OUT_MISSING=1"
 fi
-if [ \$probe_fail -ne 0 ]; then
-    echo \"--- guest failure diagnostics (before unmount) ---\"
-    echo \"xattr -l root and host-to-guest.txt:\"
-    xattr -l \"\$MNT\" \"\$MNT/host-to-guest.txt\" 2>&1 || true
-    echo \"head probe:\"
-    head -c 32 \"\$MNT/host-to-guest.txt\" 2>&1 || true
-    echo \"\"
-    echo \"mount_virtiofs usage:\"
-    /sbin/mount_virtiofs 2>&1 || true
-    echo \"unified log (TCC / virtiofs / trackb-vfs, last 2m):\"
-    log show --last 2m --style compact --predicate 'subsystem == \"com.apple.TCC\" OR eventMessage CONTAINS[c] \"virtiofs\" OR eventMessage CONTAINS[c] \"trackb-vfs\"' 2>&1 | tail -n 60 || true
-    echo \"--- end failure diagnostics ---\"
+
+if [ ! -f "$PROBE_RC" ]; then
+    echo "PROBE_TIMEOUT=1"
+    /bin/launchctl print "$DOMAIN/$LABEL" 2>&1 | /usr/bin/head -n 40 || true
+    /usr/bin/log show --last 2m --style compact --predicate 'subsystem == "com.apple.TCC" OR eventMessage CONTAINS[c] "virtiofs" OR eventMessage CONTAINS[c] "trackb-vfs"' 2>&1 | /usr/bin/tail -n 60 || true
+    exit 1
 fi
-/sbin/umount \"\$MNT\"
-trap - EXIT
-exit \$probe_fail
-" 2>&1) || vfs_ok=0
+
+rc=$(/bin/cat "$PROBE_RC")
+echo "PROBE_RC=$rc"
+exit "${rc:-1}"
+GUEST_LAUNCHER
+    ) || vfs_ok=0
     printf '%s\n' "$guest_vfs_out" | tee "$OUT/virtiofs-guest.log"
 
     # Extract virtiofsd debug log lines from qemu.log right after Check (a)
