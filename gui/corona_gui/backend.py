@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from .config import (
+    DEFAULT_GUEST_SHARED_ROOT,
     STOCK_APPLE_APP_NAMES,
     STOCK_APPLE_BUNDLE_IDS,
     CoronaConfig,
@@ -380,6 +381,34 @@ def resolve_sync_apps_bin(
     return which_fn("corona-sync-apps")
 
 
+def resolve_wake_launch_bin(
+    *,
+    env: Mapping[str, str] | None = None,
+    sync_bin: str | None = None,
+    repo_root: Path | None = None,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> str | None:
+    """Locate corona-wake-launch (env override, sibling of sync_bin, repo linux/, or PATH)."""
+    e = env if env is not None else os.environ
+    override = (e.get("CORONA_WAKE_LAUNCH_BIN") or "").strip()
+    if override:
+        return override
+
+    if sync_bin:
+        sibling = Path(sync_bin).expanduser().parent / "corona-wake-launch"
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return str(sibling)
+        if "/" in sync_bin:
+            return None
+
+    root = repo_root if repo_root is not None else repo_root_from_module()
+    local_bin = root / "linux" / "corona-wake-launch"
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+
+    return which_fn("corona-wake-launch")
+
+
 def resolve_reims_bin(
     *,
     env: Mapping[str, str] | None = None,
@@ -399,6 +428,7 @@ def build_launch_env(config: CoronaConfig) -> dict[str, str]:
     }
     if cfg.virtiofs_home and cfg.shared_folder_path:
         env["CORONA_HOST_ROOT"] = str(Path(cfg.shared_folder_path).expanduser())
+        env["CORONA_GUEST_ROOT"] = DEFAULT_GUEST_SHARED_ROOT
     return env
 
 
@@ -650,6 +680,7 @@ class CoronaBackend:
         catalog_path: Path | None = None,
         corona_bin: str | None = None,
         sync_apps_bin: str | None = None,
+        wake_launch_bin: str | None = None,
         reims_bin: str | None = None,
         dispatcher: Dispatcher | None = None,
         command_runner: CommandRunner | None = None,
@@ -659,6 +690,7 @@ class CoronaBackend:
         self._catalog_path = get_catalog_path(catalog_path)
         self._corona_bin = corona_bin or resolve_corona_bin()
         self._sync_apps_bin = sync_apps_bin
+        self._wake_launch_bin = wake_launch_bin
         self._reims_bin = reims_bin
         self._dispatcher: Dispatcher = dispatcher or _default_dispatcher
         self._runner: CommandRunner = command_runner or _default_command_runner
@@ -684,6 +716,11 @@ class CoronaBackend:
         if self._sync_apps_bin is not None:
             return self._sync_apps_bin or None
         return resolve_sync_apps_bin()
+
+    def _get_wake_launch_bin(self, sync_bin: str | None = None) -> str | None:
+        if self._wake_launch_bin is not None:
+            return self._wake_launch_bin or None
+        return resolve_wake_launch_bin(sync_bin=sync_bin)
 
     def _get_reims_bin(self) -> str | None:
         if self._reims_bin is not None:
@@ -1138,7 +1175,13 @@ class CoronaBackend:
             chosen_count = len(filtered_payload["apps"])
             stdin_json = json.dumps(filtered_payload)
             sync_bin = self._effective_sync_bin()
-            argv = build_sync_launchers_argv("-", corona_bin=self._corona_bin, sync_bin=sync_bin)
+            launcher_bin = self._get_wake_launch_bin(sync_bin=sync_bin)
+            argv = build_sync_launchers_argv(
+                "-",
+                corona_bin=self._corona_bin,
+                sync_bin=sync_bin,
+                launcher_bin=launcher_bin,
+            )
             if scanned:
                 success_msg = (
                     f"Refreshed {len(apps)} macOS apps · "
@@ -1294,6 +1337,7 @@ class MockCoronaBackend(CoronaBackend):
         self._catalog_path = Path("/dev/null")
         self._corona_bin = "corona"
         self._sync_apps_bin = "corona-sync-apps"
+        self._wake_launch_bin = None
         self._reims_bin = "reims-ctl"
         self._dispatcher: Dispatcher = dispatcher or _default_dispatcher
         self._runner = _default_command_runner

@@ -22,6 +22,7 @@ RAM_GB_MIN = 4
 RAM_GB_MAX = 16
 
 DEFAULT_SHARED_FOLDER = "~/Downloads"
+DEFAULT_GUEST_SHARED_ROOT = "/Volumes/CoronaHost"
 
 THEME_LABELS: dict[str, str] = {
     "system": "Auto (System)",
@@ -504,11 +505,14 @@ def get_config_dir(override: Path | str | None = None) -> Path:
 
 
 def get_config_path(override: Path | str | None = None) -> Path:
-    """Resolve the path to ~/.config/corona/config.json (or $CORONA_CONFIG_FILE)."""
+    """Resolve the path to ~/.config/corona/config.json (or $CORONA_CONFIG_FILE / $CORONA_CONFIG)."""
     if override is not None:
         p = Path(override).expanduser()
         return p if p.suffix == ".json" else p / "config.json"
-    env_cfg = os.environ.get("CORONA_CONFIG_FILE", "").strip()
+    env_cfg = (
+        os.environ.get("CORONA_CONFIG_FILE", "").strip()
+        or os.environ.get("CORONA_CONFIG", "").strip()
+    )
     if env_cfg:
         return Path(env_cfg).expanduser()
     return get_config_dir() / "config.json"

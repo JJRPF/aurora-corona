@@ -978,6 +978,52 @@ class TestHandoffBidirectionalSecurity(unittest.TestCase):
         res = self._run_handoff(["--url", "file:///etc/passwd"], config=bad_cfg)
         self.assertEqual(res.returncode, 2)
 
+    def test_gui_unified_config_keys_shared_folder_and_handoff_toggle(self) -> None:
+        gui_cfg = self.tmp / "gui-config.json"
+        gui_cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "idle_pause_minutes": 15,
+                    "virtiofs_home": True,
+                    "shared_folder_path": str(self.host_root),
+                    "linux_handoff": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_h2g = self._run_handoff(["--host-to-guest", str(self.doc)], config=gui_cfg)
+        self.assertEqual(r_h2g.returncode, 0, r_h2g.stderr)
+        self.assertEqual(r_h2g.stdout.strip(), "/Volumes/CoronaHost/sub dir/plan v1.pdf")
+
+        r_g2h = self._run_handoff(
+            ["--guest-to-host", "/Volumes/CoronaHost/sub dir/plan v1.pdf"],
+            config=gui_cfg,
+        )
+        self.assertEqual(r_g2h.returncode, 0, r_g2h.stderr)
+        self.assertEqual(r_g2h.stdout.strip(), str(self.doc.resolve()))
+
+        # Setting linux_handoff=false blocks macOS -> Linux URL and file handoff cleanly.
+        disabled_cfg = self.tmp / "gui-disabled.json"
+        disabled_cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "virtiofs_home": False,
+                    "shared_folder_path": str(self.host_root),
+                    "linux_handoff": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.open_log.write_text("", encoding="utf-8")
+        r_url_off = self._run_handoff(["--url", "https://aurora-silicon.org/docs"], config=disabled_cfg)
+        self.assertEqual(r_url_off.returncode, 2)
+        self.assertEqual(self.open_log.read_text(encoding="utf-8"), "")
+        # virtiofs_home=false prevents shared_folder_path from exposing host directories.
+        r_share_off = self._run_handoff(["--host-to-guest", str(self.doc)], config=disabled_cfg)
+        self.assertEqual(r_share_off.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -50,7 +50,10 @@ def get_config_path(override: str | None = None) -> Path:
     """Resolve Corona config.json path without hardcoded user paths."""
     if override:
         return Path(override).expanduser()
-    env_cfg = os.environ.get("CORONA_CONFIG", "").strip()
+    env_cfg = (
+        os.environ.get("CORONA_CONFIG", "").strip()
+        or os.environ.get("CORONA_CONFIG_FILE", "").strip()
+    )
     if env_cfg:
         return Path(env_cfg).expanduser()
     xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
@@ -105,12 +108,39 @@ def resolve_share_roots(
         if isinstance(val, str) and val.strip() and cfg_guest is None:
             cfg_guest = val.strip()
 
+    # Corona GUI writes `shared_folder_path` + `virtiofs_home` (bool).
+    if cfg_host is None and config.get("virtiofs_home") is not False:
+        val = config.get("shared_folder_path")
+        if isinstance(val, str) and val.strip():
+            cfg_host = val.strip()
+            if cfg_guest is None:
+                cfg_guest = "/Volumes/CoronaHost"
+
     env_host = os.environ.get("CORONA_HOST_ROOT", "").strip() or None
     env_guest = os.environ.get("CORONA_GUEST_ROOT", "").strip() or None
 
     host_root = (cli_host_root or "").strip() or env_host or cfg_host
     guest_root = (cli_guest_root or "").strip() or env_guest or cfg_guest
     return host_root, guest_root
+
+
+def is_handoff_enabled(config: dict[str, Any]) -> bool:
+    """Return False when macOS -> Linux handoff is explicitly disabled via env or config.json."""
+    env_val = os.environ.get("CORONA_LINUX_HANDOFF", "").strip().lower()
+    if env_val in ("0", "false", "no", "off"):
+        return False
+    if env_val in ("1", "true", "yes", "on"):
+        return True
+    cfg_val = config.get("linux_handoff")
+    if isinstance(cfg_val, bool):
+        return cfg_val
+    if isinstance(cfg_val, str):
+        low = cfg_val.strip().lower()
+        if low in ("0", "false", "no", "off"):
+            return False
+        if low in ("1", "true", "yes", "on"):
+            return True
+    return True
 
 
 def resolve_allowed_schemes_raw(
@@ -424,6 +454,8 @@ def main(argv: list[str] | None = None) -> int:
         config = load_corona_config(args.config)
 
         if args.url is not None:
+            if not is_handoff_enabled(config):
+                raise HandoffError("Linux handoff is disabled in config.json (linux_handoff=false)")
             raw_schemes = resolve_allowed_schemes_raw(args.allow_schemes, config)
             allowed = parse_allowed_schemes(raw_schemes)
             target = validate_url(args.url, allowed)
@@ -444,6 +476,8 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if args.guest_file is not None:
+            if not is_handoff_enabled(config):
+                raise HandoffError("Linux handoff is disabled in config.json (linux_handoff=false)")
             target = translate_guest_file(args.guest_file, guest_root, host_root)
             if args.dry_run:
                 print(target)

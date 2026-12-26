@@ -60,7 +60,10 @@ def get_config_path(override: str | None = None) -> Path:
     """Resolve ~/.config/corona/config.json respecting XDG_CONFIG_HOME."""
     if override:
         return Path(override).expanduser()
-    env_cfg = os.environ.get("CORONA_CONFIG", "").strip()
+    env_cfg = (
+        os.environ.get("CORONA_CONFIG", "").strip()
+        or os.environ.get("CORONA_CONFIG_FILE", "").strip()
+    )
     if env_cfg:
         return Path(env_cfg).expanduser()
     xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()

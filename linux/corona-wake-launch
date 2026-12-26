@@ -46,7 +46,10 @@ def get_config_path(override: str | None = None) -> Path:
     """Resolve ~/.config/corona/config.json respecting XDG_CONFIG_HOME."""
     if override:
         return Path(override).expanduser()
-    env_cfg = os.environ.get("CORONA_CONFIG", "").strip()
+    env_cfg = (
+        os.environ.get("CORONA_CONFIG", "").strip()
+        or os.environ.get("CORONA_CONFIG_FILE", "").strip()
+    )
     if env_cfg:
         return Path(env_cfg).expanduser()
     xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
@@ -113,6 +116,14 @@ def resolve_share_roots(
         val = config.get(k)
         if isinstance(val, str) and val.strip() and cfg_guest is None:
             cfg_guest = val.strip()
+
+    # Corona GUI writes `shared_folder_path` + `virtiofs_home` (bool).
+    if cfg_host is None and config.get("virtiofs_home") is not False:
+        val = config.get("shared_folder_path")
+        if isinstance(val, str) and val.strip():
+            cfg_host = val.strip()
+            if cfg_guest is None:
+                cfg_guest = "/Volumes/CoronaHost"
 
     env_host = os.environ.get("CORONA_HOST_ROOT", "").strip() or None
     env_guest = os.environ.get("CORONA_GUEST_ROOT", "").strip() or None

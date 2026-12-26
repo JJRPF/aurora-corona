@@ -47,9 +47,11 @@ from corona_gui.backend import (  # noqa: E402
     load_app_catalog,
     parse_app_catalog_data,
     resolve_selected_shortcut_keys,
+    resolve_wake_launch_bin,
     smart_default_shortcut_keys,
 )
 from corona_gui.config import (  # noqa: E402
+    DEFAULT_GUEST_SHARED_ROOT,
     DEFAULT_SHARED_FOLDER,
     SCHEMA_VERSION,
     VALID_DISPLAY_QUALITY,
@@ -897,10 +899,18 @@ class TestVMCatalogScanAndGUIReload(unittest.TestCase):
                 plain_icon = resolve_app_icon(by_name["PlainTool"], xdg_data_home=xdg_dir)
                 self.assertEqual(plain_icon.kind, "symbolic")
 
-                # Smart defaults synced third-party apps (Gemini, Autodesk Fusion) to .desktop files.
-                self.assertTrue((xdg_dir / "applications" / "corona-gemini.desktop").is_file())
-                self.assertTrue((xdg_dir / "applications" / "corona-autodesk-fusion.desktop").is_file())
+                # Smart defaults synced third-party apps (Gemini, Autodesk Fusion) to .desktop files
+                # using corona-wake-launch automatically when present alongside corona-sync-apps.
+                gem_desktop = xdg_dir / "applications" / "corona-gemini.desktop"
+                fus_desktop = xdg_dir / "applications" / "corona-autodesk-fusion.desktop"
+                desk_desktop = xdg_dir / "applications" / "corona-desktop.desktop"
+                self.assertTrue(gem_desktop.is_file())
+                self.assertTrue(fus_desktop.is_file())
+                self.assertTrue(desk_desktop.is_file())
                 self.assertFalse((xdg_dir / "applications" / "corona-safari.desktop").is_file())
+                wake_path = str(REPO_ROOT / "linux" / "corona-wake-launch")
+                self.assertIn(f"Exec={wake_path} --app Gemini %f", gem_desktop.read_text(encoding="utf-8"))
+                self.assertIn(f"Exec={wake_path} --desktop", desk_desktop.read_text(encoding="utf-8"))
 
                 # Port 2223 was used for macos-nocopy and no guest path leaked into apps.json.
                 self.assertIn("port=2223", ssh_log.read_text(encoding="utf-8"))
@@ -1201,6 +1211,7 @@ class TestPauseResumeAndSeamlessBackend(unittest.TestCase):
             self.assertEqual(env_passed.get("M2V_MULTIMIP_FEEDBACK_LOOP"), "1")
             self.assertEqual(env_passed.get("CORONA_LINUX_HANDOFF"), "1")
             self.assertEqual(env_passed.get("CORONA_HOST_ROOT"), tmp)
+            self.assertEqual(env_passed.get("CORONA_GUEST_ROOT"), DEFAULT_GUEST_SHARED_ROOT)
             self.assertEqual(backend.status.vm_state, "running")
 
     def test_sync_launchers_invokes_scan_vm_when_running(self) -> None:
@@ -1341,6 +1352,156 @@ class TestPauseResumeAndSeamlessBackend(unittest.TestCase):
         self.assertTrue(res_sync[0].ok)
         self.assertIn("Scanned VM", res_sync[0].message)
         self.assertTrue(any(entry.startswith("sync_launchers:scan_vm:") for entry in backend.action_log))
+
+    def test_wake_launch_bin_resolution_and_argv_wiring(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            sync_bin = tmp / "corona-sync-apps"
+            wake_bin = tmp / "corona-wake-launch"
+            sync_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            sync_bin.chmod(0o755)
+            # Without sibling wake-launch, explicit sync_bin path resolves to None.
+            self.assertIsNone(resolve_wake_launch_bin(env={}, sync_bin=str(sync_bin), which_fn=lambda _: None))
+
+            # Once sibling corona-wake-launch exists, resolve_wake_launch_bin finds it automatically.
+            wake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            wake_bin.chmod(0o755)
+            self.assertEqual(resolve_wake_launch_bin(env={}, sync_bin=str(sync_bin)), str(wake_bin))
+            self.assertEqual(
+                build_sync_launchers_argv(
+                    "-",
+                    corona_bin="/opt/corona",
+                    sync_bin=str(sync_bin),
+                    launcher_bin=str(wake_bin),
+                ),
+                [str(sync_bin), "--corona-bin", "/opt/corona", "--launcher-bin", str(wake_bin), "-"],
+            )
+
+            recorded: list[list[str]] = []
+            catalog = tmp / "apps.json"
+            catalog.write_text(
+                json.dumps({"apps": [{"name": "Pages", "bundle_id": "com.apple.iWork.Pages"}]}),
+                encoding="utf-8",
+            )
+            backend = CoronaBackend(
+                config_path=tmp / "config.json",
+                catalog_path=catalog,
+                corona_bin="/opt/corona",
+                sync_apps_bin=str(sync_bin),
+                command_runner=lambda argv, _t, _s, _e: (recorded.append(list(argv)), CommandOutput(0, "ok"))[1],
+                run_sync=True,
+            )
+            res: list[ActionResult] = []
+            backend.sync_launchers(scan_vm_if_running=False, on_done=res.append)
+            self.assertTrue(res[0].ok)
+            self.assertEqual(
+                recorded[-1],
+                [str(sync_bin), "--corona-bin", "/opt/corona", "--launcher-bin", str(wake_bin), "-"],
+            )
+
+    def test_unified_config_json_alignment_across_linux_ux_scripts(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            shared_dir = tmp / "SharedMac"
+            shared_dir.mkdir()
+            sample = shared_dir / "report.pdf"
+            sample.write_text("demo", encoding="utf-8")
+
+            cfg_path = tmp / "config.json"
+            save_config(
+                CoronaConfig(
+                    idle_pause_minutes=5,
+                    virtiofs_home=True,
+                    shared_folder_path=str(shared_dir),
+                    linux_handoff=True,
+                ),
+                cfg_path,
+            )
+
+            # 1) corona-handoff reads GUI shared_folder_path + virtiofs_home + linux_handoff=true
+            ho_script = str(REPO_ROOT / "linux" / "corona-handoff")
+            p1 = subprocess.run(
+                [sys.executable, ho_script, "--config", str(cfg_path), "--host-to-guest", str(sample)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            self.assertEqual(p1.stdout.strip(), f"{DEFAULT_GUEST_SHARED_ROOT}/report.pdf")
+
+            p2 = subprocess.run(
+                [
+                    sys.executable,
+                    ho_script,
+                    "--config",
+                    str(cfg_path),
+                    "--dry-run",
+                    "--url",
+                    "https://aurora-silicon.org/docs",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            self.assertEqual(p2.stdout.strip(), "https://aurora-silicon.org/docs")
+
+            # 2) corona-wake-launch translates host file via GUI shared_folder_path
+            wl_script = str(REPO_ROOT / "linux" / "corona-wake-launch")
+            p3 = subprocess.run(
+                [
+                    sys.executable,
+                    wl_script,
+                    "--config",
+                    str(cfg_path),
+                    "--dry-run",
+                    "--app",
+                    "Preview",
+                    str(sample),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stderr)
+            self.assertIn(f"{DEFAULT_GUEST_SHARED_ROOT}/report.pdf", p3.stdout)
+
+            # 3) Disabling linux_handoff and virtiofs_home in GUI config is honored by corona-handoff
+            save_config(
+                CoronaConfig(
+                    idle_pause_minutes=0,
+                    virtiofs_home=False,
+                    shared_folder_path=str(shared_dir),
+                    linux_handoff=False,
+                ),
+                cfg_path,
+            )
+            p4 = subprocess.run(
+                [
+                    sys.executable,
+                    ho_script,
+                    "--config",
+                    str(cfg_path),
+                    "--dry-run",
+                    "--url",
+                    "https://aurora-silicon.org/docs",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p4.returncode, 2)
+            self.assertIn("disabled", p4.stderr.lower())
+
+            p5 = subprocess.run(
+                [sys.executable, ho_script, "--config", str(cfg_path), "--host-to-guest", str(sample)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p5.returncode, 2)
 
 
 class TestUIAndModelSmoke(unittest.TestCase):
