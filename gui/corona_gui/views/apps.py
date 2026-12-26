@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Callable
 
 import gi
@@ -14,6 +13,7 @@ from gi.repository import Adw, Gtk, Pango  # noqa: E402
 
 from ..backend import ActionResult, AppEntry, CoronaBackend, VMStatus  # noqa: E402
 from ..config import CoronaConfig  # noqa: E402
+from ..icons import build_app_icon_widget  # noqa: E402
 
 _STATUS_LABELS: dict[str, str] = {
     "stopped": "Stopped",
@@ -38,10 +38,12 @@ class AppsView(Gtk.Box):
         backend: CoronaBackend,
         *,
         on_toast: Callable[[str], None],
+        on_open_shortcuts: Callable[[], None],
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self._backend = backend
         self._on_toast = on_toast
+        self._on_open_shortcuts = on_open_shortcuts
         self._apps: list[AppEntry] = []
         self._is_fallback = False
         self._query = ""
@@ -54,7 +56,7 @@ class AppsView(Gtk.Box):
         self.append(scrolled)
 
         clamp = Adw.Clamp(
-            maximum_size=960,
+            maximum_size=980,
             tightening_threshold=640,
             margin_top=18,
             margin_bottom=24,
@@ -138,8 +140,8 @@ class AppsView(Gtk.Box):
         self._vm_toggle_btn.connect("clicked", self._on_vm_toggle_clicked)
         actions_box.append(self._vm_toggle_btn)
 
-        # ---- Launcher Header + Search + Sync ----
-        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        # ---- Launcher Header + Search + Shortcuts + Sync ----
+        toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         root.append(toolbar)
 
         self._search_entry = Gtk.SearchEntry(
@@ -155,13 +157,22 @@ class AppsView(Gtk.Box):
         self._count_label.set_valign(Gtk.Align.CENTER)
         toolbar.append(self._count_label)
 
+        shortcuts_btn = Gtk.Button()
+        sc_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sc_inner.append(Gtk.Image.new_from_icon_name("view-list-symbolic"))
+        sc_inner.append(Gtk.Label(label="Linux Shortcuts…"))
+        shortcuts_btn.set_child(sc_inner)
+        shortcuts_btn.set_tooltip_text("Choose which macOS apps get Linux menu shortcuts")
+        shortcuts_btn.connect("clicked", lambda _b: self._on_open_shortcuts())
+        toolbar.append(shortcuts_btn)
+
         self._sync_btn = Gtk.Button()
         sync_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         sync_inner.append(Gtk.Image.new_from_icon_name("emblem-synchronizing-symbolic"))
         sync_inner.append(Gtk.Label(label="Sync Linux Launchers"))
         self._sync_btn.set_child(sync_inner)
         self._sync_btn.set_tooltip_text(
-            "Generate XDG .desktop entries in ~/.local/share/applications"
+            "Sync selected macOS apps to XDG .desktop launchers in ~/.local/share/applications"
         )
         self._sync_btn.connect("clicked", self._on_sync_clicked)
         toolbar.append(self._sync_btn)
@@ -283,23 +294,7 @@ class AppsView(Gtk.Box):
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         btn.set_child(row)
 
-        icon_box = Gtk.Box(
-            halign=Gtk.Align.CENTER,
-            valign=Gtk.Align.CENTER,
-        )
-        icon_box.add_css_class("app-icon-badge")
-        if app.icon_png and Path(app.icon_png).is_file():
-            img = Gtk.Image.new_from_file(app.icon_png)
-            img.set_pixel_size(28)
-        else:
-            img = Gtk.Image.new_from_icon_name(app.symbolic_icon)
-            img.set_pixel_size(22)
-        img.set_halign(Gtk.Align.CENTER)
-        img.set_valign(Gtk.Align.CENTER)
-        img.set_hexpand(True)
-        img.set_vexpand(True)
-        icon_box.append(img)
-        row.append(icon_box)
+        row.append(build_app_icon_widget(app, size=44))
 
         text_col = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,

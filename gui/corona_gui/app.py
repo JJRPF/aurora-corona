@@ -17,21 +17,26 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from . import APP_ID, APP_NAME  # noqa: E402
 from .backend import CoronaBackend, MockCoronaBackend, VMStatus  # noqa: E402
-from .config import CoronaConfig  # noqa: E402
+from .config import (  # noqa: E402
+    VALID_THEMES,
+    CoronaConfig,
+    should_show_header_setup_button,
+)
+from .theme import apply_theme  # noqa: E402
 from .views import (  # noqa: E402
     AppsView,
     DiagnosticsView,
     SettingsView,
-    SetupWizardView,
+    present_shortcuts_dialog,
     present_wizard_dialog,
 )
 
-VALID_PAGES: tuple[str, ...] = ("apps", "settings", "wizard", "diagnostics")
+SIDEBAR_PAGES: tuple[str, ...] = ("apps", "settings", "diagnostics")
+VALID_CAPTURE_PAGES: tuple[str, ...] = ("apps", "settings", "wizard", "diagnostics", "shortcuts")
 
 _NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
     ("apps", "Apps", "view-app-grid-symbolic"),
     ("settings", "Settings", "emblem-system-symbolic"),
-    ("wizard", "Setup Wizard", "system-run-symbolic"),
     ("diagnostics", "Diagnostics", "utilities-terminal-symbolic"),
 )
 
@@ -63,6 +68,7 @@ class CoronaWindow(Adw.ApplicationWindow):
         *,
         initial_page: str = "apps",
         wizard_step: int = 1,
+        theme_override: str | None = None,
     ) -> None:
         super().__init__(
             application=app,
@@ -72,8 +78,17 @@ class CoronaWindow(Adw.ApplicationWindow):
         )
         self.set_size_request(720, 520)
         self._backend = backend
+        self._theme_override = theme_override
         self._nav_rows: dict[str, Gtk.ListBoxRow] = {}
         self._status_timer_id: int | None = None
+        self._pending_modal = initial_page if initial_page in ("wizard", "shortcuts") else None
+        self._wizard_step = wizard_step
+
+        self._style_manager = Adw.StyleManager.get_default()
+        self._style_handler_id = self._style_manager.connect(
+            "notify::dark", self._on_dark_mode_changed
+        )
+        self._apply_effective_theme(backend.config.theme)
 
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
@@ -85,14 +100,11 @@ class CoronaWindow(Adw.ApplicationWindow):
         )
         self._toast_overlay.set_child(self._split_view)
 
-        # Responsive collapse on narrow screens
-        bp = Adw.Breakpoint.new(
-            Adw.BreakpointCondition.parse("max-width: 680sp")
-        )
+        bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 680sp"))
         bp.add_setter(self._split_view, "collapsed", True)
         self.add_breakpoint(bp)
 
-        # ---- Sidebar ----
+        # ---- Sidebar (3 clean items: Apps, Settings, Diagnostics) ----
         sidebar_toolbar = Adw.ToolbarView()
         sidebar_header = Adw.HeaderBar(show_end_title_buttons=False)
         brand_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -159,32 +171,34 @@ class CoronaWindow(Adw.ApplicationWindow):
         self._content_title = Adw.WindowTitle(title="Apps", subtitle="")
         content_header.set_title_widget(self._content_title)
 
-        self._wizard_modal_btn = Gtk.Button(label="Guided Setup")
-        self._wizard_modal_btn.set_tooltip_text("Open the guided Setup Wizard dialog")
-        self._wizard_modal_btn.connect("clicked", self._on_open_wizard_dialog)
-        content_header.pack_end(self._wizard_modal_btn)
+        # Shown ONLY while setup_completed is False (first-time onboarding);
+        # once completed, users can re-run setup anytime from Settings.
+        self._wizard_header_btn = Gtk.Button(label="Guided Setup")
+        self._wizard_header_btn.add_css_class("suggested-action")
+        self._wizard_header_btn.set_tooltip_text("Complete initial Corona setup")
+        self._wizard_header_btn.connect("clicked", lambda _b: self.open_wizard_dialog())
+        content_header.pack_end(self._wizard_header_btn)
         content_toolbar.add_top_bar(content_header)
 
         self._pages_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
         content_toolbar.set_content(self._pages_stack)
 
-        self._apps_view = AppsView(backend, on_toast=self.show_toast)
+        self._apps_view = AppsView(
+            backend,
+            on_toast=self.show_toast,
+            on_open_shortcuts=self.open_shortcuts_dialog,
+        )
         self._settings_view = SettingsView(
             backend,
             on_config_changed=self._handle_config_changed,
             on_toast=self.show_toast,
-        )
-        self._wizard_view = SetupWizardView(
-            backend,
-            on_config_changed=self._handle_config_changed,
-            on_toast=self.show_toast,
-            on_complete=lambda: self.select_page("apps"),
+            on_open_shortcuts=self.open_shortcuts_dialog,
+            on_open_wizard=self.open_wizard_dialog,
         )
         self._diagnostics_view = DiagnosticsView(backend, on_toast=self.show_toast)
 
         self._pages_stack.add_named(self._apps_view, "apps")
         self._pages_stack.add_named(self._settings_view, "settings")
-        self._pages_stack.add_named(self._wizard_view, "wizard")
         self._pages_stack.add_named(self._diagnostics_view, "diagnostics")
 
         self._content_page = Adw.NavigationPage.new(content_toolbar, "Apps")
@@ -193,11 +207,13 @@ class CoronaWindow(Adw.ApplicationWindow):
         # Subscribe to backend status updates
         backend.add_status_listener(self._handle_status_changed)
         self._handle_status_changed(backend.status)
+        self._sync_header_setup_visibility(backend.config)
 
-        if 1 <= wizard_step <= 4:
-            self._wizard_view.set_step(wizard_step - 1)
+        base_page = initial_page if initial_page in SIDEBAR_PAGES else "apps"
+        self.select_page(base_page)
 
-        self.select_page(initial_page if initial_page in VALID_PAGES else "apps")
+        if self._pending_modal is not None:
+            self.connect("map", self._on_open_pending_modal)
 
         if not backend.is_demo:
             backend.refresh_status()
@@ -205,13 +221,30 @@ class CoronaWindow(Adw.ApplicationWindow):
 
         self.connect("close-request", self._on_close_request)
 
+    def _apply_effective_theme(self, config_theme: str) -> None:
+        effective = self._theme_override if self._theme_override in VALID_THEMES else config_theme
+        apply_theme(effective, self._style_manager)
+        self._sync_dark_css_class()
+
+    def _sync_dark_css_class(self) -> None:
+        if self._style_manager.get_dark():
+            self.add_css_class("dark-theme")
+        else:
+            self.remove_css_class("dark-theme")
+
+    def _on_dark_mode_changed(self, *_args: object) -> None:
+        self._sync_dark_css_class()
+
+    def _sync_header_setup_visibility(self, config: CoronaConfig) -> None:
+        self._wizard_header_btn.set_visible(should_show_header_setup_button(config))
+
     def show_toast(self, message: str) -> None:
         toast = Adw.Toast.new(message)
         toast.set_timeout(3)
         self._toast_overlay.add_toast(toast)
 
     def select_page(self, page_key: str) -> None:
-        key = page_key if page_key in VALID_PAGES else "apps"
+        key = page_key if page_key in SIDEBAR_PAGES else "apps"
         row = self._nav_rows.get(key)
         if row is not None and self._nav_list.get_selected_row() is not row:
             self._nav_list.select_row(row)
@@ -222,7 +255,6 @@ class CoronaWindow(Adw.ApplicationWindow):
         title = _PAGE_TITLES.get(key, APP_NAME)
         self._content_title.set_title(title)
         self._content_page.set_title(title)
-        self._wizard_modal_btn.set_visible(key == "apps")
         if key == "diagnostics":
             self._diagnostics_view.refresh()
         self._split_view.set_show_content(True)
@@ -238,9 +270,11 @@ class CoronaWindow(Adw.ApplicationWindow):
         self._activate_page(key)
 
     def _handle_config_changed(self, config: CoronaConfig) -> None:
+        self._theme_override = None
+        self._apply_effective_theme(config.theme)
+        self._sync_header_setup_visibility(config)
         self._apps_view.update_config(config)
         self._settings_view.sync_from_config(config)
-        self._wizard_view.sync_from_config(config)
         if self._pages_stack.get_visible_child_name() == "diagnostics":
             self._diagnostics_view.refresh()
 
@@ -251,13 +285,37 @@ class CoronaWindow(Adw.ApplicationWindow):
         self._sidebar_status_box.add_css_class(f"status-{status.vm_state}")
         self._sidebar_status_label.set_label(f"VM: {status.vm_state.title()}")
 
-    def _on_open_wizard_dialog(self, _btn: Gtk.Button) -> None:
+    def open_wizard_dialog(self, initial_step: int = 1) -> None:
         present_wizard_dialog(
             self,
             self._backend,
             on_config_changed=self._handle_config_changed,
             on_toast=self.show_toast,
+            initial_step=initial_step,
         )
+
+    def open_shortcuts_dialog(self) -> None:
+        present_shortcuts_dialog(
+            self,
+            self._backend,
+            on_config_changed=self._handle_config_changed,
+            on_toast=self.show_toast,
+        )
+
+    def _on_open_pending_modal(self, _win: Gtk.Window) -> None:
+        target = self._pending_modal
+        if target is None:
+            return
+        self._pending_modal = None
+
+        def _present() -> bool:
+            if target == "wizard":
+                self.open_wizard_dialog(initial_step=self._wizard_step)
+            elif target == "shortcuts":
+                self.open_shortcuts_dialog()
+            return False
+
+        GLib.idle_add(_present)
 
     def _on_poll_status(self) -> bool:
         self._backend.refresh_status()
@@ -267,6 +325,9 @@ class CoronaWindow(Adw.ApplicationWindow):
         if self._status_timer_id is not None:
             GLib.source_remove(self._status_timer_id)
             self._status_timer_id = None
+        if self._style_handler_id:
+            self._style_manager.disconnect(self._style_handler_id)
+            self._style_handler_id = 0
         return False
 
 
@@ -287,6 +348,7 @@ class CoronaApplication(Adw.Application):
         demo: bool = False,
         capture_page: str = "apps",
         wizard_step: int = 1,
+        theme_override: str | None = None,
         quit_after_ms: int = 0,
         ready_file: str | None = None,
     ) -> None:
@@ -297,6 +359,7 @@ class CoronaApplication(Adw.Application):
         self._demo = demo
         self._capture_page = capture_page
         self._wizard_step = wizard_step
+        self._theme_override = theme_override
         self._quit_after_ms = max(0, quit_after_ms)
         self._ready_file = ready_file
         self._window: CoronaWindow | None = None
@@ -319,6 +382,7 @@ class CoronaApplication(Adw.Application):
                 backend,
                 initial_page=self._capture_page,
                 wizard_step=self._wizard_step,
+                theme_override=self._theme_override,
             )
             if self._ready_file:
                 self._window.connect("map", self._on_window_mapped)
@@ -339,7 +403,7 @@ class CoronaApplication(Adw.Application):
                 pass
             return False
 
-        GLib.timeout_add(250, _touch_ready)
+        GLib.timeout_add(300, _touch_ready)
 
     def _on_quit_timeout(self) -> bool:
         self.quit()
@@ -357,17 +421,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Run with a mock backend (never touches ~/.config/corona or boots a VM).",
     )
     parser.add_argument(
+        "--theme",
+        choices=VALID_THEMES,
+        default=None,
+        help="Override appearance theme for this session (system, light, or dark).",
+    )
+    parser.add_argument(
         "--capture-page",
-        choices=VALID_PAGES,
+        choices=VALID_CAPTURE_PAGES,
         default="apps",
-        help="Open directly on a specific view (apps, settings, wizard, diagnostics).",
+        help="Open directly on a view or modal (apps, settings, wizard, diagnostics, shortcuts).",
     )
     parser.add_argument(
         "--wizard-step",
         type=int,
         choices=(1, 2, 3, 4),
         default=1,
-        help="Initial step (1-4) when opening the Setup Wizard view.",
+        help="Initial step (1-4) when opening the Setup Wizard.",
     )
     parser.add_argument(
         "--quit-after-ms",
@@ -393,6 +463,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         demo=demo_mode,
         capture_page=args.capture_page,
         wizard_step=args.wizard_step,
+        theme_override=args.theme,
         quit_after_ms=args.quit_after_ms,
         ready_file=args.ready_file,
     )

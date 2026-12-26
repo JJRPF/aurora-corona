@@ -19,15 +19,17 @@ from ..config import (  # noqa: E402
     RAM_GB_MAX,
     RAM_GB_MIN,
     SCALE_LABELS,
+    THEME_LABELS,
     VALID_IDLE_MINUTES,
     VALID_MAXPX,
     VALID_SCALE,
+    VALID_THEMES,
     CoronaConfig,
 )
 
 
 class SettingsView(Gtk.Box):
-    """Native Libadwaita settings page for Display, VM & Resources, and Desktop Integration."""
+    """Native Libadwaita settings page for Appearance, Display, VM, Integration, and Setup."""
 
     def __init__(
         self,
@@ -35,18 +37,39 @@ class SettingsView(Gtk.Box):
         *,
         on_config_changed: Callable[[CoronaConfig], None],
         on_toast: Callable[[str], None],
+        on_open_shortcuts: Callable[[], None],
+        on_open_wizard: Callable[[], None],
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self._backend = backend
         self._on_config_changed = on_config_changed
         self._on_toast = on_toast
+        self._on_open_shortcuts = on_open_shortcuts
+        self._on_open_wizard = on_open_wizard
         self._syncing = False
 
         page = Adw.PreferencesPage()
         page.set_vexpand(True)
         self.append(page)
 
-        # ---- Group 1: Display & Performance ----
+        # ---- Group 1: Appearance ----
+        appearance_group = Adw.PreferencesGroup(
+            title="Appearance",
+            description="Follow your desktop color scheme automatically or force Light / Dark mode.",
+        )
+        page.add(appearance_group)
+
+        self._theme_row = Adw.ComboRow(
+            title="Appearance",
+            subtitle="Syncs live with your desktop theme when set to Auto (System)",
+        )
+        self._theme_row.set_model(
+            Gtk.StringList.new([THEME_LABELS[k] for k in VALID_THEMES])
+        )
+        self._theme_row.connect("notify::selected", self._on_any_changed)
+        appearance_group.add(self._theme_row)
+
+        # ---- Group 2: Display & Performance ----
         display_group = Adw.PreferencesGroup(
             title="Display &amp; Performance",
             description="Controls resolution cap, HiDPI scaling, and performance telemetry passed to Corona.",
@@ -80,7 +103,7 @@ class SettingsView(Gtk.Box):
         self._hud_row.connect("notify::active", self._on_any_changed)
         display_group.add(self._hud_row)
 
-        # ---- Group 2: VM & Resources ----
+        # ---- Group 3: VM & Resources ----
         vm_group = Adw.PreferencesGroup(
             title="VM &amp; Resources",
             description="Memory ceiling, idle lifecycle policy, and shared storage preferences.",
@@ -120,7 +143,7 @@ class SettingsView(Gtk.Box):
         self._virtiofs_row.connect("notify::active", self._on_any_changed)
         vm_group.add(self._virtiofs_row)
 
-        # ---- Group 3: Desktop Integration ----
+        # ---- Group 4: Desktop Integration ----
         integ_group = Adw.PreferencesGroup(
             title="Desktop Integration",
             description="Bridge clipboards, URL/file handoff, and Linux desktop launchers.",
@@ -143,10 +166,37 @@ class SettingsView(Gtk.Box):
 
         self._autosync_row = Adw.SwitchRow(
             title="Auto-Sync App Launchers",
-            subtitle="Keep macOS .desktop entries updated in your Linux application menu",
+            subtitle="Keep selected macOS .desktop entries updated in your Linux application menu",
         )
         self._autosync_row.connect("notify::active", self._on_any_changed)
         integ_group.add(self._autosync_row)
+
+        shortcuts_row = Adw.ActionRow(use_markup=False)
+        shortcuts_row.set_title("Linux App Shortcuts")
+        shortcuts_row.set_subtitle(
+            "Choose which macOS apps appear in your Linux launcher menu"
+        )
+        shortcuts_btn = Gtk.Button(label="Choose Apps…", valign=Gtk.Align.CENTER)
+        shortcuts_btn.connect("clicked", lambda _b: self._on_open_shortcuts())
+        shortcuts_row.add_suffix(shortcuts_btn)
+        shortcuts_row.set_activatable_widget(shortcuts_btn)
+        integ_group.add(shortcuts_row)
+
+        # ---- Group 5: Setup ----
+        setup_group = Adw.PreferencesGroup(
+            title="Setup",
+            description="Re-run system readiness checks, select a macOS .ipsw image, or review guest permissions.",
+        )
+        page.add(setup_group)
+
+        wizard_row = Adw.ActionRow(use_markup=False)
+        wizard_row.set_title("Setup Wizard")
+        wizard_row.set_subtitle("Re-run guided setup and macOS permissions checklist")
+        wizard_btn = Gtk.Button(label="Re-run Guided Setup…", valign=Gtk.Align.CENTER)
+        wizard_btn.connect("clicked", lambda _b: self._on_open_wizard())
+        wizard_row.add_suffix(wizard_btn)
+        wizard_row.set_activatable_widget(wizard_btn)
+        setup_group.add(wizard_row)
 
         self.sync_from_config(self._backend.config)
 
@@ -154,6 +204,9 @@ class SettingsView(Gtk.Box):
         """Populate UI widgets from a CoronaConfig without re-triggering saves."""
         self._syncing = True
         try:
+            theme_idx = VALID_THEMES.index(config.theme) if config.theme in VALID_THEMES else 0
+            self._theme_row.set_selected(theme_idx)
+
             maxpx_idx = VALID_MAXPX.index(config.maxpx) if config.maxpx in VALID_MAXPX else 0
             self._maxpx_row.set_selected(maxpx_idx)
 
@@ -179,12 +232,14 @@ class SettingsView(Gtk.Box):
     def _on_any_changed(self, *_args: object) -> None:
         if self._syncing:
             return
+        theme_idx = min(self._theme_row.get_selected(), len(VALID_THEMES) - 1)
         maxpx_idx = min(self._maxpx_row.get_selected(), len(VALID_MAXPX) - 1)
         scale_idx = min(self._scale_row.get_selected(), len(VALID_SCALE) - 1)
         idle_idx = min(self._idle_row.get_selected(), len(VALID_IDLE_MINUTES) - 1)
 
         updated = replace(
             self._backend.config,
+            theme=VALID_THEMES[theme_idx],
             maxpx=VALID_MAXPX[maxpx_idx],
             scale=VALID_SCALE[scale_idx],
             hud_enabled=self._hud_row.get_active(),

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
-"""Backend orchestration, CLI invocation, app catalog loading, and demo mock backend."""
+"""Backend orchestration, CLI invocation, app catalog, shortcut filtering, and demo mock."""
 
 from __future__ import annotations
 
@@ -10,9 +10,17 @@ import subprocess
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
-from .config import CoronaConfig, get_config_path, get_data_dir, load_config, save_config
+from .config import (
+    STOCK_APPLE_APP_NAMES,
+    STOCK_APPLE_BUNDLE_IDS,
+    CoronaConfig,
+    get_config_path,
+    get_data_dir,
+    load_config,
+    save_config,
+)
 from .diagnostics import SystemCheck, collect_safe_diagnostics, probe_system_checks, sanitize_text
 
 Callback = Callable[[Any], None]
@@ -34,8 +42,81 @@ class AppEntry:
     categories: tuple[str, ...] = ("Utility",)
     icon_png: str = ""
     icon_icns: str = ""
+    icon_path: str = ""
+    icon: str = ""
+    mimetypes: tuple[str, ...] = ()
     symbolic_icon: str = "application-x-executable-symbolic"
     subtitle: str = "macOS Application"
+
+    def to_catalog_dict(self) -> dict[str, Any]:
+        """Serialize back into a corona-sync-apps compatible catalog entry."""
+        entry: dict[str, Any] = {
+            "name": self.name,
+            "app_arg": self.app_arg,
+            "bundle_id": self.bundle_id,
+            "categories": list(self.categories),
+        }
+        if self.icon_png:
+            entry["icon_png"] = self.icon_png
+        if self.icon_icns:
+            entry["icon_icns"] = self.icon_icns
+        if self.icon_path and not self.icon_png and self.icon_path.lower().endswith(".png"):
+            entry["icon_png"] = self.icon_path
+        elif self.icon_path and not self.icon_icns and self.icon_path.lower().endswith(".icns"):
+            entry["icon_icns"] = self.icon_path
+        if self.mimetypes:
+            entry["mimetypes"] = list(self.mimetypes)
+        return entry
+
+
+def app_shortcut_key(app: AppEntry) -> str:
+    """Return a stable canonical identifier for storing per-app shortcut selection."""
+    return app.bundle_id.strip() if app.bundle_id.strip() else (app.app_arg.strip() or app.name.strip())
+
+
+def is_stock_macos_app(app: AppEntry) -> bool:
+    """Return True for built-in Apple stock macOS apps excluded from shortcuts by default."""
+    bid = app.bundle_id.strip().lower()
+    if bid in STOCK_APPLE_BUNDLE_IDS:
+        return True
+    name = app.name.strip().lower()
+    return name in STOCK_APPLE_APP_NAMES
+
+
+def smart_default_shortcut_keys(apps: Sequence[AppEntry]) -> set[str]:
+    """Select non-stock / productivity / third-party apps by default."""
+    return {app_shortcut_key(app) for app in apps if not is_stock_macos_app(app)}
+
+
+def resolve_selected_shortcut_keys(
+    apps: Sequence[AppEntry],
+    config: CoronaConfig,
+) -> set[str]:
+    """Resolve the active set of shortcut keys from config or smart defaults."""
+    if config.shortcut_apps_configured or config.shortcut_apps is not None:
+        configured = set(config.shortcut_apps or [])
+        configured_lower = {k.lower() for k in configured}
+        selected: set[str] = set()
+        for app in apps:
+            key = app_shortcut_key(app)
+            if key in configured or key.lower() in configured_lower or app.name in configured:
+                selected.add(key)
+        return selected
+    return smart_default_shortcut_keys(apps)
+
+
+def filter_catalog_for_shortcuts(
+    apps: Sequence[AppEntry],
+    selected_keys: set[str],
+) -> dict[str, list[dict[str, Any]]]:
+    """Build a corona-sync-apps JSON payload containing only checked apps."""
+    selected_lower = {k.lower() for k in selected_keys}
+    filtered = [
+        app.to_catalog_dict()
+        for app in apps
+        if app_shortcut_key(app) in selected_keys or app_shortcut_key(app).lower() in selected_lower
+    ]
+    return {"apps": filtered}
 
 
 @dataclass(frozen=True)
@@ -97,6 +178,10 @@ _APP_ICON_HINTS: dict[str, tuple[str, str]] = {
     "pages": ("x-office-document-symbolic", "Word Processor"),
     "numbers": ("x-office-spreadsheet-symbolic", "Spreadsheet"),
     "keynote": ("x-office-presentation-symbolic", "Presentations"),
+    "logic pro": ("audio-x-generic-symbolic", "Digital Audio Workstation"),
+    "final cut pro": ("video-x-generic-symbolic", "Video Editor"),
+    "pixelmator pro": ("applications-graphics-symbolic", "Image Editor"),
+    "xcode": ("utilities-terminal-symbolic", "Developer IDE"),
 }
 
 
@@ -293,12 +378,12 @@ def build_stop_argv(*, corona_bin: str = "corona") -> list[str]:
 
 
 def build_sync_launchers_argv(
-    catalog_path: Path | str,
+    catalog_path: Path | str = "-",
     *,
     corona_bin: str = "corona",
     sync_bin: str = "corona-sync-apps",
 ) -> list[str]:
-    """Build argv for `corona-sync-apps`."""
+    """Build argv for `corona-sync-apps` (supports '-' to read filtered JSON via stdin)."""
     return [sync_bin, "--corona-bin", corona_bin, str(catalog_path)]
 
 
@@ -309,14 +394,14 @@ def get_catalog_path(override: Path | str | None = None) -> Path:
     return get_data_dir() / "apps.json"
 
 
-def _parse_categories(raw: Any) -> tuple[str, ...]:
+def _parse_str_list(raw: Any, default: tuple[str, ...] = ()) -> tuple[str, ...]:
     if isinstance(raw, list):
         items = [str(x).strip().strip(";") for x in raw if isinstance(x, str) and x.strip()]
-        return tuple(items) if items else ("Utility",)
+        return tuple(items) if items else default
     if isinstance(raw, str):
         items = [part.strip() for part in raw.split(";") if part.strip()]
-        return tuple(items) if items else ("Utility",)
-    return ("Utility",)
+        return tuple(items) if items else default
+    return default
 
 
 def parse_app_catalog_data(parsed: Any) -> list[AppEntry]:
@@ -345,9 +430,12 @@ def parse_app_catalog_data(parsed: Any) -> list[AppEntry]:
         app_arg = raw_arg.strip() if isinstance(raw_arg, str) and raw_arg.strip() else clean_name
         raw_bid = item.get("bundle_id")
         bundle_id = raw_bid.strip() if isinstance(raw_bid, str) else ""
-        categories = _parse_categories(item.get("categories"))
+        categories = _parse_str_list(item.get("categories"), default=("Utility",))
+        mimetypes = _parse_str_list(item.get("mimetypes"), default=())
         icon_png = str(item.get("icon_png") or "").strip()
         icon_icns = str(item.get("icon_icns") or "").strip()
+        icon_path = str(item.get("icon_path") or "").strip()
+        icon = str(item.get("icon") or "").strip()
         sym_icon, default_sub = _infer_icon_and_subtitle(clean_name, categories)
         raw_sub = item.get("subtitle") or item.get("comment")
         subtitle = raw_sub.strip() if isinstance(raw_sub, str) and raw_sub.strip() else default_sub
@@ -360,6 +448,9 @@ def parse_app_catalog_data(parsed: Any) -> list[AppEntry]:
                 categories=categories,
                 icon_png=icon_png,
                 icon_icns=icon_icns,
+                icon_path=icon_path,
+                icon=icon,
+                mimetypes=mimetypes,
                 symbolic_icon=sym_icon,
                 subtitle=subtitle,
             )
@@ -447,6 +538,7 @@ class CoronaBackend:
         argv: list[str],
         *,
         timeout: int = 120,
+        stdin_text: str | None = None,
         on_done: Callable[[ActionResult], None] | None = None,
         success_msg: str = "Done",
         error_prefix: str = "Command failed",
@@ -456,6 +548,7 @@ class CoronaBackend:
             try:
                 proc = subprocess.run(
                     argv,
+                    input=stdin_text,
                     capture_output=True,
                     text=True,
                     timeout=timeout,
@@ -530,7 +623,7 @@ class CoronaBackend:
             self._emit_status(VMStatus(vm_state="starting", mode="app", app=app.name))
         argv = build_open_argv(app.app_arg, self.config, corona_bin=self._corona_bin)
 
-        def after(res: ActionResult) -> None:
+        def after(_res: ActionResult) -> None:
             self.refresh_status()
 
         self._run_async(
@@ -554,7 +647,7 @@ class CoronaBackend:
             self.config, corona_bin=self._corona_bin, fullscreen=fullscreen
         )
 
-        def after(res: ActionResult) -> None:
+        def after(_res: ActionResult) -> None:
             self.refresh_status()
 
         self._run_async(
@@ -588,7 +681,12 @@ class CoronaBackend:
             post_worker=after,
         )
 
-    def sync_launchers(self, on_done: Callable[[ActionResult], None] | None = None) -> None:
+    def sync_launchers(
+        self,
+        *,
+        selected_keys: set[str] | None = None,
+        on_done: Callable[[ActionResult], None] | None = None,
+    ) -> None:
         sync_bin = resolve_sync_apps_bin()
         if not sync_bin:
             res = ActionResult(
@@ -599,28 +697,60 @@ class CoronaBackend:
             if on_done is not None:
                 self._dispatcher(lambda: on_done(res))
             return
-        if not self._catalog_path.is_file():
-            res = ActionResult(
-                ok=False,
-                message=f"No app catalog found at {sanitize_text(str(self._catalog_path))}.",
-                returncode=1,
-            )
-            if on_done is not None:
-                self._dispatcher(lambda: on_done(res))
-            return
-        argv = build_sync_launchers_argv(
-            self._catalog_path, corona_bin=self._corona_bin, sync_bin=sync_bin
+
+        apps, _is_fb = self.load_apps()
+        keys = (
+            selected_keys
+            if selected_keys is not None
+            else resolve_selected_shortcut_keys(apps, self.config)
         )
+        filtered_payload = filter_catalog_for_shortcuts(apps, keys)
+        chosen_count = len(filtered_payload["apps"])
+        stdin_json = json.dumps(filtered_payload)
+        argv = build_sync_launchers_argv("-", corona_bin=self._corona_bin, sync_bin=sync_bin)
         self._run_async(
             argv,
             timeout=30,
+            stdin_text=stdin_json,
             on_done=on_done,
-            success_msg="Linux desktop launchers synced",
+            success_msg=f"Synced {chosen_count} of {len(apps)} Linux shortcuts",
             error_prefix="Launcher sync failed",
         )
 
 
 DEMO_APPS: tuple[AppEntry, ...] = (
+    AppEntry(
+        name="Pages",
+        app_arg="Pages",
+        bundle_id="com.apple.iWork.Pages",
+        categories=("Office",),
+        symbolic_icon="x-office-document-symbolic",
+        subtitle="Word Processor",
+    ),
+    AppEntry(
+        name="Keynote",
+        app_arg="Keynote",
+        bundle_id="com.apple.iWork.Keynote",
+        categories=("Office",),
+        symbolic_icon="x-office-presentation-symbolic",
+        subtitle="Presentations",
+    ),
+    AppEntry(
+        name="Numbers",
+        app_arg="Numbers",
+        bundle_id="com.apple.iWork.Numbers",
+        categories=("Office",),
+        symbolic_icon="x-office-spreadsheet-symbolic",
+        subtitle="Spreadsheet",
+    ),
+    AppEntry(
+        name="Pixelmator Pro",
+        app_arg="Pixelmator Pro",
+        bundle_id="com.pixelmatorteam.pixelmator.x",
+        categories=("Graphics",),
+        symbolic_icon="applications-graphics-symbolic",
+        subtitle="Image Editor",
+    ),
     AppEntry(
         name="Safari",
         app_arg="Safari",
@@ -670,22 +800,6 @@ DEMO_APPS: tuple[AppEntry, ...] = (
         subtitle="Schedule & Events",
     ),
     AppEntry(
-        name="Pages",
-        app_arg="Pages",
-        bundle_id="com.apple.iWork.Pages",
-        categories=("Office",),
-        symbolic_icon="x-office-document-symbolic",
-        subtitle="Word Processor",
-    ),
-    AppEntry(
-        name="Keynote",
-        app_arg="Keynote",
-        bundle_id="com.apple.iWork.Keynote",
-        categories=("Office",),
-        symbolic_icon="x-office-presentation-symbolic",
-        subtitle="Presentations",
-    ),
-    AppEntry(
         name="Finder",
         app_arg="Finder",
         bundle_id="com.apple.finder",
@@ -732,6 +846,7 @@ class MockCoronaBackend(CoronaBackend):
         scheduler: Callable[[int, Callable[[], bool]], Any] | None = None,
         initial_state: str = "running",
         transition_ms: int = 350,
+        setup_completed: bool = True,
     ) -> None:
         self._config_path = Path("/dev/null")
         self._catalog_path = Path("/dev/null")
@@ -739,7 +854,9 @@ class MockCoronaBackend(CoronaBackend):
         self._dispatcher: Dispatcher = dispatcher or _default_dispatcher
         self._scheduler = scheduler
         self._transition_ms = max(0, transition_ms)
-        self.config: CoronaConfig = CoronaConfig.recommended_defaults(setup_completed=True)
+        self.config: CoronaConfig = CoronaConfig.recommended_defaults(
+            setup_completed=setup_completed
+        )
         if initial_state == "running":
             self.status = VMStatus(
                 vm_state="running",
@@ -753,6 +870,7 @@ class MockCoronaBackend(CoronaBackend):
             self.status = VMStatus(vm_state=initial_state)
         self._status_listeners: list[Callable[[VMStatus], None]] = []
         self.action_log: list[str] = []
+        self.last_synced_catalog: dict[str, list[dict[str, Any]]] | None = None
 
     def save_config(self, config: CoronaConfig) -> CoronaConfig:
         # In-memory only: never writes to ~/.config/corona in demo mode.
@@ -928,12 +1046,25 @@ class MockCoronaBackend(CoronaBackend):
 
         self._schedule(self._transition_ms if was_stopped else 0, finish)
 
-    def sync_launchers(self, on_done: Callable[[ActionResult], None] | None = None) -> None:
-        self.action_log.append("sync_launchers")
-        count = len(DEMO_APPS)
+    def sync_launchers(
+        self,
+        *,
+        selected_keys: set[str] | None = None,
+        on_done: Callable[[ActionResult], None] | None = None,
+    ) -> None:
+        apps, _is_fb = self.load_apps()
+        keys = (
+            selected_keys
+            if selected_keys is not None
+            else resolve_selected_shortcut_keys(apps, self.config)
+        )
+        filtered = filter_catalog_for_shortcuts(apps, keys)
+        self.last_synced_catalog = filtered
+        chosen = len(filtered["apps"])
+        self.action_log.append(f"sync_launchers:{chosen}/{len(apps)}")
         res = ActionResult(
             ok=True,
-            message=f"Synced {count} Linux .desktop launchers (demo)",
+            message=f"Synced {chosen} of {len(apps)} Linux shortcuts (demo)",
         )
         if on_done is not None:
             self._dispatcher(lambda: on_done(res))

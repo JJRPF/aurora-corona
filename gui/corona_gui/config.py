@@ -12,11 +12,18 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 
+VALID_THEMES: tuple[str, ...] = ("system", "light", "dark")
 VALID_MAXPX: tuple[str, ...] = ("auto", "0", "2560", "3200", "3840")
 VALID_SCALE: tuple[str, ...] = ("auto", "1", "2")
 VALID_IDLE_MINUTES: tuple[int, ...] = (0, 10, 20, 30, 60)
 RAM_GB_MIN = 4
 RAM_GB_MAX = 16
+
+THEME_LABELS: dict[str, str] = {
+    "system": "Auto (System)",
+    "light": "Light",
+    "dark": "Dark",
+}
 
 MAXPX_LABELS: dict[str, str] = {
     "auto": "Auto",
@@ -48,6 +55,102 @@ IDLE_LABELS: dict[int, str] = {
     60: "60 min",
 }
 
+# Built-in stock macOS apps excluded from Linux shortcuts by default (still user-selectable).
+STOCK_APPLE_BUNDLE_IDS: frozenset[str] = frozenset(
+    {
+        "com.apple.safari",
+        "com.apple.mail",
+        "com.apple.preview",
+        "com.apple.textedit",
+        "com.apple.notes",
+        "com.apple.ical",
+        "com.apple.finder",
+        "com.apple.systempreferences",
+        "com.apple.calculator",
+        "com.apple.terminal",
+        "com.apple.reminders",
+        "com.apple.addressbook",
+        "com.apple.mobilesms",
+        "com.apple.facetime",
+        "com.apple.maps",
+        "com.apple.weather",
+        "com.apple.stocks",
+        "com.apple.news",
+        "com.apple.photos",
+        "com.apple.music",
+        "com.apple.tv",
+        "com.apple.podcasts",
+        "com.apple.ibooksx",
+        "com.apple.clock",
+        "com.apple.freeform",
+        "com.apple.home",
+        "com.apple.chess",
+        "com.apple.stickies",
+        "com.apple.fontbook",
+        "com.apple.diskutility",
+        "com.apple.activitymonitor",
+        "com.apple.console",
+        "com.apple.screenshot.launcher",
+        "com.apple.automator",
+        "com.apple.quicktimeplayerx",
+        "com.apple.voicememos",
+        "com.apple.dictionary",
+        "com.apple.appstore",
+        "com.apple.photobooth",
+        "com.apple.shortcuts",
+        "com.apple.tips",
+        "com.apple.passwords",
+    }
+)
+
+STOCK_APPLE_APP_NAMES: frozenset[str] = frozenset(
+    {
+        "safari",
+        "mail",
+        "preview",
+        "textedit",
+        "notes",
+        "calendar",
+        "finder",
+        "system settings",
+        "system preferences",
+        "calculator",
+        "terminal",
+        "reminders",
+        "contacts",
+        "messages",
+        "facetime",
+        "maps",
+        "weather",
+        "stocks",
+        "news",
+        "photos",
+        "music",
+        "tv",
+        "podcasts",
+        "books",
+        "clock",
+        "freeform",
+        "home",
+        "chess",
+        "stickies",
+        "font book",
+        "disk utility",
+        "activity monitor",
+        "console",
+        "screenshot",
+        "automator",
+        "quicktime player",
+        "voice memos",
+        "dictionary",
+        "app store",
+        "photo booth",
+        "shortcuts",
+        "tips",
+        "passwords",
+    }
+)
+
 
 def _coerce_bool(value: Any, default: bool) -> bool:
     if isinstance(value, bool):
@@ -60,6 +163,17 @@ def _coerce_bool(value: Any, default: bool) -> bool:
             return True
         if low in ("0", "false", "no", "off"):
             return False
+    return default
+
+
+def _coerce_theme(value: Any, default: str = "system") -> str:
+    if value is None:
+        return default
+    raw = str(value).strip().lower()
+    if raw == "auto":
+        raw = "system"
+    if raw in VALID_THEMES:
+        return raw
     return default
 
 
@@ -98,8 +212,24 @@ def _coerce_idle_minutes(value: Any, default: int = 20) -> int:
         return default
     if parsed in VALID_IDLE_MINUTES:
         return parsed
-    # Snap to nearest valid preset if an external edit wrote another number.
     return min(VALID_IDLE_MINUTES, key=lambda opt: abs(opt - parsed))
+
+
+def _coerce_shortcut_apps(value: Any) -> list[str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        return None
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        val = item.strip()
+        if val and val not in seen:
+            seen.add(val)
+            cleaned.append(val)
+    return cleaned
 
 
 @dataclass
@@ -107,6 +237,8 @@ class CoronaConfig:
     """User preferences persisted in ~/.config/corona/config.json."""
 
     schema_version: int = SCHEMA_VERSION
+    # Appearance
+    theme: str = "system"
     # Display & Performance
     maxpx: str = "auto"
     scale: str = "auto"
@@ -119,14 +251,19 @@ class CoronaConfig:
     clipboard_sync: bool = True
     linux_handoff: bool = True
     auto_sync_launchers: bool = True
+    shortcut_apps: list[str] | None = None
+    shortcut_apps_configured: bool = False
     # Setup
     ipsw_path: str = ""
     setup_completed: bool = False
 
     def normalized(self) -> CoronaConfig:
         """Return a copy with all fields validated and clamped."""
+        shortcuts = _coerce_shortcut_apps(self.shortcut_apps)
+        configured = _coerce_bool(self.shortcut_apps_configured, shortcuts is not None)
         return CoronaConfig(
             schema_version=SCHEMA_VERSION,
+            theme=_coerce_theme(self.theme),
             maxpx=_coerce_maxpx(self.maxpx),
             scale=_coerce_scale(self.scale),
             hud_enabled=_coerce_bool(self.hud_enabled, False),
@@ -136,6 +273,8 @@ class CoronaConfig:
             clipboard_sync=_coerce_bool(self.clipboard_sync, True),
             linux_handoff=_coerce_bool(self.linux_handoff, True),
             auto_sync_launchers=_coerce_bool(self.auto_sync_launchers, True),
+            shortcut_apps=shortcuts,
+            shortcut_apps_configured=configured,
             ipsw_path=str(self.ipsw_path).strip() if isinstance(self.ipsw_path, str) else "",
             setup_completed=_coerce_bool(self.setup_completed, False),
         )
@@ -146,8 +285,14 @@ class CoronaConfig:
         if not isinstance(data, dict):
             return cls()
         defaults = cls()
+        shortcuts = _coerce_shortcut_apps(data.get("shortcut_apps"))
+        configured = _coerce_bool(
+            data.get("shortcut_apps_configured"),
+            shortcuts is not None,
+        )
         return cls(
             schema_version=SCHEMA_VERSION,
+            theme=_coerce_theme(data.get("theme"), defaults.theme),
             maxpx=_coerce_maxpx(data.get("maxpx"), defaults.maxpx),
             scale=_coerce_scale(data.get("scale"), defaults.scale),
             hud_enabled=_coerce_bool(data.get("hud_enabled"), defaults.hud_enabled),
@@ -161,6 +306,8 @@ class CoronaConfig:
             auto_sync_launchers=_coerce_bool(
                 data.get("auto_sync_launchers"), defaults.auto_sync_launchers
             ),
+            shortcut_apps=shortcuts,
+            shortcut_apps_configured=configured,
             ipsw_path=(
                 str(data.get("ipsw_path", "")).strip()
                 if isinstance(data.get("ipsw_path"), str)
@@ -177,10 +324,12 @@ class CoronaConfig:
         *,
         ipsw_path: str = "",
         setup_completed: bool = False,
+        theme: str = "system",
     ) -> CoronaConfig:
         """Return Corona's recommended default configuration."""
         return cls(
             schema_version=SCHEMA_VERSION,
+            theme=_coerce_theme(theme),
             maxpx="auto",
             scale="auto",
             hud_enabled=False,
@@ -190,6 +339,8 @@ class CoronaConfig:
             clipboard_sync=True,
             linux_handoff=True,
             auto_sync_launchers=True,
+            shortcut_apps=None,
+            shortcut_apps_configured=False,
             ipsw_path=ipsw_path,
             setup_completed=setup_completed,
         )
@@ -214,6 +365,7 @@ class CoronaConfig:
         """Return a privacy-safe configuration summary for diagnostics."""
         return {
             "schema_version": self.schema_version,
+            "theme": self.theme,
             "maxpx": self.maxpx,
             "scale": self.scale,
             "hud_enabled": self.hud_enabled,
@@ -223,9 +375,16 @@ class CoronaConfig:
             "clipboard_sync": self.clipboard_sync,
             "linux_handoff": self.linux_handoff,
             "auto_sync_launchers": self.auto_sync_launchers,
+            "shortcut_apps_configured": self.shortcut_apps_configured,
+            "shortcut_apps_count": len(self.shortcut_apps) if self.shortcut_apps is not None else None,
             "ipsw_configured": bool(self.ipsw_path),
             "setup_completed": self.setup_completed,
         }
+
+
+def should_show_header_setup_button(config: CoronaConfig) -> bool:
+    """Show the top-bar Guided Setup CTA only before initial setup completes."""
+    return not bool(config.setup_completed)
 
 
 def get_config_dir(override: Path | str | None = None) -> Path:
@@ -246,14 +405,21 @@ def get_config_path(override: Path | str | None = None) -> Path:
     return get_config_dir() / "config.json"
 
 
-def get_data_dir(override: Path | str | None = None) -> Path:
-    """Resolve Corona's XDG data directory (~/.local/share/corona)."""
+def get_xdg_data_home(override: Path | str | None = None) -> Path:
+    """Resolve XDG_DATA_HOME (defaults to ~/.local/share)."""
     if override is not None:
         return Path(override).expanduser()
     xdg = os.environ.get("XDG_DATA_HOME", "").strip()
     if xdg:
-        return Path(xdg).expanduser() / "corona"
-    return Path.home() / ".local" / "share" / "corona"
+        return Path(xdg).expanduser()
+    return Path.home() / ".local" / "share"
+
+
+def get_data_dir(override: Path | str | None = None) -> Path:
+    """Resolve Corona's XDG data directory (~/.local/share/corona)."""
+    if override is not None:
+        return Path(override).expanduser()
+    return get_xdg_data_home() / "corona"
 
 
 def get_cache_dir(override: Path | str | None = None) -> Path:

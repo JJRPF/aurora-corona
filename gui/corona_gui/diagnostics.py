@@ -491,6 +491,7 @@ def format_diagnostics_report(diag: Mapping[str, Any]) -> str:
         f"Corona CLI:  {diag.get('corona_cli', 'Unknown')}",
         f"Reims:       {diag.get('reims_status', 'Unknown')}",
         f"VM State:    {diag.get('vm_state', 'unknown')} (mode={diag.get('vm_mode', 'none')})",
+        f"Appearance:  theme={cfg.get('theme', 'system')}",
         f"Display Cfg: maxpx={cfg.get('maxpx', 'auto')}, scale={cfg.get('scale', 'auto')}, hud={cfg.get('hud_enabled', False)}",
         f"VM Cfg:      ram_gb={cfg.get('ram_gb', 8)}, idle_stop_min={cfg.get('idle_stop_minutes', 20)}, virtiofs={cfg.get('virtiofs_home', False)}",
         f"Integration: clipboard={cfg.get('clipboard_sync', True)}, handoff={cfg.get('linux_handoff', True)}, auto_sync={cfg.get('auto_sync_launchers', True)}",

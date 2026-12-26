@@ -504,12 +504,13 @@ def present_wizard_dialog(
     *,
     on_config_changed: Callable[[CoronaConfig], None],
     on_toast: Callable[[str], None],
-) -> None:
+    initial_step: int = 1,
+) -> Adw.Dialog:
     """Present the Setup Wizard inside a modal Adw.Dialog."""
     dialog = Adw.Dialog(
         title="Corona Setup Wizard",
         content_width=760,
-        content_height=600,
+        content_height=610,
     )
     toolbar_view = Adw.ToolbarView()
     toolbar_view.add_top_bar(Adw.HeaderBar())
@@ -519,6 +520,9 @@ def present_wizard_dialog(
         on_toast=on_toast,
         on_complete=lambda: dialog.close(),
     )
+    if 1 <= initial_step <= 4:
+        wizard.set_step(initial_step - 1)
     toolbar_view.set_content(wizard)
     dialog.set_child(toolbar_view)
     dialog.present(parent)
+    return dialog

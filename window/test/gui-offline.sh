@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 # gui-offline.sh: offline verification for Corona GUI (unit tests, desktop-file check,
-# and real headless Hyprland rendering + grim screenshots for all 4 views in --demo mode).
+# and real headless Hyprland rendering + grim screenshots in BOTH dark and light modes).
 # Never boots a VM and never modifies ~/.config/corona.
 
 set -euo pipefail
@@ -21,12 +21,15 @@ python3 -m py_compile \
   "$root/gui/corona-gui" \
   "$root/gui/corona_gui/__init__.py" \
   "$root/gui/corona_gui/config.py" \
+  "$root/gui/corona_gui/theme.py" \
+  "$root/gui/corona_gui/icons.py" \
   "$root/gui/corona_gui/diagnostics.py" \
   "$root/gui/corona_gui/backend.py" \
   "$root/gui/corona_gui/app.py" \
   "$root/gui/corona_gui/views/__init__.py" \
   "$root/gui/corona_gui/views/apps.py" \
   "$root/gui/corona_gui/views/settings.py" \
+  "$root/gui/corona_gui/views/shortcuts.py" \
   "$root/gui/corona_gui/views/wizard.py" \
   "$root/gui/corona_gui/views/diagnostics.py" \
   "$root/gui/tests/test_corona_gui.py"
@@ -63,34 +66,50 @@ export XDG_RUNTIME_DIR WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE
 export GDK_BACKEND=wayland
 
 mkdir -p "$shots_dir"
-rm -f "$shots_dir/apps.png" "$shots_dir/settings.png" "$shots_dir/wizard.png" "$shots_dir/diagnostics.png"
+rm -f \
+  "$shots_dir/apps-dark.png" \
+  "$shots_dir/settings-dark.png" \
+  "$shots_dir/shortcuts-dark.png" \
+  "$shots_dir/wizard-dark.png" \
+  "$shots_dir/diagnostics-dark.png" \
+  "$shots_dir/apps-light.png"
 
-pages=(apps settings wizard diagnostics)
-for page in "${pages[@]}"; do
-  ready_file="$tmp_work/${page}.ready"
-  err_file="$tmp_work/${page}.stderr"
-  out_png="$shots_dir/${page}.png"
+# Format: "<page>:<theme>:<filename>"
+captures=(
+  "apps:dark:apps-dark.png"
+  "settings:dark:settings-dark.png"
+  "shortcuts:dark:shortcuts-dark.png"
+  "wizard:dark:wizard-dark.png"
+  "diagnostics:dark:diagnostics-dark.png"
+  "apps:light:apps-light.png"
+)
+
+for spec in "${captures[@]}"; do
+  IFS=':' read -r page theme fname <<< "$spec"
+  ready_file="$tmp_work/${page}-${theme}.ready"
+  err_file="$tmp_work/${page}-${theme}.stderr"
+  out_png="$shots_dir/$fname"
   rm -f "$ready_file" "$err_file"
 
-  echo "  -> Rendering page: $page"
+  echo "  -> Rendering page=$page theme=$theme"
   "$root/gui/corona-gui" \
     --demo \
+    --theme "$theme" \
     --capture-page "$page" \
     --ready-file "$ready_file" \
-    --quit-after-ms 1200 \
-    >"$tmp_work/${page}.stdout" 2>"$err_file" &
+    --quit-after-ms 1300 \
+    >"$tmp_work/${page}-${theme}.stdout" 2>"$err_file" &
   gui_pid=$!
 
-  # Wait for window map + settle marker (up to 4s) before capturing via grim.
   for _ in $(seq 80); do
     [ -f "$ready_file" ] && break
     kill -0 "$gui_pid" 2>/dev/null || break
     sleep 0.05
   done
-  sleep 0.2
+  sleep 0.25
 
   if ! kill -0 "$gui_pid" 2>/dev/null; then
-    echo "ERROR: corona-gui exited prematurely on page '$page'" >&2
+    echo "ERROR: corona-gui exited prematurely on $page ($theme)" >&2
     cat "$err_file" >&2 || true
     exit 1
   fi
@@ -98,13 +117,13 @@ for page in "${pages[@]}"; do
   grim -o HEADLESS-1 "$out_png"
 
   if ! wait "$gui_pid"; then
-    echo "ERROR: corona-gui returned non-zero exit status on page '$page'" >&2
+    echo "ERROR: corona-gui returned non-zero exit status on $page ($theme)" >&2
     cat "$err_file" >&2 || true
     exit 1
   fi
 
   if grep -E -q '(Traceback \(most recent call last\)|Gtk-CRITICAL|Adwaita-CRITICAL|GLib-GObject-CRITICAL|Gdk-CRITICAL|Failed to set text)' "$err_file"; then
-    echo "ERROR: critical/markup warning or traceback detected on page '$page':" >&2
+    echo "ERROR: critical/markup warning or traceback detected on $page ($theme):" >&2
     cat "$err_file" >&2
     exit 1
   fi
