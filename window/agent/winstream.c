@@ -1333,7 +1333,7 @@ static int display_setup_opts(const char *want, int list, int perm, int retry_ms
 		}
 		if (cur) CFRelease(cur);
 	}
-	CFTypeRef cur = CopyCur(id); if (cur && mw(cur) > 0) { sc = (int)((pw(cur) + mw(cur) / 2) / mw(cur)); if (sc < 1) sc = 1; if (sc > 3) sc = 3; printf("display: %lux%lu points, %lux%lu pixels, scale %d, refresh %.1f Hz\n", mw(cur), mh(cur), pw(cur), ph(cur), sc, rr ? rr(cur) : -1.0); }
+	CFTypeRef cur = CopyCur(id); if (cur && mw(cur) > 0) { if (mw(cur) > 0 && mh(cur) > 0) { disp_w = (int)mw(cur); disp_h = (int)mh(cur); } sc = (int)((pw(cur) + mw(cur) / 2) / mw(cur)); if (sc < 1) sc = 1; if (sc > 3) sc = 3; printf("display: %lux%lu points, %lux%lu pixels, scale %d, refresh %.1f Hz\n", mw(cur), mh(cur), pw(cur), ph(cur), sc, rr ? rr(cur) : -1.0); }
 	if (cur) CFRelease(cur);
 	if (all) CFRelease(all);
 	if (opt) CFRelease(opt);
