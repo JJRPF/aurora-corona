@@ -172,7 +172,11 @@ EOF
 cat > "$tmp/guestbin/osascript" <<'EOF'
 #!/bin/sh
 echo "guest_settle_sample" >> "$MOCK_TMP/events.log"
-echo "1920x1110@1"
+if [ -f "$MOCK_TMP/guest/mock_display" ]; then
+  cat "$MOCK_TMP/guest/mock_display"
+else
+  echo "1920x1110@1"
+fi
 EOF
 cat > "$tmp/guestbin/netstat" <<'EOF'
 #!/bin/sh
@@ -246,7 +250,16 @@ case $op in
       fi
     fi
     rm -f "$G/last_exit_reason"
-    echo "agent_start:$(cat "$G/.corona/args" 2>/dev/null)" >> "$MOCK_TMP/events.log"
+    args=$(cat "$G/.corona/args" 2>/dev/null)
+    echo "agent_start:$args" >> "$MOCK_TMP/events.log"
+    case "$args" in
+      "set-display "*)
+        spec=${args#set-display }
+        printf '%s\n' "$spec" > "$G/mock_display"
+        echo "display: $spec (set-display)" >> "$G/.corona/agent.log"
+        exit 0
+        ;;
+    esac
     "$MOCK_FAKE_GUEST" port="${CORONA_PORT:-7091}" secs=120 n=1 fps=15 >"$G/fg.log" 2>&1 &
     echo $! > "$G/agent.pid"
     echo "display: 1920x1080 points, 1920x1080 pixels, scale 1, refresh 60.0 Hz" >> "$G/.corona/agent.log"
@@ -588,6 +601,32 @@ check "symmetric host corona open succeeds and skips taskset" '[ "$rc_sym" = "0"
 "$CORONA" stop >/dev/null 2>&1
 
 check "missing taskset in PATH safely no-ops" 'bash -c '\''S="$1"; say() { :; }; . "$2/scripts/corona-mode.sh"; PATH=/nonexistent CORONA_CPU_SYSFS="$3" pin_vm_pcores macos-nocopy'\'' _ "$tmp/state" "$root" "$tmp/cpu-asym"'
+
+echo "=== 16. sync_desktop_display: no-op when matching, set-display when stuck at 1920x1080@1 ==="
+hyprctl eval 'hl.monitor({ output = "HEADLESS-1", mode = "2560x1440@60", position = "0x0", scale = 1 })' >/dev/null 2>&1
+sleep 0.4
+echo "2560x1440@1" > "$tmp/guest/mock_display"
+ev_before=$(wc -l < "$tmp/events.log")
+"$CORONA" desktop --fullscreen >"$tmp/desk16a.log" 2>&1
+rc16a=$?
+check "sync_desktop_display no-op when guest display already matches 2560x1440@1" '
+  [ "$rc16a" = "0" ] &&
+  ! tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -q "^agent_start:" &&
+  [ "$(cat "$tmp/guest/mock_display")" = "2560x1440@1" ]
+'
+echo "1920x1080@1" > "$tmp/guest/mock_display"
+ev_before=$(wc -l < "$tmp/events.log")
+"$CORONA" desktop --fullscreen >"$tmp/desk16b.log" 2>&1
+rc16b=$?
+check "sync_desktop_display invokes set-display 2560x1440@1 when stuck at 1920x1080@1" '
+  [ "$rc16b" = "0" ] &&
+  tail -n +$((ev_before + 1)) "$tmp/events.log" | grep -qx "agent_start:set-display 2560x1440@1" &&
+  [ "$(cat "$tmp/guest/mock_display")" = "2560x1440@1" ] &&
+  grep -q "syncing guest display from 1920x1080@1 to 2560x1440@1" "$tmp/desk16b.log" &&
+  [ ! -f "$tmp/guest/agent.pid" ] &&
+  [ "$(fake_tiles)" = "0" ]
+'
+"$CORONA" stop >/dev/null 2>&1
 
 echo ""
 echo "SUMMARY: $pass passed, $fails failed"

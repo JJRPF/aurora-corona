@@ -386,7 +386,79 @@ show_reims() {
   return 0
 }
 
-# ---- Guest prefs (Dock autohide + Do Not Disturb): remember earlier value, never assume ----
+# Sync macOS's display mode to Reims's actual window size and HiDPI scale after show_reims,
+# preventing macOS WindowServer from latching onto a stale saved smaller mode (e.g. 1920x1080
+# matching Reims's 3/4 smaller-mode step for 2560x1440@1x).
+sync_desktop_display() {
+  local want_fs=${1:-0}
+  is_hyprland || return 0
+  local info="" addr="" ws="" fl="" rw=0 rh=0 rfs=0 i
+  for i in $(seq 15); do
+    info=$(reims_win_info)
+    if [ -n "$info" ]; then
+      IFS=$'\t' read -r addr ws fl rw rh rfs <<< "$info"
+      if [ "${rw:-0}" -gt 0 ] && [ "${rh:-0}" -gt 0 ]; then
+        if [ "$want_fs" = 1 ] && [ "${rfs:-0}" != 0 ]; then break; fi
+        if [ "$want_fs" = 0 ] && [ "${rfs:-0}" = 0 ]; then break; fi
+      fi
+    fi
+    nap 0.1
+  done
+  [ "${rw:-0}" -gt 0 ] && [ "${rh:-0}" -gt 0 ] || return 0
+  nap 0.7
+
+  local qp cur_raw eff_hidpi want_s
+  eff_hidpi=${hidpi:-1}
+  qp=$(vm_qemu_pid "$VM")
+  if [ -n "$qp" ] && [ -r "/proc/$qp/environ" ]; then
+    cur_raw=$(tr '\0' '\n' < "/proc/$qp/environ" 2>/dev/null | awk -F= '$1=="REIMS_VGPU_WINDOW_HIDPI"{print $2; exit}')
+    if [ -n "$cur_raw" ]; then
+      case "${cur_raw,,}" in 0|false|off|no) eff_hidpi=0;; *) eff_hidpi=1;; esac
+    fi
+  fi
+  want_s=$([ "$eff_hidpi" = 0 ] && echo 1 || echo 2)
+
+  local cur cur_w cur_h cur_s dw dh
+  cur=$(Gs 'osascript -l JavaScript -e "ObjC.import(\"AppKit\");var s=\$.NSScreen.mainScreen;Math.round(s.frame.size.width)+\"x\"+Math.round(s.frame.size.height)+\"@\"+Math.round(s.backingScaleFactor)"' 2>/dev/null | tail -n 1)
+  case "$cur" in
+    *x*@*) ;;
+    *) return 0 ;;
+  esac
+  cur_w=${cur%%x*}
+  cur_h=${cur#*x}; cur_h=${cur_h%%@*}
+  cur_s=${cur##*@}
+  case "$cur_w:$cur_h:$cur_s" in
+    ''|*[!0-9:]*) return 0 ;;
+  esac
+  dw=$((cur_w - rw)); [ "$dw" -lt 0 ] && dw=$((-dw))
+  dh=$((cur_h - rh)); [ "$dh" -lt 0 ] && dh=$((-dh))
+  if [ "$dw" -le 16 ] && [ "$dh" -le 16 ] && [ "$cur_s" = "$want_s" ]; then
+    return 0
+  fi
+
+  say "syncing guest display from ${cur_w}x${cur_h}@${cur_s} to ${rw}x${rh}@${want_s}"
+  if ! ( ensure_helper ); then
+    say "note: could not ensure guest helper; skipping desktop display sync"
+    return 0
+  fi
+  local try
+  for try in 1 2; do
+    Gs ": > ~/$D/agent.log; printf 'set-display %sx%s@%s\n' '$rw' '$rh' '$want_s' > ~/$D/args; launchctl kickstart -k gui/\$(id -u)/corona.agent" >/dev/null 2>&1 || return 0
+    for i in $(seq 24); do
+      nap 0.25
+      if ! Gs 'launchctl print gui/$(id -u)/corona.agent 2>/dev/null | grep -q "state = running"' 2>/dev/null; then
+        break
+      fi
+    done
+    if [ "$try" = 1 ] && ! Gs "grep -q '^display:' ~/$D/agent.log 2>/dev/null" 2>/dev/null && Gs 'launchctl print gui/$(id -u)/corona.agent 2>&1 | grep -q OS_REASON_CODESIGNING' 2>/dev/null; then
+      nap 0.8
+      continue
+    fi
+    break
+  done
+  Gs 'launchctl kill TERM gui/$(id -u)/corona.agent >/dev/null 2>&1 || true' >/dev/null 2>&1 || true
+  return 0
+}
 guest_single_window_prefs() {
   G ssh '
 mkdir -p ~/.corona
@@ -602,6 +674,7 @@ cmd_desktop() {
     say "cannot show the macOS desktop: VM $VM has no Reims window (it may have been started headless). Run 'corona stop' and then 'corona desktop', or use nocopy=fast."
     exit 1
   fi
+  sync_desktop_display "$fs"
   state_write desktop "" "$VM" "$speed" "$fs" ""
   lock_release
   trap - EXIT INT TERM

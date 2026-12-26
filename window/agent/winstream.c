@@ -1260,42 +1260,68 @@ int open(const char *, int, ...);
 static char argbuf[2048], *argvv[64];
 
 /* the display's modes (public CoreGraphics): points and pixels. display=WxH@S picks the mode of S pixels per point whose point size is nearest
- * to W x H (the host tile's logical size), and makes it the mode of this login session; the capture then runs at pixel size. */
-static int display_setup(const char *want, int list) {
+ * to W x H (the host tile's logical size), and makes it the mode of this login session (or permanently when perm!=0); the capture then runs at pixel size. */
+static int display_setup_opts(const char *want, int list, int perm, int retry_ms) {
 	unsigned (*MainID)(void) = dlsym(cg, "CGMainDisplayID"); CFTypeRef (*CopyAll)(unsigned, CFTypeRef) = dlsym(cg, "CGDisplayCopyAllDisplayModes"), (*CopyCur)(unsigned) = dlsym(cg, "CGDisplayCopyDisplayMode");
 	unsigned long (*mw)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetWidth"), (*mh)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetHeight"), (*pw)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetPixelWidth"), (*ph)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetPixelHeight");
-	if (!MainID || !CopyAll || !CopyCur || !mw || !pw) return 0; unsigned id = MainID();
+	if (!MainID || !CopyAll || !CopyCur || !mw || !mh || !pw || !ph) return 0; unsigned id = MainID();
 	CFTypeRef opt = 0; { CFTypeRef *k = dlsym(cg, "kCGDisplayShowDuplicateLowResolutionModes"), *t = dlsym(cf, "kCFBooleanTrue"); void *kc = dlsym(cf, "kCFTypeDictionaryKeyCallBacks"), *vc = dlsym(cf, "kCFTypeDictionaryValueCallBacks");
 		CFTypeRef (*mk)(void *, const void **, const void **, CFIndex, const void *, const void *) = dlsym(cf, "CFDictionaryCreate"); if (k && t && mk) { const void *ks[1] = { *k }, *vs[1] = { *t }; opt = mk(0, ks, vs, 1, kc, vc); } }
-	CFTypeRef all = CopyAll(id, opt); CFIndex n = all ? CFArrayGetCount(all) : 0;
 	double (*rr)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetRefreshRate");
-	if (list) for (CFIndex i = 0; i < n; i++) { CFTypeRef m = CFArrayGetValueAtIndex(all, i); printf("mode: %lux%lu points, %lux%lu pixels, %.1f Hz\n", mw(m), mh(m), pw(m), ph(m), rr ? rr(m) : -1.0); }
 	int W = 0, H = 0, S = 0; if (want) { const char *q = want; W = atoi(q); while (*q && *q != 'x') q++; if (*q) H = atoi(++q); while (*q && *q != '@') q++; if (*q) S = atoi(q + 1); }
-	if (W > 0 && H > 0 && S >= 1) {
-		CFTypeRef best = 0; long bd = 1L << 40; double best_hz = -1.0;
-		for (CFIndex i = 0; i < n; i++) {
-			CFTypeRef m = CFArrayGetValueAtIndex(all, i);
-			if ((int)(pw(m) / mw(m)) != S) continue;
-			long dx = (long)mw(m) - W, dy = (long)mh(m) - H, d = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
-			double hz = rr ? rr(m) : 0.0;
-			if (d < bd || (d == bd && hz > best_hz)) { bd = d; best_hz = hz; best = m; }
+	if (perm && (W <= 0 || H <= 0 || S < 1)) {
+		printf("display: invalid mode spec \"%s\" (expected WxH@S)\n", want ? want : "");
+		if (opt) CFRelease(opt);
+		return 0;
+	}
+	CFTypeRef all = 0, best = 0; double best_hz = -1.0; int waited = 0;
+	for (;;) {
+		if (all) CFRelease(all);
+		all = CopyAll(id, opt); CFIndex n = all ? CFArrayGetCount(all) : 0;
+		best = 0; long bd = 1L << 40; best_hz = -1.0; int close_match = 0;
+		if (W > 0 && H > 0 && S >= 1) {
+			for (CFIndex i = 0; i < n; i++) {
+				CFTypeRef m = CFArrayGetValueAtIndex(all, i);
+				unsigned long w = mw(m), h = mh(m);
+				if (w == 0 || h == 0 || (int)(pw(m) / w) != S) continue;
+				long dx = (long)w - W, dy = (long)h - H;
+				long adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy, d = adx + ady;
+				double hz = rr ? rr(m) : 0.0;
+				if (d < bd || (d == bd && hz > best_hz)) { bd = d; best_hz = hz; best = m; close_match = (adx <= 16 && ady <= 16); }
+			}
 		}
+		if (retry_ms <= 0 || close_match || waited >= retry_ms) break;
+		usleep(250000);
+		waited += 250;
+	}
+	if (list && all) {
+		CFIndex n = CFArrayGetCount(all);
+		for (CFIndex i = 0; i < n; i++) { CFTypeRef m = CFArrayGetValueAtIndex(all, i); printf("mode: %lux%lu points, %lux%lu pixels, %.1f Hz\n", mw(m), mh(m), pw(m), ph(m), rr ? rr(m) : -1.0); }
+	}
+	int ok = 1;
+	if (W > 0 && H > 0 && S >= 1) {
 		CFTypeRef cur = CopyCur(id);
 		double cur_hz = (cur && rr) ? rr(cur) : 0.0;
 		int same_hz = !rr || (cur_hz > 0.0 && best_hz > 0.0 ? (cur_hz - best_hz < 0.5 && best_hz - cur_hz < 0.5) : cur_hz == best_hz);
-		if (best && !(cur && mw(cur) == mw(best) && pw(cur) == pw(best) && same_hz)) {
+		if (best && !(cur && mw(cur) == mw(best) && mh(cur) == mh(best) && pw(cur) == pw(best) && ph(cur) == ph(best) && same_hz)) {
 			int (*Begin)(void **) = dlsym(cg, "CGBeginDisplayConfiguration"), (*Conf)(void *, unsigned, CFTypeRef, CFTypeRef) = dlsym(cg, "CGConfigureDisplayWithDisplayMode"), (*Done)(void *, int) = dlsym(cg, "CGCompleteDisplayConfiguration"); void *cfg = 0;
-			int e = Begin ? Begin(&cfg) : -1; if (!e) e = Conf(cfg, id, best, 0); if (!e) e = Done(cfg, 1 /* for this session */);
-			printf("display: mode %lux%lu points at %dx %.1f Hz -> %s (error %d)\n", mw(best), mh(best), S, best_hz, e ? "FAILED" : "set", e); usleep(1500000); }
-		else if (!best) printf("display: no mode with %d pixels per point\n", S);
+			int e = Begin ? Begin(&cfg) : -1; if (!e) e = Conf(cfg, id, best, 0); if (!e) e = Done(cfg, perm ? 2 /* kCGConfigurePermanently */ : 1 /* for this session */);
+			printf("display: mode %lux%lu points at %dx %.1f Hz -> %s (error %d)\n", mw(best), mh(best), S, best_hz, e ? "FAILED" : "set", e);
+			if (e) { if (perm) ok = 0; }
+			else usleep(perm ? 500000 : 1500000);
+		} else if (!best) {
+			printf("display: no mode with %d pixels per point\n", S);
+			if (perm) ok = 0;
+		}
 		if (cur) CFRelease(cur);
 	}
 	CFTypeRef cur = CopyCur(id); if (cur && mw(cur) > 0) { sc = (int)((pw(cur) + mw(cur) / 2) / mw(cur)); if (sc < 1) sc = 1; if (sc > 3) sc = 3; printf("display: %lux%lu points, %lux%lu pixels, scale %d, refresh %.1f Hz\n", mw(cur), mh(cur), pw(cur), ph(cur), sc, rr ? rr(cur) : -1.0); }
 	if (cur) CFRelease(cur);
 	if (all) CFRelease(all);
 	if (opt) CFRelease(opt);
-	return 1;
+	return ok;
 }
+static int display_setup(const char *want, int list) { return display_setup_opts(want, list, 0, 0); }
 static int ns_screen_bounds(struct CGRect *fr, struct CGRect *vf) {
 	if (!objc_msgSend_p || !objc_getClass || !sel_registerName) return 0;
 	id cls = objc_getClass("NSScreen"); if (!cls) return 0;
@@ -1364,6 +1390,10 @@ int main(int argc, char **argv) {
 	LOAD(cf, CFArrayGetCount); LOAD(cf, CFArrayGetValueAtIndex); LOAD(cf, CFDictionaryGetValue); LOAD(cf, CFStringGetCString); LOAD(cf, CFNumberGetValue);
 	LOAD(cf, CFStringCreateWithCString); LOAD(cf, CFRelease); LOAD(cf, CFRetain); LOAD(cf, CFDataGetBytePtr); LOAD(cf, CFDataGetLength);
 	if (argc > 1 && !strcmp(argv[1], "modes=1")) { display_setup(0, 1); return 0; }
+	if (argc > 1 && !strcmp(argv[1], "set-display")) {
+		if (argc < 3) { printf("usage: winstream set-display WxH@S\n"); return 2; }
+		return display_setup_opts(argv[2], 0, 1, 2500) ? 0 : 1;
+	}
 	if (argc > 2 && !strcmp(argv[1], "menudump")) {
 		LOAD(cg, CGWindowListCopyWindowInfo);
 		{ CFTypeRef *pt = dlsym(cf, "kCFBooleanTrue"), *pf = dlsym(cf, "kCFBooleanFalse"); kTrue = pt ? *pt : 0; kFalse = pf ? *pf : 0; }
