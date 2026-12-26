@@ -40,6 +40,7 @@ PAUSE_MAX_CPU_PCT=${PAUSE_MAX_CPU_PCT:-2.0}
 CORONA_MIN_MB=${CORONA_MIN_MB:-9000}
 HTTP_PORT=${TRACKB_HTTP_PORT:-8099}
 SHARE_TAG=${TRACKB_SHARE_TAG:-trackb-test}
+VIRTIOFSD_LOG=${TRACKB_VIRTIOFSD_LOG:-debug}
 XATTR_KEY="com.aurora.corona.trackb"
 XATTR_VAL="ok-sip-on"
 
@@ -482,7 +483,7 @@ if [ "$DRY_RUN" = 1 ]; then
     echo "  cycles:    $CYCLES (pause max CPU <= ${PAUSE_MAX_CPU_PCT}%)"
     echo "  host ram:  ${avail_mb:-0} MiB available (min required: ${CORONA_MIN_MB} MiB)"
     if [ -n "$VIRTIOFSD_BIN" ]; then
-        echo "  virtiofsd: $VIRTIOFSD_BIN"
+        echo "  virtiofsd: $VIRTIOFSD_BIN (log=$VIRTIOFSD_LOG)"
     elif [ "$SKIP_VIRTIOFS" = 1 ]; then
         echo "  virtiofsd: MISSING (--skip-virtiofs enabled; check (a) will be skipped)"
     else
@@ -645,11 +646,12 @@ hyprctl dispatch "hl.dsp.focus({ monitor = 'HEADLESS-1' })" >/dev/null 2>&1 || t
 # ---------------------------------------------------------------------------
 # Boot VM using ONLY platform-out reims-ctl and platform-out QEMU
 # ---------------------------------------------------------------------------
-say "starting $VM with platform-out reims-ctl + QEMU on hidden HEADLESS-1"
+say "starting $VM with platform-out reims-ctl + QEMU on hidden HEADLESS-1 (virtiofsd log=$VIRTIOFSD_LOG)"
 WAYLAND_DISPLAY="${HL_RT}/${HL_WD}" \
 REIMS_VGPU_LOG=info \
 REIMS_CTL_QEMU="$QEMU" \
 REIMS_VIRTIOFSD="${VIRTIOFSD_BIN:-}" \
+REIMS_VIRTIOFSD_LOG="$VIRTIOFSD_LOG" \
     reims_env start "$VM" || die "reims-ctl start $VM failed"
 VM_STARTED=1
 
@@ -716,27 +718,65 @@ if [ "$SKIP_VIRTIOFS" = 0 ]; then
 
     # Mount share in guest, verify host->guest read, write guest->host + xattr, unmount
     GUEST_PAYLOAD="trackb-guest-to-host-$(date +%s)-sip-on"
-    guest_vfs_out=$(gssh "set -e
+    guest_vfs_out=$(gssh "set +e
 MNT=/tmp/trackb-vfs-mnt
 mkdir -p \"\$MNT\"
 /sbin/mount_virtiofs '${SHARE_TAG}' \"\$MNT\"
+rc=\$?
+if [ \$rc -ne 0 ]; then
+    echo \"MOUNT_VIRTIOFS_RC=\$rc\"
+    exit \$rc
+fi
 trap '/sbin/umount \"\$MNT\" >/dev/null 2>&1 || true' EXIT
 echo \"--- guest virtiofs diagnostics ---\"
 id
-mount | grep -i virtiofs || true
+mount -v | grep -i virtiofs || mount | grep -i virtiofs || true
+stat \"\$MNT\" || true
 ls -la \"\$MNT\" || true
 stat \"\$MNT/host-to-guest.txt\" || true
 echo \"--- end diagnostics ---\"
+probe_fail=0
 GOT_SHA=\$(shasum -a 256 \"\$MNT/host-to-guest.txt\" | awk '{print \$1}')
+rc=\$?
 echo \"GUEST_READ_SHA=\$GOT_SHA\"
-printf '%s\n' '${GUEST_PAYLOAD}' > \"\$MNT/guest-to-host.txt\"
-xattr -w '${XATTR_KEY}' '${XATTR_VAL}' \"\$MNT/guest-to-host.txt\"
-GOT_XATTR=\$(xattr -p '${XATTR_KEY}' \"\$MNT/guest-to-host.txt\")
-echo \"GUEST_XATTR=\$GOT_XATTR\"
+if [ \$rc -ne 0 ] || [ -z \"\$GOT_SHA\" ]; then
+    probe_fail=1
+fi
+if printf '%s\n' '${GUEST_PAYLOAD}' > \"\$MNT/guest-to-host.txt\"; then
+    if xattr -w '${XATTR_KEY}' '${XATTR_VAL}' \"\$MNT/guest-to-host.txt\"; then
+        GOT_XATTR=\$(xattr -p '${XATTR_KEY}' \"\$MNT/guest-to-host.txt\")
+        echo \"GUEST_XATTR=\$GOT_XATTR\"
+    else
+        probe_fail=1
+    fi
+else
+    probe_fail=1
+fi
+if [ \$probe_fail -ne 0 ]; then
+    echo \"--- guest failure diagnostics (before unmount) ---\"
+    echo \"xattr -l root and host-to-guest.txt:\"
+    xattr -l \"\$MNT\" \"\$MNT/host-to-guest.txt\" 2>&1 || true
+    echo \"head probe:\"
+    head -c 32 \"\$MNT/host-to-guest.txt\" 2>&1 || true
+    echo \"\"
+    echo \"mount_virtiofs usage:\"
+    /sbin/mount_virtiofs 2>&1 || true
+    echo \"unified log (TCC / virtiofs / trackb-vfs, last 2m):\"
+    log show --last 2m --style compact --predicate 'subsystem == \"com.apple.TCC\" OR eventMessage CONTAINS[c] \"virtiofs\" OR eventMessage CONTAINS[c] \"trackb-vfs\"' 2>&1 | tail -n 60 || true
+    echo \"--- end failure diagnostics ---\"
+fi
 /sbin/umount \"\$MNT\"
 trap - EXIT
+exit \$probe_fail
 " 2>&1) || vfs_ok=0
     printf '%s\n' "$guest_vfs_out" | tee "$OUT/virtiofs-guest.log"
+
+    # Extract virtiofsd debug log lines from qemu.log right after Check (a)
+    if [ -f "$QEMU_LOG" ]; then
+        grep -iE 'virtiofsd|vhost_user|fuse' "$QEMU_LOG" > "$OUT/virtiofsd-debug.log" 2>/dev/null || true
+        vfs_log_lines=$(wc -l < "$OUT/virtiofsd-debug.log" 2>/dev/null || echo 0)
+        say "virtiofsd log lines captured: $vfs_log_lines ($OUT/virtiofsd-debug.log)"
+    fi
 
     if ! printf '%s\n' "$guest_vfs_out" | grep -q "GUEST_READ_SHA=${HOST_PROBE_SHA}"; then
         say "FAIL (a): guest read SHA mismatch (expected $HOST_PROBE_SHA)"
@@ -771,6 +811,10 @@ trap - EXIT
     else
         RES_VFS="FAIL"
         OVERALL_FAIL=1
+        if [ -s "$OUT/virtiofsd-debug.log" ]; then
+            say "last 40 virtiofsd lines from $OUT/virtiofsd-debug.log:"
+            tail -n 40 "$OUT/virtiofsd-debug.log"
+        fi
         say "CHECK (a) virtiofs: FAIL"
     fi
 else
