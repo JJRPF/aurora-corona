@@ -25,7 +25,6 @@
 #include "packer.h"
 
 #include <limits.h>
-#include <string.h>
 
 #define MAX_FREE_RECTS 256
 
@@ -308,8 +307,7 @@ int corona_pack_windows(const struct corona_pack_canvas *canvas,
 		if (!is_root[i])
 			continue;
 
-		struct pack_unit u;
-		memset(&u, 0, sizeof(u));
+		struct pack_unit u = { 0 };
 		u.root_idx = i;
 		u.focused = wins[i].focused;
 		u.order_hint = wins[i].order_hint;

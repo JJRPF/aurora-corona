@@ -5,8 +5,9 @@
  * since the previous capture). Own declarations only; every framework call is found with dlsym.
  * usage: winstream OWNER|#ID... [fps=5] [host=10.0.2.2] [port=7077] [secs=60]
  * Needs the Screen Recording permission for other apps' windows (the program asks once). */
-typedef unsigned long size_t; typedef long ssize_t; typedef long CFIndex; typedef const void *CFTypeRef; typedef unsigned char Boolean;
+typedef long ssize_t; typedef long CFIndex; typedef const void *CFTypeRef; typedef unsigned char Boolean;
 #include "../proto.h"
+#include "relayout_pack.h"
 extern int printf(const char *, ...); extern int strcmp(const char *, const char *); extern size_t strlen(const char *);
 extern void *memcpy(void *, const void *, size_t); extern int memcmp(const void *, const void *, size_t); extern void *memset(void *, int, size_t); extern char *strncpy(char *, const char *, size_t); extern int fflush(void *);
 #define printf(...) (printf(__VA_ARGS__), fflush(0))
@@ -484,34 +485,51 @@ static int stream_sck(struct gw *g) {
 
 
 /* Where each window sits on the guest screen. A window's capture needs it unoccluded and on the screen, so the windows are packed
- * side by side (first fit, biggest first, free space split in two): the host's tiles together cover at most the output, which is as
- * big as the guest screen, so tiles normally fit. If they do not, a window overlaps another and its capture is partly wrong. */
-struct fr { int x, y, w, h; };
+ * side by side using MaxRects Best-Short-Side-Fit (packer.c) into [0, disp_w] x [menu_y, disp_h]: the host's tiles together cover
+ * at most the output, which is as big as the guest screen, so tiles normally fit. If they do not, a window overlaps another and
+ * its capture is partly wrong. */
 static int menu_y = 30;
 static void relayout(void) {
-	struct fr f[40]; int nf = 1; f[0] = (struct fr){ 0, menu_y, disp_w, disp_h - menu_y };
-	int order[MAXTOP], n = 0; for (int i = 0; i < MAXTOP; i++) if (!gws[i].dead && !gws[i].is_popup && gws[i].cw > 0) order[n++] = i;
-	for (int a = 1; a < n; a++) for (int b = a; b > 0 && gws[order[b]].cw * gws[order[b]].ch > gws[order[b - 1]].cw * gws[order[b - 1]].ch; b--) { int t = order[b]; order[b] = order[b - 1]; order[b - 1] = t; }
-	for (int k = 0; k < n; k++) {
-		struct gw *g = &gws[order[k]]; int best = -1, x = 0, y = menu_y, prev_ns = g->no_space;
-		for (int j = 0; j < nf; j++) if (f[j].w >= g->cw && f[j].h >= g->ch && (best < 0 || f[j].w * f[j].h < f[best].w * f[best].h)) best = j;
-		g->no_space = best < 0;
-		if (best < 0) { if (!prev_ns) printf("window %d (%dx%d): no free space on the guest screen, it overlaps another window\n", g->t.id, g->cw, g->ch); }
-		else { x = f[best].x; y = f[best].y; struct fr r = { x + g->cw, y, f[best].w - g->cw, g->ch }, b = { x, y + g->ch, f[best].w, f[best].h - g->ch };
-			if (b.h > 0) f[best] = b; else f[best] = f[--nf]; if (r.w > 0 && nf < 40) f[nf++] = r; }
-		g->lx = x; g->ly = y;
-		if (g->ax && (g->ox != x || g->oy != y)) {
-			CFTypeRef kp = cfstr_once(&cs_Pos, "AXPosition"); struct pt pos = { (double)x, (double)y };
-			CFTypeRef vp = AXValueCreate(1, &pos);
-			int pe = vp ? AXUIElementSetAttributeValue(g->ax, kp, vp) : -1;
-			if (vp) CFRelease(vp);
-			usleep(40000); refresh_origin(g);
-			if (pe == 0 && y == menu_y && g->oy > menu_y && g->oy <= 48) {
-				menu_y = g->oy; g->ly = menu_y;
-				printf("display: menu bar top is %d points (adopted from window %d)\n", menu_y, g->t.id);
-			}
+	int slots[MAXTOP], n = 0;
+	struct relayout_item items[MAXTOP];
+	for (int i = 0; i < MAXTOP; i++) {
+		if (!gws[i].dead && !gws[i].is_popup && gws[i].cw > 0 && gws[i].ch > 0) {
+			slots[n] = i;
+			items[n] = (struct relayout_item){
+				.id = (uint32_t)gws[i].t.id,
+				.pid = (uint32_t)gws[i].t.pid,
+				.w = gws[i].cw,
+				.h = gws[i].ch
+			};
+			n++;
 		}
-		else if (!g->ax) { g->ox = x; g->oy = y; }
+	}
+	if (n == 0) return;
+	for (int pass = 0; pass < 2; pass++) {
+		if (relayout_pack_toplevels(disp_w, disp_h, menu_y, items, (size_t)n) < 0) return;
+		int re_pack = 0;
+		for (int k = 0; k < n; k++) {
+			struct gw *g = &gws[slots[k]];
+			int x = items[k].lx, y = items[k].ly, prev_ns = g->no_space;
+			g->no_space = items[k].no_space;
+			if (g->no_space && !prev_ns)
+				printf("window %d (%dx%d): no free space on the guest screen, it overlaps another window\n", g->t.id, g->cw, g->ch);
+			g->lx = x; g->ly = y;
+			if (g->ax && (g->ox != x || g->oy != y)) {
+				CFTypeRef kp = cfstr_once(&cs_Pos, "AXPosition"); struct pt pos = { (double)x, (double)y };
+				CFTypeRef vp = AXValueCreate(1, &pos);
+				int pe = vp ? AXUIElementSetAttributeValue(g->ax, kp, vp) : -1;
+				if (vp) CFRelease(vp);
+				usleep(40000); refresh_origin(g);
+				if (pe == 0 && y == menu_y && g->oy > menu_y && g->oy <= 48) {
+					menu_y = g->oy; g->ly = menu_y;
+					printf("display: menu bar top is %d points (adopted from window %d)\n", menu_y, g->t.id);
+					if (pass == 0 && n > 1) { re_pack = 1; break; }
+				}
+			}
+			else if (!g->ax) { g->ox = x; g->oy = y; }
+		}
+		if (!re_pack) break;
 	}
 }
 static void cfg_poll(void) {
