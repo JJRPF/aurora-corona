@@ -5,12 +5,12 @@ This document specifies concrete, code-grounded implementation plans for four tr
 1. **Shared Linux Storage (`virtiofs`)** — host-to-guest folder sharing via `vhost-user-fs-pci` + `virtiofsd` using macOS's built-in `AppleVirtIOFS` (SIP on).
 2. **Dynamic RAM (`virtio-balloon-pci`)** — native macOS `AppleVirtIOMemoryBalloon` with `free-page-reporting=on`, balloon-safe `reims-vgpu` udmabuf handling, QMP control, and systemd cgroup + zram fallback.
 3. **Fast Resume / Hibernation** — vGPU Vulkan lifecycle across display sleep, pause, and reset; why sub-second pause + cgroup zram reclaim beats S3/S4 on `vmapple`, plus minimal Reims hooks.
-4. **4K/5K HiDPI 60+ fps GPU Track (`metal2vulkan` + Borealis)** — root cause of the `+23.1 ms` `M2V_SCOPED_RENDER_AREA=1` scroll regression, how to scope partial-tile `renderArea` without hitting Borealis's secondary-CB cliff, and the top 3 concrete `metal2vulkan`/`reims-vgpu` wins.
+4. **4K/5K HiDPI 60+ fps GPU Track (`metal2vulkan` + Honeykrisp)** — root cause of the `+23.1 ms` `M2V_SCOPED_RENDER_AREA=1` scroll regression, how to scope partial-tile `renderArea` without hitting Honeykrisp's secondary-CB cliff, and the top 3 concrete `metal2vulkan`/`reims-vgpu` wins.
 
 All source references below are verified against the active fork trees:
 - Reims fork (`fps-passes` @ `29259cd19`, `~/.local/share/corona-reims-fps`)
 - `metal2vulkan` fork (`fps-passes` @ `1031bdd3b`, `~/.local/share/corona-m2v-fps`)
-- Benchmarks measured on Apple M2 Pro (Mesa 27.0.0-devel Borealis) in `~/.local/share/corona-reims-fps-out/{ab-speed2-1,ab-speed2-bisect-2,ab-5k-zoom-1,ab-local-read-1,probe-b-1}.log`
+- Benchmarks measured on Apple M2 Pro (Mesa 27.0.0-devel Honeykrisp) in `~/.local/share/corona-reims-fps-out/{ab-speed2-1,ab-speed2-bisect-2,ab-5k-zoom-1,ab-local-read-1,probe-b-1}.log`
 
 ---
 
@@ -301,11 +301,11 @@ Right now, `reims_graphics_pci_vm_state_change()` (`vendor/qemu/hw/display/reims
 
 ---
 
-## Track 4: 4K/5K HiDPI 60+ fps GPU Track (`metal2vulkan` + Borealis)
+## Track 4: 4K/5K HiDPI 60+ fps GPU Track (`metal2vulkan` + Honeykrisp)
 
 ### 4.1 Measured Baseline & Scaling Bottleneck
 
-From `ab-speed2-bisect-2.log`, `ab-speed2-1.log`, and `ab-5k-zoom-1.log` (M2 Pro, Mesa 27.0.0-devel Borealis, P-core pinned `4-9`, `M2V_NO_FEEDBACK_LOOP=1`, `M2V_SUBMIT_DEEP=1`, `M2V_LOCAL_READ=1`, `REIMS_RING_ASYNC_FENCE=1`, `REIMS_RING_TILED_MOD=1` modifier `0xc00000000000002`, `REIMS_ANSWER_EARLY=late`, `REIMS_RING_SLOTS=8`, Reduce Transparency ON):
+From `ab-speed2-bisect-2.log`, `ab-speed2-1.log`, and `ab-5k-zoom-1.log` (M2 Pro, Mesa 27.0.0-devel Honeykrisp, P-core pinned `4-9`, `M2V_NO_FEEDBACK_LOOP=1`, `M2V_SUBMIT_DEEP=1`, `M2V_LOCAL_READ=1`, `REIMS_RING_ASYNC_FENCE=1`, `REIMS_RING_TILED_MOD=1` modifier `0xc00000000000002`, `REIMS_ANSWER_EARLY=late`, `REIMS_RING_SLOTS=8`, Reduce Transparency ON):
 
 | Mode & Arm | `scroll.html` pres/s | `scroll` `gpu_p50` | `scroll` busy | `full.html` pres/s | `full` `gpu_p50` | `scroll` `rt_bar` / `rt_rcp` (12 s) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -328,11 +328,11 @@ In commit `1031bdd3b` (`~/.local/share/corona-m2v-fps`), `M2V_SCOPED_RENDER_AREA
    - `render_encoder.rs:5070-5076`: unions `self.drawn_over(self.viewport_count)` into `self.scoped`.
    - `render_encoder.rs:6775-6826` (`execute_secondary`): ends the secondary CB at `end()` (line 6925) or `interrupt()` (line 6866), computes `tile_aligned_render_area` (32×32 tiles), and calls `pass.execute_dynamic_in_area()` (`crates/metal2vulkan-runtime/src/pass.rs:1209-1228`), which calls `vkCmdBeginRendering` with **`VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT`** followed by `vkCmdExecuteCommands(primary, &[secondary])`.
 3. **Why `scroll` regressed by `+23.1 ms` under `LR=1` (`22.6 -> 45.7 ms`), versus only `+4.0 ms` under `LR=0` (`VkRenderPass2`) and `+1.1 ms` on `full`**:
-   - **Borealis's dynamic-rendering secondary-CB + in-pass barrier cliff**: Look at the `rt_bar` (`rt-in-pass-barriers`) contrast between workloads: `scroll` fires **~41–43 `vkCmdPipelineBarrier2(BY_REGION)` in-pass barriers per frame** (`render_encoder.rs:3573`, for `[[color(n)]]` framebuffer fetches under `M2V_LOCAL_READ=1`), whereas `full.html` fires only **~2/frame**. Under `LR=0` (`VkRenderPass2` with static subpass self-dependencies), `SCOPED=1` added only `+4.0 ms` (`defer_inputs`: `26.6 ms`). Under `LR=1` (`VK_KHR_dynamic_rendering_local_read`), recording `vkCmdPipelineBarrier2(BY_REGION)` inside a `VK_COMMAND_BUFFER_LEVEL_SECONDARY` replayed via `VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT` hits Mesa Borealis's software command-queue replay (`vk_cmd_queue`) and conservative dynamic-rendering secondary-CB render-pass splitting on Apple AGX (a tile-based deferred renderer), forcing full `RGBA16F` tile store+reload flushes across the in-pass barriers instead of keeping color pixels resident in on-chip tile memory!
+   - **Honeykrisp's dynamic-rendering secondary-CB + in-pass barrier cliff**: Look at the `rt_bar` (`rt-in-pass-barriers`) contrast between workloads: `scroll` fires **~41–43 `vkCmdPipelineBarrier2(BY_REGION)` in-pass barriers per frame** (`render_encoder.rs:3573`, for `[[color(n)]]` framebuffer fetches under `M2V_LOCAL_READ=1`), whereas `full.html` fires only **~2/frame**. Under `LR=0` (`VkRenderPass2` with static subpass self-dependencies), `SCOPED=1` added only `+4.0 ms` (`defer_inputs`: `26.6 ms`). Under `LR=1` (`VK_KHR_dynamic_rendering_local_read`), recording `vkCmdPipelineBarrier2(BY_REGION)` inside a `VK_COMMAND_BUFFER_LEVEL_SECONDARY` replayed via `VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT` hits Mesa Honeykrisp's software command-queue replay (`vk_cmd_queue`) and conservative dynamic-rendering secondary-CB render-pass splitting on Apple AGX (a tile-based deferred renderer), forcing full `RGBA16F` tile store+reload flushes across the in-pass barriers instead of keeping color pixels resident in on-chip tile memory!
    - **Paid on 100% of `LOAD+STORE` passes even when `renderArea` cannot shrink**: `probe-b-1.log` measured that **59%** of big `LOAD+STORE` passes on `scroll` (`2,589/4,404`; time-weighted coverage `77.2%`) and **80%** on `full` (`2,184/2,742`; time-weighted `98.5%`) draw to `>=99%` of the screen anyway; only **35%** of scroll passes (`1,545/4,404`) have tight scissors (`<=15%` coverage). Thus `M2V_SCOPED_RENDER_AREA=1` paid the secondary-CB penalty on every pass (including full-screen ones).
    - **State churn & `interrupt()` defeat**: `command.rs:1737, 1753` calls `forget_bindings()` on both entry and exit of every secondary CB (forcing redundant pipeline/descriptor/viewport/scissor re-emission), and every shadow read copy (~6.9/frame on `scroll`) calls `interrupt()` (`render_encoder.rs:6866`), which executes the secondary CB early, ends the pass, copies the shadow, and resumes **inline at full `pass.reach`** (`3024×2024`).
 
-### 4.3 Scoping Partial-Tile `renderArea` WITHOUT Secondary CBs (and the Borealis Patch)
+### 4.3 Scoping Partial-Tile `renderArea` WITHOUT Secondary CBs (and the Honeykrisp Patch)
 
 #### Path A (Immediate, Zero Secondary CBs): Pre-Scan in `reims-vgpu`, Record Inline in `metal2vulkan-runtime`
 
@@ -349,12 +349,12 @@ Unlike a standalone Metal app, **`reims-vgpu` already holds the entire command b
    - Remove the secondary-CB path for `M2V_SCOPED_RENDER_AREA` in `render_encoder.rs:5033-5068` (or keep it strictly behind an opt-in fallback).
    - **Result**: Zero secondary command buffers, zero `CONTENTS_SECONDARY_COMMAND_BUFFERS`, zero `forget_bindings()`, and safe inline `renderArea` clamping even across `interrupt()` (since the pre-scanned union covers *all* draws in the encoder, including post-interrupt draws!).
 
-#### Path B (Upstream Mesa Borealis Patch)
+#### Path B (Upstream Mesa Honeykrisp Patch)
 
-To eliminate the driver cliff for any Vulkan app using secondary CBs on Apple Silicon, patch Mesa's Borealis driver (`src/asahi/vulkan/`):
+To eliminate the driver cliff for any Vulkan app using secondary CBs on Apple Silicon, patch Mesa's Honeykrisp driver (`src/asahi/vulkan/`):
 1. **Inline secondary-CB replay without render-pass flush**: When `vkCmdExecuteCommands` replays a `RENDER_PASS_CONTINUE` secondary CB inside `VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT`, avoid unconditionally ending/splitting the active AGX tile render pass when `VkCommandBufferInheritanceRenderingInfo` matches the active dynamic rendering formats and sample count.
 2. **Tile-coherent `BY_REGION` barriers in replayed secondaries**: Ensure `vkCmdPipelineBarrier2` with `VK_DEPENDENCY_BY_REGION_BIT` (`COLOR_ATTACHMENT_WRITE -> FRAGMENT_SHADER / INPUT_ATTACHMENT_READ`) replayed from a secondary CB emits the same AGX in-tile pixel dependency as an inline dynamic-rendering pass rather than flushing tiles to RAM.
-3. **Expose `VK_EXT_shader_tile_image` (`shaderTileImageColorReadAccess` + `shaderTileImageCoherentReadAccelerated`)**: Verified via `vulkaninfo` that Borealis (Mesa 27.0.0-devel) currently exposes `VK_KHR_dynamic_rendering_local_read` and `VK_KHR_unified_image_layouts`, but **not** `VK_EXT_shader_tile_image` or `VK_EXT_rasterization_order_attachment_access`. Apple AGX hardware natively supports coherent pixel-ordered tile reads; exposing `VK_EXT_shader_tile_image` in Borealis unlocks `metal2vulkan-runtime`'s existing zero-barrier tile-read path (`render_encoder.rs:6028-6031, 6315-6318`)!
+3. **Expose `VK_EXT_shader_tile_image` (`shaderTileImageColorReadAccess` + `shaderTileImageCoherentReadAccelerated`)**: Verified via `vulkaninfo` that Honeykrisp (Mesa 27.0.0-devel) currently exposes `VK_KHR_dynamic_rendering_local_read` and `VK_KHR_unified_image_layouts`, but **not** `VK_EXT_shader_tile_image` or `VK_EXT_rasterization_order_attachment_access`. Apple AGX hardware natively supports coherent pixel-ordered tile reads; exposing `VK_EXT_shader_tile_image` in Honeykrisp unlocks `metal2vulkan-runtime`'s existing zero-barrier tile-read path (`render_encoder.rs:6028-6031, 6315-6318`)!
 
 ---
 
@@ -367,7 +367,7 @@ To eliminate the driver cliff for any Vulkan app using secondary CBs on Apple Si
   1. **Per-mip / disjoint-subresource hazard tracking & views (`crates/metal2vulkan-runtime/src/render_encoder.rs:778-784, 5980-6110`, `texture.rs`)**:
      WindowServer's blur mip-pyramids render into mip `k` while sampling mip `k-1` of the same texture. Today, `attachment_reads()` checks conflict by whole-image `texture.hazard_id()`, forcing a shadow copy (`ShadowRead::pyramid`) and render-pass `interrupt()`. Tracking attachment conflicts by `(hazard_id, mip_level, array_layer)` and binding a disjoint per-mip `VkImageView` (valid Vulkan without feedback loop!) eliminates blur-pyramid shadow copies and their pass interrupts outright, while preserving AGX lossless compression.
   2. **Decouple `VK_EXT_shader_tile_image` from `feedback_loop` (`crates/metal2vulkan-runtime/src/floor.rs:1988`)**:
-     Currently `tile_image_color_read` requires `feedback_loop` (`floor.rs:1988`), so `M2V_NO_FEEDBACK_LOOP=1` (required on Borealis to keep AGX compression) disables it. Allow `tile_image_color_read` independently of `feedback_loop` (falling back to `local_read` only if unavailable); paired with Borealis exposing `VK_EXT_shader_tile_image` (or `VK_EXT_rasterization_order_attachment_access` in `floor.rs:2015`, currently gated on `!local_read`), this removes all ~41/frame in-pass barriers on scroll.
+     Currently `tile_image_color_read` requires `feedback_loop` (`floor.rs:1988`), so `M2V_NO_FEEDBACK_LOOP=1` (required on Honeykrisp to keep AGX compression) disables it. Allow `tile_image_color_read` independently of `feedback_loop` (falling back to `local_read` only if unavailable); paired with Honeykrisp exposing `VK_EXT_shader_tile_image` (or `VK_EXT_rasterization_order_attachment_access` in `floor.rs:2015`, currently gated on `!local_read`), this removes all ~41/frame in-pass barriers on scroll.
 
 #### Rank 2: Inline Pre-Scanned `renderArea` Scoping + DAG Pass Hoisting with Scratch Renaming — **Est. 4–9 ms/frame saved on 3K/5K scroll**
 
@@ -397,5 +397,5 @@ To eliminate the driver cliff for any Vulkan app using secondary CBs on Apple Si
 | **PR 4.2** | `metal2vulkan` | Implement per-mip disjoint `VkImageView` & subresource `(hazard_id, level, layer)` tracking in `render_encoder.rs` / `texture.rs` to eliminate blur-pyramid shadow copies (`rt_rcp -> ~0`), and decouple `tile_image_color_read` from `feedback_loop` in `floor.rs:1988`. |
 | **PR 4.3** | `reims` (`reims-vgpu`) | Promote `pass_deps.rs` DAG analysis into an opt-in (`REIMS_PASS_HOIST=1`) pre-walk hoister + scratch-texture renamer + adjacent same-target `LOAD+STORE` merger in `cmdbuf.rs`. Verify visual identity (`grim` diff check) and measure `gpu_p50` delta on 3K & 5K `scroll.html`. |
 | **PR 4.4** | `metal2vulkan` | Extend clean-room `half_hold.rs` and `lower/{texture,fragment}/` to keep `half4` native across texture sampling and `Direct` framebuffer-fetch paths; benchmark 5K `full.html` and `scroll.html` fragment GPU time. |
-| **PR 4.5** | `mesa` (Borealis) | Upstream/fork patch to preserve AGX tile pass across `VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT` + `BY_REGION` barriers, and expose `VK_EXT_shader_tile_image` coherent color reads (`shaderTileImageCoherentReadAccelerated = VK_TRUE`). |
+| **PR 4.5** | `mesa` (Honeykrisp) | Upstream/fork patch to preserve AGX tile pass across `VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT` + `BY_REGION` barriers, and expose `VK_EXT_shader_tile_image` coherent color reads (`shaderTileImageCoherentReadAccelerated = VK_TRUE`). |
 | **PR 4.6** | `reims` + `aurora-corona` | Negotiate `AB4H`/`XB4H` (`RGBA16F`) tiled dmabufs with `wp_color_management_v1` in `plane_ring.rs` / `corona-win` to bypass `ring_copy` on 5K HiDPI. |
