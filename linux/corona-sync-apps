@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+"""Sync macOS application catalogs into XDG desktop entries and hicolor icons.
+
+Reads a JSON app catalog (from a file path or stdin) describing macOS apps
+exposed by Corona, extracts the highest-resolution embedded PNG from `.icns`
+files using pure Python stdlib (or copies `.png` icons directly), writes
+XDG-compliant `.desktop` launchers tagged with `X-Corona-Managed=true`,
+maintains `corona-desktop.desktop` for `corona desktop`, and safely prunes
+stale Corona-managed entries without touching non-Corona files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import struct
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+# Ordered from highest resolution / preferred retina chunk downwards.
+ICNS_PNG_CHUNKS: tuple[bytes, ...] = (
+    b"ic10",  # 1024x1024 (512x512@2x)
+    b"ic09",  # 512x512
+    b"ic14",  # 512x512 (256x256@2x)
+    b"ic08",  # 256x256
+    b"ic13",  # 256x256 (128x128@2x)
+    b"ic07",  # 128x128
+    b"ic12",  # 64x64 (32x32@2x)
+    b"ic11",  # 32x32 (16x16@2x)
+    # Lower-priority legacy PNG chunk types as fallback.
+    b"icp6",  # 64x64
+    b"icp5",  # 32x32
+    b"icp4",  # 16x16
+)
+ICNS_PRIORITY = {chunk: idx for idx, chunk in enumerate(ICNS_PNG_CHUNKS)}
+
+DESKTOP_ROLE_FILENAME = "corona-desktop.desktop"
+SAFE_ICON_NAME_RE = re.compile(r"^corona-[a-z0-9][a-z0-9-]*$")
+EXEC_NEEDS_QUOTING_RE = re.compile(r"""[\s"'\\`$&|;<>*?()\[\]#~=%]""")
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+class SyncError(Exception):
+    """Raised when catalog input or file operations fail."""
+
+
+def get_xdg_data_home(override: str | None = None) -> Path:
+    """Resolve XDG_DATA_HOME without hardcoded user paths."""
+    if override:
+        return Path(override).expanduser()
+    env_val = os.environ.get("XDG_DATA_HOME", "").strip()
+    if env_val:
+        return Path(env_val).expanduser()
+    return Path.home() / ".local" / "share"
+
+
+def sanitize_desktop_value(value: str, field_name: str) -> str:
+    """Reject control characters (especially newlines) in desktop entry values."""
+    if CONTROL_CHARS_RE.search(value):
+        raise SyncError(f"Field {field_name!r} contains disallowed control characters")
+    return value
+
+
+def xdg_quote_exec_arg(arg: str) -> str:
+    """Quote an argument according to the Freedesktop Desktop Entry Exec spec."""
+    sanitize_desktop_value(arg, "Exec")
+    # Literal '%' must be doubled in Exec values.
+    escaped = arg.replace("%", "%%")
+    if not escaped or EXEC_NEEDS_QUOTING_RE.search(arg):
+        inner = (
+            escaped.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("`", "\\`")
+            .replace("$", "\\$")
+        )
+        return f'"{inner}"'
+    return escaped
+
+
+def slugify(text: str) -> str:
+    """Convert an identifier or display name into a safe lowercase slug."""
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return slug
+
+
+def make_unique_slug(
+    name: str,
+    bundle_id: str,
+    used_slugs: set[str],
+) -> str:
+    """Generate a deterministic slug that never collides with 'desktop' or peers."""
+    base = slugify(name) or slugify(bundle_id)
+    if not base:
+        digest = hashlib.sha256(f"{name}\0{bundle_id}".encode("utf-8")).hexdigest()[:8]
+        base = f"app-{digest}"
+
+    if base == "desktop":
+        base = slugify(bundle_id) if bundle_id and slugify(bundle_id) != "desktop" else "desktop-app"
+
+    candidate = base
+    if candidate in used_slugs:
+        suffix = slugify(bundle_id)
+        if suffix and suffix != base:
+            candidate = f"{base}-{suffix}"
+        if candidate in used_slugs:
+            counter = 2
+            while f"{base}-{counter}" in used_slugs:
+                counter += 1
+            candidate = f"{base}-{counter}"
+
+    used_slugs.add(candidate)
+    return candidate
+
+
+def parse_png_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Validate a PNG signature and IHDR chunk, returning (width, height)."""
+    if len(data) < 24 or not data.startswith(PNG_SIGNATURE):
+        return None
+    ihdr_len, ihdr_type = struct.unpack(">I4s", data[8:16])
+    if ihdr_len != 13 or ihdr_type != b"IHDR":
+        return None
+    width, height = struct.unpack(">II", data[16:24])
+    if width == 0 or height == 0 or width > 65536 or height > 65536:
+        return None
+    return width, height
+
+
+def extract_png_from_icns(icns_bytes: bytes) -> tuple[bytes, int, int, str] | None:
+    """Extract the highest-resolution embedded PNG from raw .icns bytes.
+
+    Returns (png_bytes, width, height, chunk_type_str) or None if no valid PNG
+    chunk is found.
+    """
+    if len(icns_bytes) < 8 or icns_bytes[:4] != b"icns":
+        return None
+
+    declared_len = struct.unpack(">I", icns_bytes[4:8])[0]
+    if declared_len < 8:
+        return None
+    limit = min(declared_len, len(icns_bytes))
+
+    best_key: tuple[int, int, int] | None = None
+    best_result: tuple[bytes, int, int, str] | None = None
+
+    offset = 8
+    while offset + 8 <= limit:
+        chunk_type = icns_bytes[offset : offset + 4]
+        chunk_len = struct.unpack(">I", icns_bytes[offset + 4 : offset + 8])[0]
+        if chunk_len < 8 or offset + chunk_len > limit:
+            break
+
+        if chunk_type in ICNS_PRIORITY:
+            payload = icns_bytes[offset + 8 : offset + chunk_len]
+            dims = parse_png_dimensions(payload)
+            if dims is not None:
+                w, h = dims
+                rank_key = (max(w, h), min(w, h), -ICNS_PRIORITY[chunk_type])
+                if best_key is None or rank_key > best_key:
+                    best_key = rank_key
+                    best_result = (payload, w, h, chunk_type.decode("ascii", errors="replace"))
+
+        offset += chunk_len
+
+    return best_result
+
+
+def load_icon_for_app(app: dict[str, Any]) -> tuple[bytes, int, int] | None:
+    """Resolve the best PNG icon bytes and (width, height) for an app entry."""
+    candidates: list[tuple[tuple[int, int, int], bytes, int, int]] = []
+
+    icon_icns = app.get("icon_icns")
+    if isinstance(icon_icns, str) and icon_icns.strip():
+        icns_path = Path(icon_icns).expanduser()
+        if icns_path.is_file():
+            extracted = extract_png_from_icns(icns_path.read_bytes())
+            if extracted is not None:
+                png_bytes, w, h, _chunk = extracted
+                candidates.append(((max(w, h), min(w, h), 1), png_bytes, w, h))
+
+    icon_png = app.get("icon_png")
+    if isinstance(icon_png, str) and icon_png.strip():
+        png_path = Path(icon_png).expanduser()
+        if png_path.is_file():
+            png_bytes = png_path.read_bytes()
+            dims = parse_png_dimensions(png_bytes)
+            if dims is not None:
+                w, h = dims
+                candidates.append(((max(w, h), min(w, h), 0), png_bytes, w, h))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, png_bytes, w, h = candidates[0]
+    return png_bytes, w, h
+
+
+def atomic_write_bytes(dest: Path, data: bytes, mode: int = 0o644) -> None:
+    """Atomically write bytes to dest using a sibling temporary file."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, dest)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def normalize_semicolon_list(value: Any, field_name: str, default: str = "") -> str:
+    """Normalize a list or semicolon-delimited string for XDG Categories/MimeType."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        items = [part.strip() for part in value.split(";") if part.strip()]
+    elif isinstance(value, list):
+        items = []
+        for entry in value:
+            if not isinstance(entry, str):
+                raise SyncError(f"Field {field_name!r} must contain strings")
+            cleaned = entry.strip().strip(";")
+            if cleaned:
+                items.append(cleaned)
+    else:
+        raise SyncError(f"Field {field_name!r} must be a list or string")
+
+    if not items:
+        return default
+    for item in items:
+        sanitize_desktop_value(item, field_name)
+    return ";".join(items) + ";"
+
+
+def parse_desktop_entry(path: Path) -> dict[str, str]:
+    """Parse key=value pairs from the [Desktop Entry] section of a .desktop file."""
+    fields: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return fields
+
+    in_section = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            if line == "[Desktop Entry]":
+                in_section = True
+                continue
+            if in_section:
+                break
+            continue
+        if in_section and "=" in line:
+            key, val = line.split("=", 1)
+            fields[key.strip()] = val.strip()
+    return fields
+
+
+def is_corona_managed_desktop(path: Path) -> bool:
+    """Return True only if path is a regular .desktop file marked X-Corona-Managed=true."""
+    if path.suffix != ".desktop" or path.is_symlink() or not path.is_file():
+        return False
+    fields = parse_desktop_entry(path)
+    return fields.get("X-Corona-Managed", "").lower() == "true"
+
+
+def find_managed_icons(icons_root: Path, icon_name: str) -> list[Path]:
+    """Find installed hicolor (or legacy) PNG files for a verified corona-* icon name."""
+    if not SAFE_ICON_NAME_RE.match(icon_name):
+        return []
+    matches: list[Path] = []
+    hicolor_dir = icons_root / "hicolor"
+    if hicolor_dir.is_dir():
+        for png in sorted(hicolor_dir.glob(f"*/apps/{icon_name}.png")):
+            if png.is_file() and not png.is_symlink():
+                matches.append(png)
+    direct_png = icons_root / f"{icon_name}.png"
+    if direct_png.is_file() and not direct_png.is_symlink():
+        matches.append(direct_png)
+    return matches
+
+
+def render_app_desktop(
+    *,
+    name: str,
+    bundle_id: str,
+    app_arg: str,
+    corona_bin: str,
+    icon_name: str | None,
+    categories: str,
+    mimetypes: str,
+    slug: str,
+) -> str:
+    """Render an XDG .desktop file for a macOS application."""
+    sanitize_desktop_value(name, "name")
+    sanitize_desktop_value(app_arg, "app_arg")
+    if bundle_id:
+        sanitize_desktop_value(bundle_id, "bundle_id")
+
+    exec_cmd = f"{xdg_quote_exec_arg(corona_bin)} open {xdg_quote_exec_arg(app_arg)}"
+    wm_class = f"corona.{bundle_id}" if bundle_id else f"corona.{slug}"
+
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Version=1.5",
+        f"Name={name}",
+        f"Comment=Run {name} via Corona",
+        f"Exec={exec_cmd}",
+    ]
+    if icon_name:
+        lines.append(f"Icon={icon_name}")
+    lines.extend(
+        [
+            "Terminal=false",
+            f"Categories={categories}",
+        ]
+    )
+    if mimetypes:
+        lines.append(f"MimeType={mimetypes}")
+    lines.extend(
+        [
+            "StartupNotify=true",
+            f"StartupWMClass={wm_class}",
+            "X-Corona-Managed=true",
+        ]
+    )
+    if bundle_id:
+        lines.append(f"X-Corona-BundleId={bundle_id}")
+    lines.append(f"X-Corona-AppArg={app_arg}")
+    return "\n".join(lines) + "\n"
+
+
+def render_desktop_session_entry(corona_bin: str) -> str:
+    """Render corona-desktop.desktop for launching the full macOS desktop."""
+    exec_cmd = f"{xdg_quote_exec_arg(corona_bin)} desktop"
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Version=1.5",
+        "Name=Corona macOS Desktop",
+        "Comment=Open the macOS desktop session via Corona",
+        f"Exec={exec_cmd}",
+        "Icon=computer",
+        "Terminal=false",
+        "Categories=System;Emulator;",
+        "StartupNotify=true",
+        "X-Corona-Managed=true",
+        "X-Corona-Role=desktop",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def load_catalog(catalog_arg: str | None) -> list[dict[str, Any]]:
+    """Read and validate the JSON catalog from a file path or stdin."""
+    if catalog_arg and catalog_arg != "-":
+        raw = Path(catalog_arg).read_text(encoding="utf-8")
+    else:
+        raw = sys.stdin.read()
+
+    if not raw.strip():
+        raise SyncError("Empty JSON catalog input")
+
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SyncError(f"Invalid JSON catalog: {exc}") from exc
+
+    if isinstance(parsed, dict) and isinstance(parsed.get("apps"), list):
+        entries = parsed["apps"]
+    elif isinstance(parsed, list):
+        entries = parsed
+    else:
+        raise SyncError("Catalog JSON must be a list of app objects (or {'apps': [...]})")
+
+    validated: list[dict[str, Any]] = []
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise SyncError(f"Catalog entry {idx} must be a JSON object")
+        name = entry.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise SyncError(f"Catalog entry {idx} is missing a non-empty 'name'")
+        app_arg = entry.get("app_arg")
+        if app_arg is None:
+            app_arg = name.strip()
+        elif not isinstance(app_arg, str) or not app_arg.strip():
+            raise SyncError(f"Catalog entry {idx} has invalid 'app_arg'")
+        bundle_id = entry.get("bundle_id", "")
+        if bundle_id is None:
+            bundle_id = ""
+        elif not isinstance(bundle_id, str):
+            raise SyncError(f"Catalog entry {idx} has non-string 'bundle_id'")
+
+        normalized = dict(entry)
+        normalized["name"] = name.strip()
+        normalized["app_arg"] = app_arg.strip()
+        normalized["bundle_id"] = bundle_id.strip()
+        validated.append(normalized)
+
+    return validated
+
+
+def cmd_list(data_home: Path) -> int:
+    """List installed Corona-managed desktop entries."""
+    apps_dir = data_home / "applications"
+    if not apps_dir.is_dir():
+        return 0
+
+    for path in sorted(apps_dir.glob("*.desktop")):
+        if not is_corona_managed_desktop(path):
+            continue
+        fields = parse_desktop_entry(path)
+        name = fields.get("Name", "")
+        bundle = fields.get("X-Corona-BundleId", fields.get("X-Corona-Role", "-"))
+        exec_val = fields.get("Exec", "")
+        print(f"{path.name}\t{name}\t{bundle}\t{exec_val}")
+    return 0
+
+
+def cmd_clean(data_home: Path, dry_run: bool) -> int:
+    """Remove all Corona-managed desktop entries and their managed icons."""
+    apps_dir = data_home / "applications"
+    icons_root = data_home / "icons"
+    removed = 0
+
+    if not apps_dir.is_dir():
+        return 0
+
+    for path in sorted(apps_dir.glob("*.desktop")):
+        if not is_corona_managed_desktop(path):
+            continue
+        fields = parse_desktop_entry(path)
+        icon_name = fields.get("Icon", "")
+        if dry_run:
+            print(f"[dry-run] remove desktop: {path}")
+        else:
+            path.unlink()
+            print(f"removed desktop: {path}")
+        removed += 1
+
+        for icon_path in find_managed_icons(icons_root, icon_name):
+            if dry_run:
+                print(f"[dry-run] remove icon: {icon_path}")
+            else:
+                icon_path.unlink()
+                print(f"removed icon: {icon_path}")
+
+    if removed == 0:
+        print("no Corona-managed desktop entries found")
+    return 0
+
+
+def cmd_sync(
+    catalog: list[dict[str, Any]],
+    *,
+    data_home: Path,
+    corona_bin: str,
+    dry_run: bool,
+) -> int:
+    """Sync desktop entries and icons, then prune stale Corona-managed entries."""
+    sanitize_desktop_value(corona_bin, "corona-bin")
+    apps_dir = data_home / "applications"
+    icons_root = data_home / "icons"
+
+    used_slugs: set[str] = set()
+    desired_desktops: set[str] = set()
+    desired_icons: set[Path] = set()
+    had_collision = False
+
+    for app in catalog:
+        slug = make_unique_slug(app["name"], app["bundle_id"], used_slugs)
+        desktop_name = f"corona-{slug}.desktop"
+        desktop_path = apps_dir / desktop_name
+        desired_desktops.add(desktop_name)
+
+        if desktop_path.exists() and not is_corona_managed_desktop(desktop_path):
+            print(
+                f"error: refusing to overwrite unmanaged desktop entry: {desktop_path}",
+                file=sys.stderr,
+            )
+            had_collision = True
+            continue
+
+        icon_name: str | None = None
+        icon_data = load_icon_for_app(app)
+        if icon_data is not None:
+            png_bytes, w, h = icon_data
+            size_dir = f"{w}x{h}" if w == h else f"{max(w, h)}x{max(w, h)}"
+            icon_name = f"corona-{slug}"
+            icon_dest = icons_root / "hicolor" / size_dir / "apps" / f"{icon_name}.png"
+            desired_icons.add(icon_dest)
+
+            # Remove obsolete sizes for the same managed icon slug.
+            for existing_icon in find_managed_icons(icons_root, icon_name):
+                if existing_icon != icon_dest:
+                    if dry_run:
+                        print(f"[dry-run] remove stale icon size: {existing_icon}")
+                    else:
+                        existing_icon.unlink()
+
+            if dry_run:
+                print(f"[dry-run] install icon ({w}x{h}): {icon_dest}")
+            else:
+                if not (icon_dest.is_file() and icon_dest.read_bytes() == png_bytes):
+                    atomic_write_bytes(icon_dest, png_bytes, mode=0o644)
+                print(f"installed icon ({w}x{h}): {icon_dest}")
+
+        categories = normalize_semicolon_list(
+            app.get("categories"), "categories", default="Utility;"
+        )
+        mimetypes = normalize_semicolon_list(app.get("mimetypes"), "mimetypes", default="")
+        desktop_content = render_app_desktop(
+            name=app["name"],
+            bundle_id=app["bundle_id"],
+            app_arg=app["app_arg"],
+            corona_bin=corona_bin,
+            icon_name=icon_name,
+            categories=categories,
+            mimetypes=mimetypes,
+            slug=slug,
+        )
+
+        if dry_run:
+            print(f"[dry-run] write desktop: {desktop_path}")
+        else:
+            encoded = desktop_content.encode("utf-8")
+            if not (desktop_path.is_file() and desktop_path.read_bytes() == encoded):
+                atomic_write_bytes(desktop_path, encoded, mode=0o644)
+            print(f"synced desktop: {desktop_path}")
+
+    # Always maintain corona-desktop.desktop for `corona desktop`.
+    desired_desktops.add(DESKTOP_ROLE_FILENAME)
+    desktop_session_path = apps_dir / DESKTOP_ROLE_FILENAME
+    if desktop_session_path.exists() and not is_corona_managed_desktop(desktop_session_path):
+        print(
+            f"error: refusing to overwrite unmanaged desktop entry: {desktop_session_path}",
+            file=sys.stderr,
+        )
+        had_collision = True
+    else:
+        session_content = render_desktop_session_entry(corona_bin)
+        if dry_run:
+            print(f"[dry-run] write desktop: {desktop_session_path}")
+        else:
+            encoded = session_content.encode("utf-8")
+            if not (
+                desktop_session_path.is_file() and desktop_session_path.read_bytes() == encoded
+            ):
+                atomic_write_bytes(desktop_session_path, encoded, mode=0o644)
+            print(f"synced desktop: {desktop_session_path}")
+
+    # Safely prune stale X-Corona-Managed=true entries only.
+    if apps_dir.is_dir():
+        for existing in sorted(apps_dir.glob("*.desktop")):
+            if existing.name in desired_desktops:
+                continue
+            if not is_corona_managed_desktop(existing):
+                continue
+            fields = parse_desktop_entry(existing)
+            icon_name = fields.get("Icon", "")
+            if dry_run:
+                print(f"[dry-run] prune desktop: {existing}")
+            else:
+                existing.unlink()
+                print(f"pruned desktop: {existing}")
+
+            for icon_path in find_managed_icons(icons_root, icon_name):
+                if icon_path in desired_icons:
+                    continue
+                if dry_run:
+                    print(f"[dry-run] prune icon: {icon_path}")
+                else:
+                    icon_path.unlink()
+                    print(f"pruned icon: {icon_path}")
+
+    return 1 if had_collision else 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="corona-sync-apps",
+        description="Sync macOS app catalogs into XDG .desktop launchers and icons.",
+    )
+    parser.add_argument(
+        "catalog",
+        nargs="?",
+        help="Path to JSON app catalog file (omit or use '-' to read stdin).",
+    )
+    parser.add_argument(
+        "--corona-bin",
+        default=os.environ.get("CORONA_BIN", "corona"),
+        help="Path or command name for the corona executable (default: corona).",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="Override XDG data home directory (default: ${XDG_DATA_HOME:-$HOME/.local/share}).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show planned changes without creating, modifying, or deleting files.",
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--list",
+        action="store_true",
+        help="List currently installed Corona-managed .desktop entries.",
+    )
+    mode_group.add_argument(
+        "--clean",
+        action="store_true",
+        help="Remove all Corona-managed .desktop entries and icons.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    data_home = get_xdg_data_home(args.data_dir)
+
+    try:
+        if args.list:
+            return cmd_list(data_home)
+        if args.clean:
+            return cmd_clean(data_home, dry_run=args.dry_run)
+        catalog = load_catalog(args.catalog)
+        return cmd_sync(
+            catalog,
+            data_home=data_home,
+            corona_bin=args.corona_bin,
+            dry_run=args.dry_run,
+        )
+    except SyncError as exc:
+        print(f"corona-sync-apps: error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"corona-sync-apps: I/O error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
