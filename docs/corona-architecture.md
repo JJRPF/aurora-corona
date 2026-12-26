@@ -27,13 +27,13 @@ Linux owns the hardware and compositor; macOS remains an unmodified guest with S
                 | VirtIO GPU / metal2vulkan         | Control TCP (proto.h
                 v                                   | + handoff-proto.h)
 +---------------|-----------------------------------|---------------------+
-| Aurora Linux Host (Apple Silicon, Borealis Vulkan)|                     |
+| Aurora Linux Host (Apple Silicon, Honeykrisp VK)  |                     |
 |               v                                   v                     |
 |  +-------------------------+    +------------------------------------+  |
 |  | Reims GPU Process       |    | Corona Host Daemon (coronad /      |  |
-|  |  - Borealis Vulkan      |    |   persistent corona-win)           |  |
+|  |  - Honeykrisp Vulkan    |    |   persistent corona-win)           |  |
 |  |  - Exported DMA-BUF     |===>|  - zwp_linux_dmabuf_v1 + syncobj   |  |
-|  |    5-slot ring (plane-  |    |  - wp_viewporter per-window crop   |  |
+|  |    8-slot ring (plane-  |    |  - wp_viewporter per-window crop   |  |
 |  |    proto.h, SCM_RIGHTS) |    |  - xdg_toplevel / xdg_popup        |  |
 |  +-------------------------+    |  - XDG .desktop catalog generator  |  |
 |                                 |  - xdg-open URL & file handoff     |  |
@@ -50,12 +50,13 @@ Linux owns the hardware and compositor; macOS remains an unmodified guest with S
 
 Already working in this repository (see `window/DESIGN.md`, `window/NOCOPY.md`, and `README.md`):
 
-- **Zero-copy DMA-BUF ring (`nocopy=on` / `nocopy=fast`)**: Reims renders the guest scanout into a 5-slot exported linear `XRGB8888` DMA-BUF ring and hands fds + DRM syncobj timelines over a `SOCK_SEQPACKET` Unix socket (`window/nocopy/plane-proto.h`). `corona-win` imports each buffer once and crops each macOS window onto its own `xdg_toplevel` with `wp_viewporter`, eliminating CPU pixel readback and 22–57 MB TCP frame copies.
+- **Zero-copy DMA-BUF ring (`nocopy=on` / `nocopy=fast` / `speed2`)**: Reims renders the guest scanout into an 8-slot compressed tiled `XRGB8888` DMA-BUF ring (`0x0c00000000000002`, upgraded from the initial 5-slot linear ring) and hands fds + DRM syncobj timelines over a `SOCK_SEQPACKET` Unix socket (`window/nocopy/plane-proto.h`). `corona-win` imports each buffer once and crops each macOS window onto its own `xdg_toplevel` with `wp_viewporter`, eliminating CPU pixel readback and 22–57 MB TCP frame copies.
 - **No-SDK guest toolchain**: Guest helpers build cleanly on Linux (`clang --target=arm64-apple-macos14`, `ld64.lld`, our own `libSystem.tbd` stub, runtime `dlopen`/`dlsym`) or on macOS against public frameworks only.
 - **Input, menus, resizing, fullscreen, and clipboard**: Pointer, scroll, keyboard, macOS menus exposed in an Omarchy-themed top bar, Hyprland tiling resize loop, fullscreen interception, and opt-in text clipboard sharing.
-- **Measured GPU progress (`window/NOCOPY.md` §14–§17)**:
+- **Measured GPU progress (`window/NOCOPY.md` §14–§17 and `speed2`)**:
   - Copy baseline: ~130–140 ms typing/scroll latency, 7–10 fps full-window motion.
-  - DMA-BUF ring + `M2V_NO_FEEDBACK_LOOP=1` + `sckidle=stop` (scale 2, `3024x1964@120`): ~60 fps small updates, 26–29 presents/s full-window animation (`full.html`), 21–22 presents/s scrolling (`scroll.html`), ~0.81–0.87 ms ring-copy GPU cost, 0 torn frames verified.
+  - Early DMA-BUF ring (`M2V_NO_FEEDBACK_LOOP=1` + `sckidle=stop`, 5-slot linear, scale 2 `3024x1964@120`): ~60 fps small updates, 26–29 presents/s `full.html`, 21–22 presents/s `scroll.html`, 0.81–0.87 ms ring-copy GPU cost, 0 torn frames verified.
+  - Current `speed2` baseline (8-slot compressed tiled ring `0x0c00000000000002`, `M2V_LOCAL_READ=1` + `M2V_SUBMIT_DEEP=1`, `sckidle=stop`): ~60 fps `full.html` and ~35 fps `scroll.html` at 3K@2x, 0.30–0.50 ms ring-copy GPU cost, and `1440p 1x` default on 4K/5K displays.
 
 ### Why a Release Architecture Redesign Is Needed
 
@@ -121,7 +122,7 @@ The prototype spawns one transient `/private/tmp/winstream` helper and one `coro
 
 3. **Zero-Config Aurora Packaging & Onboarding**:
    - Replace hardcoded usernames, SSH ports, and `/private/tmp` paths with XDG config/state directories (`~/.config/corona/`, `~/.local/share/corona/`, `$XDG_RUNTIME_DIR/corona/`).
-   - Provide a guided `corona setup` workflow: user supplies their own Apple macOS restore image (IPSM), Corona provisions the VM, installs signed `CoronaAgent.app`, walks the user through the one-time Screen Recording + Accessibility grant, and enables the user systemd unit.
+   - Provide a guided `corona setup` workflow: user supplies their own Apple macOS restore image (IPSW), Corona provisions the VM, installs signed `CoronaAgent.app`, walks the user through the one-time Screen Recording + Accessibility grant, and enables the user systemd unit.
 
 ---
 
@@ -129,8 +130,8 @@ The prototype spawns one transient `/private/tmp/winstream` helper and one `coro
 
 Running alongside Phases 1–3, the Speed & Quality track targets smooth 60+ fps responsiveness and crisp HiDPI rendering on 14"/16" Retina displays and external 4K/5K monitors (`3840x2160` at scale 1.5–2, `5120x2880` at scale 2):
 
-1. **Borealis Colour Compression & Feedback-Loop Removal**:
-   - Measured in `window/NOCOPY.md` §17.15–§17.17: dropping `VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT` (`M2V_NO_FEEDBACK_LOOP=1`) restores Borealis hardware colour compression, halving `ring_copy` GPU time (`1.8 ms -> 0.84 ms`) and cutting full-frame GPU time by ~40% (`52 ms -> 26–32 ms` at `3024x1964@2x`).
+1. **Honeykrisp Colour Compression & Feedback-Loop Removal**:
+   - Measured in `window/NOCOPY.md` §17.15–§17.17: dropping `VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT` (`M2V_NO_FEEDBACK_LOOP=1`) restores Honeykrisp hardware colour compression, halving `ring_copy` GPU time (`1.8 ms -> 0.84 ms`) and cutting full-frame GPU time by ~40% (`52 ms -> 26–32 ms` at `3024x1964@2x`); the compressed tiled ring (`0x0c00000000000002`) brings `ring_copy` down further to `0.30–0.50 ms`.
    - Stopping idle ScreenCaptureKit capture while on the DMA-BUF ring (`sckidle=stop`) removes ~31% of redundant WindowServer passes and eliminates `op759` CPU readbacks.
 
 2. **Eliminating Inter-CB Host Serialization & `11–14 ms` Ring-Copy Stalls**:
