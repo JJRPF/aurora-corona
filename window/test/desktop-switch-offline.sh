@@ -363,6 +363,7 @@ check "detached watcher runs in its own session (setsid)" '[ "$(ps -o sid= -p "$
 check "pin_vm_pcores invoked taskset -apc 4,5,6,7,8,9 on QEMU pid" 'grep -q "taskset:-apc 4,5,6,7,8,9 $qpid" "$tmp/events.log"'
 check "nocopy=fast sets proven M2V/REIMS env defaults" '
   grep -qx "M2V_NO_FEEDBACK_LOOP=1" "$tmp/vm_start.env" &&
+  grep -qx "M2V_MULTIMIP_FEEDBACK_LOOP=1" "$tmp/vm_start.env" &&
   grep -qx "M2V_SUBMIT_DEEP=1" "$tmp/vm_start.env" &&
   grep -qx "M2V_LOCAL_READ=1" "$tmp/vm_start.env" &&
   grep -qx "REIMS_RING_ASYNC_FENCE=1" "$tmp/vm_start.env" &&
@@ -372,7 +373,7 @@ check "nocopy=fast sets proven M2V/REIMS env defaults" '
   grep -qx "REIMS_VGPU_WINDOW_HIDPI=0" "$tmp/vm_start.env"
 '
 check "nocopy=fast omits regressive/unproven M2V/REIMS flags" '
-  ! grep -qE "^(M2V_SCOPED_RENDER_AREA|M2V_NO_IMPLICIT_SRGB_MUTABLE|M2V_LOCAL_READ_TRUST_CLEAR|REIMS_NO_SPLIT|M2V_DEFER_OWN_INPUTS)=" "$tmp/vm_start.env"
+  ! grep -qE "^(M2V_INLINE_RENDER_AREA|M2V_SCOPED_RENDER_AREA|M2V_NO_IMPLICIT_SRGB_MUTABLE|M2V_LOCAL_READ_TRUST_CLEAR|REIMS_NO_SPLIT|M2V_DEFER_OWN_INPUTS)=" "$tmp/vm_start.env"
 '
 check "Safari tile shown in Hyprland" '[ "$(fake_tiles)" = "1" ]'
 check "Reims window hidden on special:corona" '[ "$(reims_ws)" = "special:corona" ]'
@@ -626,6 +627,20 @@ check "sync_desktop_display invokes set-display 2560x1440@1 when stuck at 1920x1
   grep -q "syncing guest display from 1920x1080@1 to 2560x1440@1" "$tmp/desk16b.log" &&
   [ ! -f "$tmp/guest/agent.pid" ] &&
   [ "$(fake_tiles)" = "0" ]
+'
+"$CORONA" stop >/dev/null 2>&1
+
+echo "=== 17. nocopy=fast M2V_MULTIMIP_FEEDBACK_LOOP explicit env override & FAST_QEMU default ==="
+check "scripts/corona FAST_QEMU points to speed2-multimip-9038b93ac build" '
+  grep -q "^FAST_QEMU=\$HOME/.local/share/corona-reims-fps-out/qemu/20261226-084947-speed2-multimip-9038b93ac/bin/qemu-system-aarch64$" "$CORONA"
+'
+M2V_MULTIMIP_FEEDBACK_LOOP=0 "$CORONA" open Safari nocopy=fast >"$tmp/open17.log" 2>&1
+rc17=$?
+check "nocopy=fast respects explicit M2V_MULTIMIP_FEEDBACK_LOOP=0 env override" '
+  [ "$rc17" = "0" ] &&
+  grep -qx "M2V_MULTIMIP_FEEDBACK_LOOP=0" "$tmp/vm_start.env" &&
+  grep -qx "M2V_NO_FEEDBACK_LOOP=1" "$tmp/vm_start.env" &&
+  ! grep -qE "^M2V_INLINE_RENDER_AREA=" "$tmp/vm_start.env"
 '
 "$CORONA" stop >/dev/null 2>&1
 
