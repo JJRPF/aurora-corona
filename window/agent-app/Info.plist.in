@@ -50,8 +50,10 @@
 		<key>LinuxAppsMountPath</key>
 		<string>/Volumes/CoronaLinuxApps</string>
 		<key>SharedFilesMountPath</key>
-		<string>/Volumes/CoronaHost</string>
+		<string>/Volumes/LinuxHome</string>
 		<key>EnableDocumentHandoff</key>
+		<true/>
+		<key>EnableRichClipboard</key>
 		<true/>
 	</dict>
 	<key>CFBundleURLTypes</key>
