@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
-"""Apps view: live VM status hero, primary desktop/VM controls, and macOS app launcher."""
+"""Apps view: Seamless Mode lifecycle/performance card and 1-click macOS app launcher."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable
 
 import gi
@@ -11,8 +12,20 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk, Pango  # noqa: E402
 
-from ..backend import ActionResult, AppEntry, CoronaBackend, VMStatus  # noqa: E402
-from ..config import CoronaConfig  # noqa: E402
+from ..backend import (  # noqa: E402
+    ActionResult,
+    AppEntry,
+    CoronaBackend,
+    VMStatus,
+    filter_apps,
+)
+from ..config import (  # noqa: E402
+    DISPLAY_QUALITY_LABELS,
+    IDLE_PAUSE_LABELS,
+    VALID_DISPLAY_QUALITY,
+    VALID_IDLE_PAUSE_MINUTES,
+    CoronaConfig,
+)
 from ..icons import build_app_icon_widget  # noqa: E402
 
 _STATUS_LABELS: dict[str, str] = {
@@ -31,7 +44,7 @@ _STATUS_CLASSES: tuple[str, ...] = (
 
 
 class AppsView(Gtk.Box):
-    """Default view showing VM controls and searchable macOS app launcher."""
+    """Default view with Seamless Mode VM lifecycle/performance card and macOS app grid."""
 
     def __init__(
         self,
@@ -39,14 +52,18 @@ class AppsView(Gtk.Box):
         *,
         on_toast: Callable[[str], None],
         on_open_shortcuts: Callable[[], None],
+        on_config_changed: Callable[[CoronaConfig], None] | None = None,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self._backend = backend
         self._on_toast = on_toast
         self._on_open_shortcuts = on_open_shortcuts
+        self._on_config_changed = on_config_changed
         self._apps: list[AppEntry] = []
+        self._launch_buttons: list[tuple[AppEntry, Gtk.Button]] = []
         self._is_fallback = False
         self._query = ""
+        self._syncing = False
 
         scrolled = Gtk.ScrolledWindow(
             hscrollbar_policy=Gtk.PolicyType.NEVER,
@@ -68,14 +85,14 @@ class AppsView(Gtk.Box):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
         clamp.set_child(root)
 
-        # ---- Hero VM Control Card ----
-        hero = Gtk.Box(
-            orientation=Gtk.Orientation.HORIZONTAL,
-            spacing=16,
-        )
+        # ---- Seamless Mode Lifecycle & Performance Card ----
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         hero.add_css_class("card")
         hero.add_css_class("hero-card")
         root.append(hero)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        hero.append(top_row)
 
         left_col = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
@@ -83,7 +100,7 @@ class AppsView(Gtk.Box):
             hexpand=True,
             valign=Gtk.Align.CENTER,
         )
-        hero.append(left_col)
+        top_row.append(left_col)
 
         pills_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         left_col.append(pills_row)
@@ -114,24 +131,35 @@ class AppsView(Gtk.Box):
 
         actions_box = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
-            spacing=10,
+            spacing=8,
             valign=Gtk.Align.CENTER,
         )
-        hero.append(actions_box)
+        top_row.append(actions_box)
 
         self._desktop_btn = Gtk.Button()
         self._desktop_btn.add_css_class("suggested-action")
         self._desktop_btn.add_css_class("pill")
-        desktop_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        desktop_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
         desktop_inner.append(Gtk.Image.new_from_icon_name("video-display-symbolic"))
         desktop_inner.append(Gtk.Label(label="Open macOS Desktop"))
         self._desktop_btn.set_child(desktop_inner)
         self._desktop_btn.connect("clicked", self._on_open_desktop_clicked)
         actions_box.append(self._desktop_btn)
 
+        self._pause_resume_btn = Gtk.Button()
+        self._pause_resume_btn.add_css_class("pill")
+        pr_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+        self._pause_resume_icon = Gtk.Image.new_from_icon_name("media-playback-pause-symbolic")
+        self._pause_resume_label = Gtk.Label(label="Pause")
+        pr_inner.append(self._pause_resume_icon)
+        pr_inner.append(self._pause_resume_label)
+        self._pause_resume_btn.set_child(pr_inner)
+        self._pause_resume_btn.connect("clicked", self._on_pause_resume_clicked)
+        actions_box.append(self._pause_resume_btn)
+
         self._vm_toggle_btn = Gtk.Button()
         self._vm_toggle_btn.add_css_class("pill")
-        toggle_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        toggle_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
         self._vm_toggle_icon = Gtk.Image.new_from_icon_name("media-playback-start-symbolic")
         self._vm_toggle_label = Gtk.Label(label="Start VM")
         toggle_inner.append(self._vm_toggle_icon)
@@ -139,6 +167,47 @@ class AppsView(Gtk.Box):
         self._vm_toggle_btn.set_child(toggle_inner)
         self._vm_toggle_btn.connect("clicked", self._on_vm_toggle_clicked)
         actions_box.append(self._vm_toggle_btn)
+
+        hero.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        # Quick Seamless Performance & Idle Controls
+        controls_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        controls_bar.add_css_class("card-controls-bar")
+        hero.append(controls_bar)
+
+        quality_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        quality_lbl = Gtk.Label(label="Display Quality")
+        quality_lbl.add_css_class("card-control-label")
+        quality_lbl.add_css_class("dim-label")
+        quality_lbl.set_valign(Gtk.Align.CENTER)
+        quality_box.append(quality_lbl)
+
+        self._quality_dropdown = Gtk.DropDown.new_from_strings(
+            [DISPLAY_QUALITY_LABELS[k] for k in VALID_DISPLAY_QUALITY]
+        )
+        self._quality_dropdown.set_tooltip_text(
+            "Choose rendering resolution and HiDPI scaling preset for macOS windows"
+        )
+        self._quality_dropdown.connect("notify::selected", self._on_quality_changed)
+        quality_box.append(self._quality_dropdown)
+        controls_bar.append(quality_box)
+
+        idle_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        idle_lbl = Gtk.Label(label="Idle Auto-Pause")
+        idle_lbl.add_css_class("card-control-label")
+        idle_lbl.add_css_class("dim-label")
+        idle_lbl.set_valign(Gtk.Align.CENTER)
+        idle_box.append(idle_lbl)
+
+        self._idle_pause_dropdown = Gtk.DropDown.new_from_strings(
+            [IDLE_PAUSE_LABELS[m] for m in VALID_IDLE_PAUSE_MINUTES]
+        )
+        self._idle_pause_dropdown.set_tooltip_text(
+            "Automatically pause the macOS VM after inactivity (saved in ~/.config/corona/config.json)"
+        )
+        self._idle_pause_dropdown.connect("notify::selected", self._on_idle_pause_changed)
+        idle_box.append(self._idle_pause_dropdown)
+        controls_bar.append(idle_box)
 
         # ---- Launcher Header + Search + Shortcuts + Sync ----
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -169,16 +238,16 @@ class AppsView(Gtk.Box):
         self._sync_btn = Gtk.Button()
         sync_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         sync_inner.append(Gtk.Image.new_from_icon_name("emblem-synchronizing-symbolic"))
-        sync_inner.append(Gtk.Label(label="Sync Linux Launchers"))
+        sync_inner.append(Gtk.Label(label="Sync to Linux App Launcher"))
         self._sync_btn.set_child(sync_inner)
         self._sync_btn.set_tooltip_text(
-            "Sync selected macOS apps to XDG .desktop launchers in ~/.local/share/applications"
+            "Scan running macOS VM apps & icons (corona-sync-apps --scan-vm) and sync Linux .desktop launchers"
         )
         self._sync_btn.connect("clicked", self._on_sync_clicked)
         toolbar.append(self._sync_btn)
 
         self._fallback_label = Gtk.Label(
-            label="Showing starter macOS apps — install or refresh ~/.local/share/corona/apps.json to list all guest apps.",
+            label="Showing starter macOS apps — start the VM and click Sync to Linux App Launcher to scan installed guest apps & icons.",
             xalign=0.0,
             wrap=True,
         )
@@ -193,7 +262,7 @@ class AppsView(Gtk.Box):
 
         self._flowbox = Gtk.FlowBox(
             homogeneous=True,
-            max_children_per_line=4,
+            max_children_per_line=3,
             min_children_per_line=2,
             column_spacing=12,
             row_spacing=12,
@@ -210,8 +279,8 @@ class AppsView(Gtk.Box):
         self._content_stack.add_named(empty, "empty")
 
         self.reload_apps()
-        self.update_status(self._backend.status)
         self.update_config(self._backend.config)
+        self.update_status(self._backend.status)
 
     def reload_apps(self) -> None:
         self._apps, self._is_fallback = self._backend.load_apps()
@@ -219,7 +288,24 @@ class AppsView(Gtk.Box):
         self._render_apps()
 
     def update_config(self, config: CoronaConfig) -> None:
-        self._preset_badge.set_label(config.display_preset_badge())
+        self._syncing = True
+        try:
+            self._preset_badge.set_label(config.display_preset_badge())
+            q_idx = (
+                VALID_DISPLAY_QUALITY.index(config.display_quality)
+                if config.display_quality in VALID_DISPLAY_QUALITY
+                else VALID_DISPLAY_QUALITY.index("fast_1440p")
+            )
+            self._quality_dropdown.set_selected(q_idx)
+
+            pause_idx = (
+                VALID_IDLE_PAUSE_MINUTES.index(config.idle_pause_minutes)
+                if config.idle_pause_minutes in VALID_IDLE_PAUSE_MINUTES
+                else VALID_IDLE_PAUSE_MINUTES.index(15)
+            )
+            self._idle_pause_dropdown.set_selected(pause_idx)
+        finally:
+            self._syncing = False
         self.update_status(self._backend.status)
 
     def update_status(self, status: VMStatus) -> None:
@@ -229,36 +315,62 @@ class AppsView(Gtk.Box):
         self._status_label.set_label(_STATUS_LABELS.get(status.vm_state, status.vm_state.title()))
 
         cfg = self._backend.config
+        pause_txt = (
+            f"Auto-pause {IDLE_PAUSE_LABELS[cfg.idle_pause_minutes]}"
+            if cfg.idle_pause_minutes
+            else "Auto-pause Off"
+        )
         if status.vm_state == "running":
             speed_txt = "Fast DMA-BUF" if status.speed == "fast" else (status.speed or "DMA-BUF")
             if status.mode == "app" and status.app:
-                detail = f"Active: {status.app} · {speed_txt} · {cfg.ram_gb} GiB RAM"
+                detail = f"Active: {status.app} · {speed_txt} · {cfg.ram_gb} GiB RAM · {pause_txt}"
             elif status.mode == "desktop":
-                detail = f"Full macOS Desktop · {speed_txt} · {cfg.ram_gb} GiB RAM"
+                detail = f"Full macOS Desktop · {speed_txt} · {cfg.ram_gb} GiB RAM · {pause_txt}"
             else:
-                detail = f"Guest running ({speed_txt}) · {cfg.ram_gb} GiB RAM"
+                detail = f"Guest running ({speed_txt}) · {cfg.ram_gb} GiB RAM · {pause_txt}"
+            self._pause_resume_label.set_label("Pause")
+            self._pause_resume_icon.set_from_icon_name("media-playback-pause-symbolic")
+            self._pause_resume_btn.set_sensitive(True)
+            self._pause_resume_btn.set_tooltip_text("Pause the running macOS VM via reims-ctl")
+
             self._vm_toggle_label.set_label("Stop VM")
             self._vm_toggle_icon.set_from_icon_name("media-playback-stop-symbolic")
             self._vm_toggle_btn.add_css_class("destructive-action")
             self._vm_toggle_btn.set_sensitive(True)
             self._desktop_btn.set_sensitive(True)
         elif status.vm_state == "starting":
-            detail = "Booting macOS guest and initializing display ring…"
+            detail = "Booting or resuming macOS guest and initializing display ring…"
+            self._pause_resume_label.set_label("Pause")
+            self._pause_resume_icon.set_from_icon_name("media-playback-pause-symbolic")
+            self._pause_resume_btn.set_sensitive(False)
+            self._pause_resume_btn.set_tooltip_text("Wait for VM transition to finish")
+
             self._vm_toggle_label.set_label("Starting…")
             self._vm_toggle_icon.set_from_icon_name("content-loading-symbolic")
             self._vm_toggle_btn.remove_css_class("destructive-action")
             self._vm_toggle_btn.set_sensitive(False)
             self._desktop_btn.set_sensitive(False)
         elif status.vm_state == "paused":
-            detail = f"Guest paused · Click Start VM or an app to resume · {cfg.ram_gb} GiB RAM"
-            self._vm_toggle_label.set_label("Start VM")
-            self._vm_toggle_icon.set_from_icon_name("media-playback-start-symbolic")
-            self._vm_toggle_btn.remove_css_class("destructive-action")
+            detail = (
+                f"Guest paused · Click Resume or Launch any app to wake instantly · {cfg.ram_gb} GiB RAM"
+            )
+            self._pause_resume_label.set_label("Resume")
+            self._pause_resume_icon.set_from_icon_name("media-playback-start-symbolic")
+            self._pause_resume_btn.set_sensitive(True)
+            self._pause_resume_btn.set_tooltip_text("Resume paused macOS VM via reims-ctl")
+
+            self._vm_toggle_label.set_label("Stop VM")
+            self._vm_toggle_icon.set_from_icon_name("media-playback-stop-symbolic")
+            self._vm_toggle_btn.add_css_class("destructive-action")
             self._vm_toggle_btn.set_sensitive(True)
             self._desktop_btn.set_sensitive(True)
         else:
-            idle_txt = f"{cfg.idle_stop_minutes} min idle stop" if cfg.idle_stop_minutes else "Idle stop off"
-            detail = f"VM stopped · {cfg.ram_gb} GiB configured · {idle_txt}"
+            detail = f"VM stopped · {cfg.ram_gb} GiB configured · {pause_txt}"
+            self._pause_resume_label.set_label("Pause")
+            self._pause_resume_icon.set_from_icon_name("media-playback-pause-symbolic")
+            self._pause_resume_btn.set_sensitive(False)
+            self._pause_resume_btn.set_tooltip_text("Start the macOS VM before pausing")
+
             self._vm_toggle_label.set_label("Start VM")
             self._vm_toggle_icon.set_from_icon_name("media-playback-start-symbolic")
             self._vm_toggle_btn.remove_css_class("destructive-action")
@@ -266,17 +378,17 @@ class AppsView(Gtk.Box):
             self._desktop_btn.set_sensitive(True)
 
         self._vm_detail_label.set_label(detail)
+        self._refresh_launch_tooltips(status.vm_state)
+
+    def _refresh_launch_tooltips(self, vm_state: str) -> None:
+        for app, btn in self._launch_buttons:
+            if vm_state == "paused":
+                btn.set_tooltip_text(f"Resume VM and launch {app.name}")
+            else:
+                btn.set_tooltip_text(f"Launch {app.name} via Corona")
 
     def _filtered_apps(self) -> list[AppEntry]:
-        q = self._query.strip().lower()
-        if not q:
-            return list(self._apps)
-        out: list[AppEntry] = []
-        for app in self._apps:
-            haystack = " ".join((app.name, app.subtitle, app.bundle_id, *app.categories)).lower()
-            if q in haystack:
-                out.append(app)
-        return out
+        return filter_apps(self._apps, self._query)
 
     def _clear_flowbox(self) -> None:
         child = self._flowbox.get_first_child()
@@ -284,17 +396,19 @@ class AppsView(Gtk.Box):
             nxt = child.get_next_sibling()
             self._flowbox.remove(child)
             child = nxt
+        self._launch_buttons.clear()
 
-    def _build_app_tile(self, app: AppEntry) -> Gtk.Button:
-        btn = Gtk.Button()
-        btn.add_css_class("card")
-        btn.add_css_class("app-tile")
-        btn.set_tooltip_text(f"Open {app.name} via Corona")
+    def _build_app_tile(self, app: AppEntry) -> Gtk.Box:
+        tile = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        tile.add_css_class("card")
+        tile.add_css_class("app-tile")
 
-        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        btn.set_child(row)
-
-        row.append(build_app_icon_widget(app, size=44))
+        info_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=12,
+            hexpand=True,
+        )
+        info_box.append(build_app_icon_widget(app, size=44))
 
         text_col = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
@@ -318,10 +432,24 @@ class AppsView(Gtk.Box):
         sub_lbl.add_css_class("dim-label")
         sub_lbl.add_css_class("caption")
         text_col.append(sub_lbl)
-        row.append(text_col)
+        info_box.append(text_col)
 
-        btn.connect("clicked", lambda _b, target=app: self._on_launch_app(target))
-        return btn
+        click = Gtk.GestureClick.new()
+        click.connect("released", lambda _g, _n, _x, _y, target=app: self._on_launch_app(target))
+        info_box.add_controller(click)
+        tile.append(info_box)
+
+        launch_btn = Gtk.Button(label="Launch", valign=Gtk.Align.CENTER)
+        launch_btn.add_css_class("app-launch-btn")
+        launch_btn.connect("clicked", lambda _b, target=app: self._on_launch_app(target))
+        if self._backend.status.vm_state == "paused":
+            launch_btn.set_tooltip_text(f"Resume VM and launch {app.name}")
+        else:
+            launch_btn.set_tooltip_text(f"Launch {app.name} via Corona")
+        tile.append(launch_btn)
+        self._launch_buttons.append((app, launch_btn))
+
+        return tile
 
     def _render_apps(self) -> None:
         self._clear_flowbox()
@@ -339,8 +467,39 @@ class AppsView(Gtk.Box):
         self._query = entry.get_text()
         self._render_apps()
 
+    def _on_quality_changed(self, dropdown: Gtk.DropDown, _pspec: object) -> None:
+        if self._syncing:
+            return
+        idx = min(dropdown.get_selected(), len(VALID_DISPLAY_QUALITY) - 1)
+        preset = VALID_DISPLAY_QUALITY[idx]
+        updated = self._backend.config.with_display_quality(preset)
+        try:
+            saved = self._backend.save_config(updated)
+            self._preset_badge.set_label(saved.display_preset_badge())
+            if self._on_config_changed is not None:
+                self._on_config_changed(saved)
+        except OSError as exc:
+            self._on_toast(f"Could not save display quality: {exc}")
+
+    def _on_idle_pause_changed(self, dropdown: Gtk.DropDown, _pspec: object) -> None:
+        if self._syncing:
+            return
+        idx = min(dropdown.get_selected(), len(VALID_IDLE_PAUSE_MINUTES) - 1)
+        minutes = VALID_IDLE_PAUSE_MINUTES[idx]
+        updated = replace(self._backend.config, idle_pause_minutes=minutes)
+        try:
+            saved = self._backend.save_config(updated)
+            self.update_status(self._backend.status)
+            if self._on_config_changed is not None:
+                self._on_config_changed(saved)
+        except OSError as exc:
+            self._on_toast(f"Could not save idle auto-pause: {exc}")
+
     def _on_launch_app(self, app: AppEntry) -> None:
-        self._on_toast(f"Opening {app.name}…")
+        if self._backend.status.vm_state == "paused":
+            self._on_toast(f"Resuming VM and opening {app.name}…")
+        else:
+            self._on_toast(f"Opening {app.name}…")
 
         def done(res: ActionResult) -> None:
             self._on_toast(res.message)
@@ -348,16 +507,40 @@ class AppsView(Gtk.Box):
         self._backend.launch_app(app, on_done=done)
 
     def _on_open_desktop_clicked(self, _btn: Gtk.Button) -> None:
-        self._on_toast("Opening macOS Desktop…")
+        if self._backend.status.vm_state == "paused":
+            self._on_toast("Resuming VM and opening macOS Desktop…")
+        else:
+            self._on_toast("Opening macOS Desktop…")
 
         def done(res: ActionResult) -> None:
             self._on_toast(res.message)
 
         self._backend.open_desktop(fullscreen=False, on_done=done)
 
-    def _on_vm_toggle_clicked(self, _btn: Gtk.Button) -> None:
+    def _on_pause_resume_clicked(self, _btn: Gtk.Button) -> None:
         state = self._backend.status.vm_state
         if state == "running":
+            self._pause_resume_btn.set_sensitive(False)
+            self._on_toast("Pausing macOS VM…")
+
+            def done_pause(res: ActionResult) -> None:
+                self.update_status(self._backend.status)
+                self._on_toast(res.message)
+
+            self._backend.pause_vm(on_done=done_pause)
+        elif state == "paused":
+            self._pause_resume_btn.set_sensitive(False)
+            self._on_toast("Resuming macOS VM…")
+
+            def done_resume(res: ActionResult) -> None:
+                self.update_status(self._backend.status)
+                self._on_toast(res.message)
+
+            self._backend.resume_vm(on_done=done_resume)
+
+    def _on_vm_toggle_clicked(self, _btn: Gtk.Button) -> None:
+        state = self._backend.status.vm_state
+        if state in ("running", "paused"):
             self._on_toast("Stopping macOS VM…")
             self._backend.stop_vm(on_done=lambda res: self._on_toast(res.message))
         else:
@@ -366,9 +549,15 @@ class AppsView(Gtk.Box):
 
     def _on_sync_clicked(self, _btn: Gtk.Button) -> None:
         self._sync_btn.set_sensitive(False)
+        if self._backend.status.vm_state == "running":
+            self._on_toast("Scanning macOS VM apps & syncing Linux launchers…")
+        else:
+            self._on_toast("Syncing Linux app launchers…")
 
         def done(res: ActionResult) -> None:
             self._sync_btn.set_sensitive(True)
+            if res.ok:
+                self.reload_apps()
             self._on_toast(res.message)
 
-        self._backend.sync_launchers(on_done=done)
+        self._backend.sync_launchers(scan_vm_if_running=True, on_done=done)

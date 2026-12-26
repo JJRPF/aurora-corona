@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
-"""Backend orchestration, CLI invocation, app catalog, shortcut filtering, and demo mock."""
+"""Backend orchestration, CLI invocation, Seamless Mode lifecycle, catalog, and mock backend."""
 
 from __future__ import annotations
 
@@ -21,15 +21,61 @@ from .config import (
     load_config,
     save_config,
 )
-from .diagnostics import SystemCheck, collect_safe_diagnostics, probe_system_checks, sanitize_text
+from .diagnostics import (
+    SystemCheck,
+    collect_safe_diagnostics,
+    find_reims_binary,
+    probe_system_checks,
+    sanitize_text,
+)
 
 Callback = Callable[[Any], None]
 Dispatcher = Callable[[Callable[[], Any]], Any]
+
+DEFAULT_VM_NAME = "macos-nocopy"
 
 
 def _default_dispatcher(fn: Callable[[], Any]) -> Any:
     """Invoke callback directly when no GLib main loop dispatcher is provided."""
     return fn()
+
+
+@dataclass(frozen=True)
+class CommandOutput:
+    """Normalized subprocess result for injectable/mockable command execution."""
+
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+
+
+CommandRunner = Callable[[list[str], int, str | None, Mapping[str, str] | None], CommandOutput]
+
+
+def _default_command_runner(
+    argv: list[str],
+    timeout: int,
+    stdin_text: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> CommandOutput:
+    run_env: dict[str, str] | None = None
+    if env:
+        run_env = dict(os.environ)
+        run_env.update(env)
+    proc = subprocess.run(
+        argv,
+        input=stdin_text,
+        env=run_env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return CommandOutput(
+        returncode=proc.returncode,
+        stdout=proc.stdout or "",
+        stderr=proc.stderr or "",
+    )
 
 
 @dataclass(frozen=True)
@@ -67,6 +113,19 @@ class AppEntry:
         if self.mimetypes:
             entry["mimetypes"] = list(self.mimetypes)
         return entry
+
+
+def filter_apps(apps: Sequence[AppEntry], query: str) -> list[AppEntry]:
+    """Filter macOS app entries by name, subtitle, bundle ID, or category."""
+    q = (query or "").strip().lower()
+    if not q:
+        return list(apps)
+    out: list[AppEntry] = []
+    for app in apps:
+        haystack = " ".join((app.name, app.subtitle, app.bundle_id, *app.categories)).lower()
+        if q in haystack:
+            out.append(app)
+    return out
 
 
 def app_shortcut_key(app: AppEntry) -> str:
@@ -321,6 +380,28 @@ def resolve_sync_apps_bin(
     return which_fn("corona-sync-apps")
 
 
+def resolve_reims_bin(
+    *,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> str | None:
+    """Locate reims-ctl for VM lifecycle pause/resume commands."""
+    found = find_reims_binary(env=env, which_fn=which_fn)
+    return str(found) if found is not None else None
+
+
+def build_launch_env(config: CoronaConfig) -> dict[str, str]:
+    """Build optional environment overrides passed to `corona open` / `desktop`."""
+    cfg = config.normalized()
+    env: dict[str, str] = {
+        "M2V_MULTIMIP_FEEDBACK_LOOP": "1",
+        "CORONA_LINUX_HANDOFF": "1" if cfg.linux_handoff else "0",
+    }
+    if cfg.virtiofs_home and cfg.shared_folder_path:
+        env["CORONA_HOST_ROOT"] = str(Path(cfg.shared_folder_path).expanduser())
+    return env
+
+
 def build_open_argv(
     app_arg: str,
     config: CoronaConfig,
@@ -377,13 +458,30 @@ def build_stop_argv(*, corona_bin: str = "corona") -> list[str]:
     return [corona_bin, "stop"]
 
 
+def build_reims_pause_argv(vm_name: str, *, reims_bin: str = "reims-ctl") -> list[str]:
+    """Build argv for `reims-ctl pause <vm>`."""
+    return [reims_bin, "pause", vm_name or DEFAULT_VM_NAME]
+
+
+def build_reims_resume_argv(vm_name: str, *, reims_bin: str = "reims-ctl") -> list[str]:
+    """Build argv for `reims-ctl resume <vm>`."""
+    return [reims_bin, "resume", vm_name or DEFAULT_VM_NAME]
+
+
 def build_sync_launchers_argv(
     catalog_path: Path | str = "-",
     *,
     corona_bin: str = "corona",
     sync_bin: str = "corona-sync-apps",
+    scan_vm: bool = False,
+    catalog_only: bool = False,
 ) -> list[str]:
-    """Build argv for `corona-sync-apps` (supports '-' to read filtered JSON via stdin)."""
+    """Build argv for `corona-sync-apps` (supports `--scan-vm` or catalog/stdin `-`)."""
+    if scan_vm:
+        argv = [sync_bin, "--scan-vm", "--corona-bin", corona_bin]
+        if catalog_only:
+            argv.append("--catalog-only")
+        return argv
     return [sync_bin, "--corona-bin", corona_bin, str(catalog_path)]
 
 
@@ -476,7 +574,7 @@ def load_app_catalog(catalog_path: Path | str | None = None) -> tuple[list[AppEn
 
 
 class CoronaBackend:
-    """Asynchronous Corona CLI backend (never blocks GTK main thread)."""
+    """Asynchronous Corona CLI + reims-ctl backend (never blocks GTK main thread)."""
 
     is_demo: bool = False
 
@@ -486,12 +584,20 @@ class CoronaBackend:
         config_path: Path | None = None,
         catalog_path: Path | None = None,
         corona_bin: str | None = None,
+        sync_apps_bin: str | None = None,
+        reims_bin: str | None = None,
         dispatcher: Dispatcher | None = None,
+        command_runner: CommandRunner | None = None,
+        run_sync: bool = False,
     ) -> None:
         self._config_path = get_config_path(config_path)
         self._catalog_path = get_catalog_path(catalog_path)
         self._corona_bin = corona_bin or resolve_corona_bin()
+        self._sync_apps_bin = sync_apps_bin
+        self._reims_bin = reims_bin
         self._dispatcher: Dispatcher = dispatcher or _default_dispatcher
+        self._runner: CommandRunner = command_runner or _default_command_runner
+        self._run_sync = run_sync
         self.config: CoronaConfig = load_config(self._config_path)
         self.status: VMStatus = VMStatus()
         self._status_listeners: list[Callable[[VMStatus], None]] = []
@@ -503,6 +609,19 @@ class CoronaBackend:
     @property
     def config_path(self) -> Path:
         return self._config_path
+
+    def _get_sync_bin(self) -> str | None:
+        if self._sync_apps_bin is not None:
+            return self._sync_apps_bin or None
+        return resolve_sync_apps_bin()
+
+    def _get_reims_bin(self) -> str | None:
+        if self._reims_bin is not None:
+            return self._reims_bin or None
+        return resolve_reims_bin()
+
+    def _active_vm_name(self) -> str:
+        return self.status.vm or DEFAULT_VM_NAME
 
     def add_status_listener(self, fn: Callable[[VMStatus], None]) -> None:
         if fn not in self._status_listeners:
@@ -533,66 +652,84 @@ class CoronaBackend:
             demo_mode=False,
         )
 
+    def _exec_command(
+        self,
+        argv: list[str],
+        *,
+        timeout: int = 120,
+        stdin_text: str | None = None,
+        env: Mapping[str, str] | None = None,
+        success_msg: str = "Done",
+        error_prefix: str = "Command failed",
+    ) -> ActionResult:
+        try:
+            out = self._runner(argv, timeout, stdin_text, env)
+            ok = out.returncode == 0
+            if ok:
+                msg = success_msg
+            else:
+                detail = (out.stderr or out.stdout or f"exit {out.returncode}").strip().splitlines()
+                tail = sanitize_text(detail[-1]) if detail else f"exit {out.returncode}"
+                msg = f"{error_prefix}: {tail}"
+            return ActionResult(
+                ok=ok,
+                message=msg,
+                stdout=out.stdout,
+                stderr=out.stderr,
+                returncode=out.returncode,
+            )
+        except FileNotFoundError:
+            return ActionResult(
+                ok=False,
+                message=f"{error_prefix}: executable not found ({argv[0]})",
+                returncode=127,
+            )
+        except subprocess.TimeoutExpired:
+            return ActionResult(
+                ok=False,
+                message=f"{error_prefix}: timed out after {timeout}s",
+                returncode=124,
+            )
+        except OSError as exc:
+            return ActionResult(
+                ok=False,
+                message=f"{error_prefix}: {exc}",
+                returncode=1,
+            )
+
+    def _spawn(self, target: Callable[[], None]) -> None:
+        if self._run_sync:
+            target()
+        else:
+            threading.Thread(target=target, daemon=True).start()
+
     def _run_async(
         self,
         argv: list[str],
         *,
         timeout: int = 120,
         stdin_text: str | None = None,
+        env: Mapping[str, str] | None = None,
         on_done: Callable[[ActionResult], None] | None = None,
         success_msg: str = "Done",
         error_prefix: str = "Command failed",
         post_worker: Callable[[ActionResult], None] | None = None,
     ) -> None:
         def worker() -> None:
-            try:
-                proc = subprocess.run(
-                    argv,
-                    input=stdin_text,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
-                ok = proc.returncode == 0
-                if ok:
-                    msg = success_msg
-                else:
-                    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()
-                    tail = sanitize_text(detail[-1]) if detail else f"exit {proc.returncode}"
-                    msg = f"{error_prefix}: {tail}"
-                res = ActionResult(
-                    ok=ok,
-                    message=msg,
-                    stdout=proc.stdout or "",
-                    stderr=proc.stderr or "",
-                    returncode=proc.returncode,
-                )
-            except FileNotFoundError:
-                res = ActionResult(
-                    ok=False,
-                    message=f"{error_prefix}: executable not found ({argv[0]})",
-                    returncode=127,
-                )
-            except subprocess.TimeoutExpired:
-                res = ActionResult(
-                    ok=False,
-                    message=f"{error_prefix}: timed out after {timeout}s",
-                    returncode=124,
-                )
-            except OSError as exc:
-                res = ActionResult(
-                    ok=False,
-                    message=f"{error_prefix}: {exc}",
-                    returncode=1,
-                )
-
+            res = self._exec_command(
+                argv,
+                timeout=timeout,
+                stdin_text=stdin_text,
+                env=env,
+                success_msg=success_msg,
+                error_prefix=error_prefix,
+            )
             if post_worker is not None:
                 post_worker(res)
             if on_done is not None:
                 self._dispatcher(lambda r=res: on_done(r))
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._spawn(worker)
 
     def refresh_status(self, on_done: Callable[[VMStatus], None] | None = None) -> None:
         argv = build_status_argv(corona_bin=self._corona_bin)
@@ -614,26 +751,159 @@ class CoronaBackend:
 
         self._run_async(argv, timeout=10, post_worker=after)
 
+    def pause_vm(self, on_done: Callable[[ActionResult], None] | None = None) -> None:
+        """Pause a running VM via `reims-ctl pause <vm>`, with clean fallback if unavailable."""
+        if self.status.vm_state != "running":
+            res = ActionResult(
+                ok=False,
+                message="VM must be running to pause.",
+                returncode=1,
+            )
+            if on_done is not None:
+                self._dispatcher(lambda: on_done(res))
+            return
+
+        reims_bin = self._get_reims_bin()
+        if not reims_bin:
+            res = ActionResult(
+                ok=False,
+                message="Pause unavailable: reims-ctl not found (use Stop VM instead).",
+                returncode=127,
+            )
+            if on_done is not None:
+                self._dispatcher(lambda: on_done(res))
+            return
+
+        vm_name = self._active_vm_name()
+        argv = build_reims_pause_argv(vm_name, reims_bin=reims_bin)
+
+        def after(res: ActionResult) -> None:
+            if res.ok:
+                self._emit_status(
+                    VMStatus(
+                        vm_state="paused",
+                        vm=vm_name,
+                        mode="none",
+                        speed=self.status.speed,
+                        tunnel="down",
+                    )
+                )
+
+        self._run_async(
+            argv,
+            timeout=30,
+            on_done=on_done,
+            success_msg="macOS VM paused",
+            error_prefix="Pause unavailable",
+            post_worker=after,
+        )
+
+    def resume_vm(self, on_done: Callable[[ActionResult], None] | None = None) -> None:
+        """Resume a paused VM via `reims-ctl resume <vm>`, with clean fallback if unavailable."""
+        if self.status.vm_state == "running":
+            res = ActionResult(ok=True, message="macOS VM is already running")
+            if on_done is not None:
+                self._dispatcher(lambda: on_done(res))
+            return
+        if self.status.vm_state != "paused":
+            res = ActionResult(
+                ok=False,
+                message="VM is not paused (use Start VM to boot).",
+                returncode=1,
+            )
+            if on_done is not None:
+                self._dispatcher(lambda: on_done(res))
+            return
+
+        reims_bin = self._get_reims_bin()
+        if not reims_bin:
+            res = ActionResult(
+                ok=False,
+                message="Resume unavailable: reims-ctl not found (use Start VM instead).",
+                returncode=127,
+            )
+            if on_done is not None:
+                self._dispatcher(lambda: on_done(res))
+            return
+
+        vm_name = self._active_vm_name()
+        argv = build_reims_resume_argv(vm_name, reims_bin=reims_bin)
+
+        def after(res: ActionResult) -> None:
+            if res.ok:
+                self._emit_status(
+                    VMStatus(
+                        vm_state="running",
+                        vm=vm_name,
+                        mode="none",
+                        speed=self.status.speed or "fast",
+                        tunnel="up",
+                    )
+                )
+
+        self._run_async(
+            argv,
+            timeout=30,
+            on_done=on_done,
+            success_msg="macOS VM resumed",
+            error_prefix="Resume unavailable",
+            post_worker=after,
+        )
+
     def launch_app(
         self,
         app: AppEntry,
         on_done: Callable[[ActionResult], None] | None = None,
     ) -> None:
-        if self.status.vm_state == "stopped":
-            self._emit_status(VMStatus(vm_state="starting", mode="app", app=app.name))
-        argv = build_open_argv(app.app_arg, self.config, corona_bin=self._corona_bin)
+        """Open a macOS app, auto-resuming a paused VM first when needed."""
+        was_paused = self.status.vm_state == "paused"
+        vm_name = self._active_vm_name()
+        if self.status.vm_state in ("stopped", "paused"):
+            self._emit_status(
+                VMStatus(vm_state="starting", vm=self.status.vm, mode="app", app=app.name)
+            )
 
-        def after(_res: ActionResult) -> None:
+        open_argv = build_open_argv(app.app_arg, self.config, corona_bin=self._corona_bin)
+        launch_env = build_launch_env(self.config)
+        reims_bin = self._get_reims_bin() if was_paused else None
+
+        def worker() -> None:
+            resumed = False
+            if was_paused and reims_bin:
+                resume_res = self._exec_command(
+                    build_reims_resume_argv(vm_name, reims_bin=reims_bin),
+                    timeout=30,
+                    success_msg="macOS VM resumed",
+                    error_prefix="Could not resume VM",
+                )
+                if resume_res.ok:
+                    resumed = True
+                    self._emit_status(
+                        VMStatus(
+                            vm_state="running",
+                            vm=vm_name,
+                            mode="app",
+                            app=app.name,
+                            speed=self.status.speed or "fast",
+                            tunnel="up",
+                        )
+                    )
+
+            success_msg = (
+                f"Resumed VM and opened {app.name}" if resumed else f"{app.name} is open"
+            )
+            res = self._exec_command(
+                open_argv,
+                timeout=180,
+                env=launch_env,
+                success_msg=success_msg,
+                error_prefix=f"Could not open {app.name}",
+            )
             self.refresh_status()
+            if on_done is not None:
+                self._dispatcher(lambda r=res: on_done(r))
 
-        self._run_async(
-            argv,
-            timeout=180,
-            on_done=on_done,
-            success_msg=f"{app.name} is open",
-            error_prefix=f"Could not open {app.name}",
-            post_worker=after,
-        )
+        self._spawn(worker)
 
     def open_desktop(
         self,
@@ -641,26 +911,42 @@ class CoronaBackend:
         fullscreen: bool = False,
         on_done: Callable[[ActionResult], None] | None = None,
     ) -> None:
-        if self.status.vm_state == "stopped":
-            self._emit_status(VMStatus(vm_state="starting", mode="desktop"))
+        was_paused = self.status.vm_state == "paused"
+        vm_name = self._active_vm_name()
+        if self.status.vm_state in ("stopped", "paused"):
+            self._emit_status(VMStatus(vm_state="starting", vm=self.status.vm, mode="desktop"))
         argv = build_desktop_argv(
             self.config, corona_bin=self._corona_bin, fullscreen=fullscreen
         )
+        launch_env = build_launch_env(self.config)
+        reims_bin = self._get_reims_bin() if was_paused else None
 
-        def after(_res: ActionResult) -> None:
+        def worker() -> None:
+            if was_paused and reims_bin:
+                self._exec_command(
+                    build_reims_resume_argv(vm_name, reims_bin=reims_bin),
+                    timeout=30,
+                    success_msg="macOS VM resumed",
+                    error_prefix="Could not resume VM",
+                )
+            res = self._exec_command(
+                argv,
+                timeout=180,
+                env=launch_env,
+                success_msg="macOS Desktop is open",
+                error_prefix="Could not open macOS Desktop",
+            )
             self.refresh_status()
+            if on_done is not None:
+                self._dispatcher(lambda r=res: on_done(r))
 
-        self._run_async(
-            argv,
-            timeout=180,
-            on_done=on_done,
-            success_msg="macOS Desktop is open",
-            error_prefix="Could not open macOS Desktop",
-            post_worker=after,
-        )
+        self._spawn(worker)
 
     def start_vm(self, on_done: Callable[[ActionResult], None] | None = None) -> None:
-        """Start the VM by opening macOS Desktop (current CLI entry point)."""
+        """Start the VM (resumes if paused, otherwise opens macOS Desktop)."""
+        if self.status.vm_state == "paused":
+            self.resume_vm(on_done=on_done)
+            return
         self.open_desktop(fullscreen=False, on_done=on_done)
 
     def stop_vm(self, on_done: Callable[[ActionResult], None] | None = None) -> None:
@@ -685,9 +971,16 @@ class CoronaBackend:
         self,
         *,
         selected_keys: set[str] | None = None,
+        scan_vm_if_running: bool = False,
         on_done: Callable[[ActionResult], None] | None = None,
     ) -> None:
-        sync_bin = resolve_sync_apps_bin()
+        """Sync macOS apps into Linux XDG .desktop launchers.
+
+        When `scan_vm_if_running` is True and the VM is running (and no explicit
+        `selected_keys` override was passed), invokes `corona-sync-apps --scan-vm`
+        to refresh `apps.json` + cached icons from the live VM first.
+        """
+        sync_bin = self._get_sync_bin()
         if not sync_bin:
             res = ActionResult(
                 ok=False,
@@ -698,24 +991,62 @@ class CoronaBackend:
                 self._dispatcher(lambda: on_done(res))
             return
 
-        apps, _is_fb = self.load_apps()
-        keys = (
-            selected_keys
-            if selected_keys is not None
-            else resolve_selected_shortcut_keys(apps, self.config)
+        use_scan_vm = (
+            scan_vm_if_running
+            and selected_keys is None
+            and self.status.vm_state == "running"
         )
-        filtered_payload = filter_catalog_for_shortcuts(apps, keys)
-        chosen_count = len(filtered_payload["apps"])
-        stdin_json = json.dumps(filtered_payload)
-        argv = build_sync_launchers_argv("-", corona_bin=self._corona_bin, sync_bin=sync_bin)
-        self._run_async(
-            argv,
-            timeout=30,
-            stdin_text=stdin_json,
-            on_done=on_done,
-            success_msg=f"Synced {chosen_count} of {len(apps)} Linux shortcuts",
-            error_prefix="Launcher sync failed",
-        )
+        if use_scan_vm and not self.config.shortcut_apps_configured:
+            argv = build_sync_launchers_argv(
+                corona_bin=self._corona_bin,
+                sync_bin=sync_bin,
+                scan_vm=True,
+            )
+            self._run_async(
+                argv,
+                timeout=60,
+                on_done=on_done,
+                success_msg="Scanned macOS VM and synced Linux app launchers",
+                error_prefix="Launcher sync failed",
+            )
+            return
+
+        def worker() -> None:
+            if use_scan_vm:
+                scan_argv = build_sync_launchers_argv(
+                    corona_bin=self._corona_bin,
+                    sync_bin=sync_bin,
+                    scan_vm=True,
+                    catalog_only=True,
+                )
+                self._exec_command(
+                    scan_argv,
+                    timeout=60,
+                    success_msg="Scanned macOS VM apps",
+                    error_prefix="VM app scan failed",
+                )
+
+            apps, _is_fb = self.load_apps()
+            keys = (
+                selected_keys
+                if selected_keys is not None
+                else resolve_selected_shortcut_keys(apps, self.config)
+            )
+            filtered_payload = filter_catalog_for_shortcuts(apps, keys)
+            chosen_count = len(filtered_payload["apps"])
+            stdin_json = json.dumps(filtered_payload)
+            argv = build_sync_launchers_argv("-", corona_bin=self._corona_bin, sync_bin=sync_bin)
+            res = self._exec_command(
+                argv,
+                timeout=30,
+                stdin_text=stdin_json,
+                success_msg=f"Synced {chosen_count} of {len(apps)} Linux shortcuts",
+                error_prefix="Launcher sync failed",
+            )
+            if on_done is not None:
+                self._dispatcher(lambda r=res: on_done(r))
+
+        self._spawn(worker)
 
 
 DEMO_APPS: tuple[AppEntry, ...] = (
@@ -851,7 +1182,11 @@ class MockCoronaBackend(CoronaBackend):
         self._config_path = Path("/dev/null")
         self._catalog_path = Path("/dev/null")
         self._corona_bin = "corona"
+        self._sync_apps_bin = "corona-sync-apps"
+        self._reims_bin = "reims-ctl"
         self._dispatcher: Dispatcher = dispatcher or _default_dispatcher
+        self._runner = _default_command_runner
+        self._run_sync = True
         self._scheduler = scheduler
         self._transition_ms = max(0, transition_ms)
         self.config: CoronaConfig = CoronaConfig.recommended_defaults(
@@ -860,11 +1195,19 @@ class MockCoronaBackend(CoronaBackend):
         if initial_state == "running":
             self.status = VMStatus(
                 vm_state="running",
-                vm="macos-nocopy",
+                vm=DEFAULT_VM_NAME,
                 mode="app",
                 app="Safari",
                 speed="fast",
                 tunnel="up",
+            )
+        elif initial_state == "paused":
+            self.status = VMStatus(
+                vm_state="paused",
+                vm=DEFAULT_VM_NAME,
+                mode="none",
+                speed="fast",
+                tunnel="down",
             )
         else:
             self.status = VMStatus(vm_state=initial_state)
@@ -945,19 +1288,22 @@ class MockCoronaBackend(CoronaBackend):
             self._dispatcher(lambda: on_done(self.status))
 
     def start_vm(self, on_done: Callable[[ActionResult], None] | None = None) -> None:
+        if self.status.vm_state == "paused":
+            self.resume_vm(on_done=on_done)
+            return
         self.action_log.append("start_vm")
         if self.status.vm_state == "running":
             if on_done is not None:
                 self._dispatcher(lambda: on_done(ActionResult(True, "macOS VM is already running")))
             return
 
-        self._emit_status(VMStatus(vm_state="starting", vm="macos-nocopy", mode="none"))
+        self._emit_status(VMStatus(vm_state="starting", vm=DEFAULT_VM_NAME, mode="none"))
 
         def finish() -> None:
             self._emit_status(
                 VMStatus(
                     vm_state="running",
-                    vm="macos-nocopy",
+                    vm=DEFAULT_VM_NAME,
                     mode="none",
                     speed="fast",
                     tunnel="up",
@@ -977,14 +1323,36 @@ class MockCoronaBackend(CoronaBackend):
         self._emit_status(
             VMStatus(
                 vm_state="paused",
-                vm=self.status.vm,
+                vm=self.status.vm or DEFAULT_VM_NAME,
                 mode="none",
-                speed=self.status.speed,
+                speed=self.status.speed or "fast",
                 tunnel="down",
             )
         )
         if on_done is not None:
             self._dispatcher(lambda: on_done(ActionResult(True, "macOS VM paused (demo)")))
+
+    def resume_vm(self, on_done: Callable[[ActionResult], None] | None = None) -> None:
+        self.action_log.append("resume_vm")
+        if self.status.vm_state == "running":
+            if on_done is not None:
+                self._dispatcher(lambda: on_done(ActionResult(True, "macOS VM is already running")))
+            return
+        if self.status.vm_state != "paused":
+            if on_done is not None:
+                self._dispatcher(lambda: on_done(ActionResult(False, "VM is not paused")))
+            return
+        self._emit_status(
+            VMStatus(
+                vm_state="running",
+                vm=self.status.vm or DEFAULT_VM_NAME,
+                mode="none",
+                speed=self.status.speed or "fast",
+                tunnel="up",
+            )
+        )
+        if on_done is not None:
+            self._dispatcher(lambda: on_done(ActionResult(True, "macOS VM resumed (demo)")))
 
     def stop_vm(self, on_done: Callable[[ActionResult], None] | None = None) -> None:
         self.action_log.append("stop_vm")
@@ -997,27 +1365,36 @@ class MockCoronaBackend(CoronaBackend):
         app: AppEntry,
         on_done: Callable[[ActionResult], None] | None = None,
     ) -> None:
+        was_paused = self.status.vm_state == "paused"
+        if was_paused:
+            self.action_log.append("auto_resume")
         self.action_log.append(f"launch_app:{app.app_arg}")
-        if self.status.vm_state != "running":
+        needs_boot = self.status.vm_state != "running"
+        if needs_boot:
             self._emit_status(
-                VMStatus(vm_state="starting", vm="macos-nocopy", mode="app", app=app.name)
+                VMStatus(vm_state="starting", vm=DEFAULT_VM_NAME, mode="app", app=app.name)
             )
 
         def finish() -> None:
             self._emit_status(
                 VMStatus(
                     vm_state="running",
-                    vm="macos-nocopy",
+                    vm=DEFAULT_VM_NAME,
                     mode="app",
                     app=app.name,
                     speed="fast",
                     tunnel="up",
                 )
             )
+            msg = (
+                f"Resumed VM and opened {app.name} (demo)"
+                if was_paused
+                else f"Opened {app.name} (demo)"
+            )
             if on_done is not None:
-                on_done(ActionResult(True, f"Opened {app.name} (demo)"))
+                on_done(ActionResult(True, msg))
 
-        self._schedule(self._transition_ms if self.status.vm_state == "starting" else 0, finish)
+        self._schedule(self._transition_ms if needs_boot else 0, finish)
 
     def open_desktop(
         self,
@@ -1025,16 +1402,19 @@ class MockCoronaBackend(CoronaBackend):
         fullscreen: bool = False,
         on_done: Callable[[ActionResult], None] | None = None,
     ) -> None:
+        was_paused = self.status.vm_state == "paused"
+        if was_paused:
+            self.action_log.append("auto_resume")
         self.action_log.append(f"open_desktop:fullscreen={fullscreen}")
-        was_stopped = self.status.vm_state != "running"
-        if was_stopped:
-            self._emit_status(VMStatus(vm_state="starting", vm="macos-nocopy", mode="desktop"))
+        was_inactive = self.status.vm_state != "running"
+        if was_inactive:
+            self._emit_status(VMStatus(vm_state="starting", vm=DEFAULT_VM_NAME, mode="desktop"))
 
         def finish() -> None:
             self._emit_status(
                 VMStatus(
                     vm_state="running",
-                    vm="macos-nocopy",
+                    vm=DEFAULT_VM_NAME,
                     mode="desktop",
                     speed="fast",
                     fullscreen=fullscreen,
@@ -1044,14 +1424,18 @@ class MockCoronaBackend(CoronaBackend):
             if on_done is not None:
                 on_done(ActionResult(True, "macOS Desktop opened (demo)"))
 
-        self._schedule(self._transition_ms if was_stopped else 0, finish)
+        self._schedule(self._transition_ms if was_inactive else 0, finish)
 
     def sync_launchers(
         self,
         *,
         selected_keys: set[str] | None = None,
+        scan_vm_if_running: bool = False,
         on_done: Callable[[ActionResult], None] | None = None,
     ) -> None:
+        scanned = bool(
+            scan_vm_if_running and selected_keys is None and self.status.vm_state == "running"
+        )
         apps, _is_fb = self.load_apps()
         keys = (
             selected_keys
@@ -1061,10 +1445,13 @@ class MockCoronaBackend(CoronaBackend):
         filtered = filter_catalog_for_shortcuts(apps, keys)
         self.last_synced_catalog = filtered
         chosen = len(filtered["apps"])
-        self.action_log.append(f"sync_launchers:{chosen}/{len(apps)}")
-        res = ActionResult(
-            ok=True,
-            message=f"Synced {chosen} of {len(apps)} Linux shortcuts (demo)",
+        prefix = "sync_launchers:scan_vm:" if scanned else "sync_launchers:"
+        self.action_log.append(f"{prefix}{chosen}/{len(apps)}")
+        msg = (
+            f"Scanned VM & synced {chosen} of {len(apps)} Linux shortcuts (demo)"
+            if scanned
+            else f"Synced {chosen} of {len(apps)} Linux shortcuts (demo)"
         )
+        res = ActionResult(ok=True, message=msg)
         if on_done is not None:
             self._dispatcher(lambda: on_done(res))

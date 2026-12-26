@@ -11,6 +11,23 @@
   border: 1px solid rgba(255, 255, 255, 0.09);
 }
 
+.card-controls-bar {
+  padding-top: 2px;
+}
+
+.card-control-label {
+  font-size: 0.86em;
+  font-weight: 600;
+}
+
+.app-launch-btn {
+  padding: 4px 12px;
+  min-height: 28px;
+  border-radius: 999px;
+  font-size: 0.84em;
+  font-weight: 600;
+}
+
 .status-pill {
   border-radius: 999px;
   padding: 5px 12px;
