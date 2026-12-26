@@ -175,26 +175,8 @@ PY
 }
 
 guest_display_info() {
-  # Prints: pt_w pt_h px_w px_h scale
-  gssh 'python3 -c "
-import ctypes, ctypes.util
-cg = ctypes.CDLL(ctypes.util.find_library(\"CoreGraphics\"))
-cg.CGMainDisplayID.restype = ctypes.c_uint32
-cg.CGDisplayCopyDisplayMode.argtypes = [ctypes.c_uint32]
-cg.CGDisplayCopyDisplayMode.restype = ctypes.c_void_p
-for fn in (\"CGDisplayModeGetWidth\", \"CGDisplayModeGetHeight\", \"CGDisplayModeGetPixelWidth\", \"CGDisplayModeGetPixelHeight\"):
-    f = getattr(cg, fn)
-    f.argtypes = [ctypes.c_void_p]
-    f.restype = ctypes.c_size_t
-did = cg.CGMainDisplayID()
-m = cg.CGDisplayCopyDisplayMode(did)
-w = cg.CGDisplayModeGetWidth(m)
-h = cg.CGDisplayModeGetHeight(m)
-pw = cg.CGDisplayModeGetPixelWidth(m)
-ph = cg.CGDisplayModeGetPixelHeight(m)
-sc = round(pw / w) if w else 0
-print(f\"{w} {h} {pw} {ph} {sc}\")
-"' 2>/dev/null | tail -n 1
+  # Prints: pt_w pt_h px_w px_h scale (uses JXA osascript; macOS has no Xcode CLT python3)
+  gssh 'osascript -l JavaScript -e "ObjC.import(\"AppKit\"); var s = \$.NSScreen.mainScreen; var f = s.frame; var sc = Math.round(s.backingScaleFactor); var w = Math.round(f.size.width); var h = Math.round(f.size.height); [w, h, Math.round(w * sc), Math.round(h * sc), sc].join(\" \")"' 2>/dev/null | tail -n 1
 }
 
 win_lines() { wc -l < "$WL" 2>/dev/null | tr -d ' \r\n' || echo 0; }
@@ -264,6 +246,8 @@ ring_copy_ns = delta("window-ring-copy-gpu-ns")
 ring_gpu_ms = (ring_copy_ns / ring_copies / 1e6) if ring_copies > 0 else 0.0
 ring_full = delta("window-ring-full")
 tiled_slots = c1.get("window-ring-tiled-slots", 0)
+read_copies = delta("rt-attachment-read-copies")
+rc_per_f = (read_copies / (presents * dur)) if (presents > 0 and dur > 0) else 0.0
 
 page_fs = sorted(float(x) for x in re.findall(r"\bfps=([\d.]+)", rtxt))
 page_fps = page_fs[len(page_fs) // 2] if page_fs else 0.0
@@ -273,13 +257,14 @@ print(
     f"  [open/{phase}] presents={presents:.1f}/s ring_copies={ring_copy_fps:.1f}/s shows={shows_avg:.1f}/s | "
     f"int_p50={ip50:.1f}ms gpu_p50={gp50:.1f}ms busy={busy}% | "
     f"ring_gpu={ring_gpu_ms:.2f}ms tiled_slots={tiled_slots} full={ring_full} forced={forced_n} | "
+    f"read_copies={read_copies} ({rc_per_f:.1f}/f) | "
     f"page_fps={page_fps:.1f} dpr={','.join(dprs) or '-'} drops={drops_w}/{drops_a}"
 )
 with open(fps_tsv, "a") as out:
     out.write(
         f"{phase}\t{presents:.2f}\t{shows_avg:.2f}\t{back_avg:.2f}\t{ring_copy_fps:.2f}\t"
         f"{ip50:.2f}\t{gp50:.2f}\t{busy}\t{ring_gpu_ms:.3f}\t{tiled_slots}\t{ring_full}\t{forced_n}\t"
-        f"{page_fps:.1f}\t{','.join(dprs) or '-'}\t{drops_w}/{drops_a}\n"
+        f"{read_copies}\t{page_fps:.1f}\t{','.join(dprs) or '-'}\t{drops_w}/{drops_a}\n"
     )
 PY
 }
@@ -434,7 +419,7 @@ rep_log="$OUT/rep.log"
 (setsid "$INJ" key hold >/dev/null 2>&1 < /dev/null & echo $! > "$OUT/pids/khld.pid")
 sleep 1
 
-printf 'phase\tpresents_fps\tshows_fps\tback_fps\tring_copies_fps\tint_p50_ms\tgpu_p50_ms\tgpu_busy_pct\tring_gpu_ms\ttiled_slots\tring_full\tforced\tpage_fps\tdpr\tdrops\n' > "$OUT/fps.tsv"
+printf 'phase\tpresents_fps\tshows_fps\tback_fps\tring_copies_fps\tint_p50_ms\tgpu_p50_ms\tgpu_busy_pct\tring_gpu_ms\ttiled_slots\tring_full\tforced\tread_copies\tpage_fps\tdpr\tdrops\n' > "$OUT/fps.tsv"
 
 # =========================================================================
 # PHASE A: `corona open Safari nocopy=fast --stats` (NO maxpx arg!)
@@ -502,6 +487,27 @@ say "  Phase A guest display: $open_disp"
 read -r ow oh opw oph osc <<< "${open_disp:-0 0 0 0 0}"
 rec_check "$(echo "$agent_args" | grep -q 'display=2560x1470@1' && echo 1 || echo 0)" "phase_a_agent_display_arg" "args=$agent_args"
 rec_check "$([ "$ow" = 2560 ] && [ "$oh" = 1470 ] && [ "$opw" = 2560 ] && [ "$oph" = 1470 ] && [ "$osc" = 1 ] && echo 1 || echo 0)" "phase_a_guest_2560x1470_1x" "pt=${ow}x${oh} px=${opw}x${oph} sc=$osc"
+
+# Idempotently close Safari's left Tab/Bookmarks sidebar if open (never opens it if already hidden)
+say "  Phase A0: closing Safari sidebar if open"
+sb_state=$(gssh 'osascript <<'\''APPLESCRIPT'\''
+tell application "System Events"
+  tell process "Safari"
+    set vm to menu "View" of menu bar 1
+    if exists menu item "Hide Sidebar" of vm then
+      click menu item "Hide Sidebar" of vm
+      return "closed:Hide Sidebar"
+    else if exists menu item "Hide Tab Group Sidebar" of vm then
+      click menu item "Hide Tab Group Sidebar" of vm
+      return "closed:Hide Tab Group Sidebar"
+    else
+      return "already_hidden"
+    end if
+  end tell
+end tell
+APPLESCRIPT' 2>/dev/null | tail -n 1 || echo "skipped")
+say "  Safari sidebar: ${sb_state:-skipped}"
+sleep 0.5
 
 # Measure scroll.html (2.5s warmup + 12s)
 say "  Phase A1: scroll.html (CORONA_PROBE=0, 12s)"
@@ -588,7 +594,14 @@ rec_check "$([ "$bw" = 2560 ] && [ "$bh" = 1440 ] && [ "$bpw" = 2560 ] && [ "$bp
 reims_b_cli=$(hyprctl clients -j 2>/dev/null | python3 -c '
 import json, re, sys
 cs = [c for c in json.load(sys.stdin) if re.match(r"^reims", c.get("class") or "")]
-print(f"size={cs[0][\"size\"][0]}x{cs[0][\"size\"][1]} fs={cs[0].get(\"fullscreen\")} flt={cs[0].get(\"floating\")}" if cs else "none")
+if cs:
+    c = cs[0]
+    sz = c["size"]
+    fs = c.get("fullscreen")
+    flt = c.get("floating")
+    print(f"size={sz[0]}x{sz[1]} fs={fs} flt={flt}")
+else:
+    print("none")
 ' 2>/dev/null || echo "none")
 say "  Phase B Reims Hyprland client: $reims_b_cli"
 hyprctl clients -j > "$OUT/phase-b-clients.json" 2>/dev/null || true
