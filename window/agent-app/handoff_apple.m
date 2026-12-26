@@ -175,12 +175,12 @@ static BOOL corona_scheme_allowed(NSString *scheme, NSArray<NSString *> *allowli
 	if (self.sockFd < 0)
 		return NO;
 
-	struct cw_caps caps;
+	struct cw_handoff_caps caps;
 	caps.ext_version = CW_HANDOFF_PROTO_VERSION;
 	caps.features = CW_CAP_MULTI_APP | CW_CAP_URL_HANDOFF |
 	                CW_CAP_FILE_HANDOFF | CW_CAP_APP_CATALOG |
 	                CW_CAP_NON_OVERLAP;
-	(void)corona_send_packet(self.sockFd, CW_CAPS, &caps, sizeof(caps), NULL, 0);
+	(void)corona_send_packet(self.sockFd, CW_HANDOFF_CAPS, &caps, sizeof(caps), NULL, 0);
 	return YES;
 }
 

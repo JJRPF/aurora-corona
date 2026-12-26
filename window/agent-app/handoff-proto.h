@@ -32,10 +32,10 @@ enum {
 	CW_LAUNCH_APP     = 132, /* launch/activate an app in the persistent session */
 	CW_CATALOG_REQ    = 133, /* request a fresh CW_APP_CATALOG scan */
 	CW_HANDOFF_RESULT = 134, /* host acknowledgement for CW_OPEN_URL / CW_OPEN_FILE */
-	CW_CAPS           = 135  /* bidirectional capability advertisement */
+	CW_HANDOFF_CAPS   = 135  /* bidirectional handoff capability advertisement (disjoint from proto.h CW_CAPS) */
 };
 
-/* Capability flags advertised via CW_CAPS */
+/* Capability flags advertised via CW_HANDOFF_CAPS */
 enum {
 	CW_CAP_MULTI_APP     = (1u << 0), /* single persistent CoronaAgent.app session */
 	CW_CAP_URL_HANDOFF   = (1u << 1), /* CW_OPEN_URL guest -> host */
@@ -96,9 +96,9 @@ enum {
 #define CW_HANDOFF_CATALOG_MAX (4u * 1024u * 1024u)
 
 /*
- * CW_CAPS (bidirectional): feature negotiation right after CW_HELLO.
+ * CW_HANDOFF_CAPS (bidirectional): handoff extension feature negotiation after CW_HELLO.
  */
-struct cw_caps {
+struct cw_handoff_caps {
 	uint32_t ext_version; /* CW_HANDOFF_PROTO_VERSION */
 	uint32_t features;    /* bitmask of CW_CAP_* */
 };
@@ -208,7 +208,7 @@ static inline size_t cw_app_entry_wire_size(const struct cw_app_entry *e)
 }
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(struct cw_caps) == 8, "cw_caps wire size");
+_Static_assert(sizeof(struct cw_handoff_caps) == 8, "cw_handoff_caps wire size");
 _Static_assert(sizeof(struct cw_open_url) == 12, "cw_open_url wire size");
 _Static_assert(sizeof(struct cw_open_file) == 16, "cw_open_file wire size");
 _Static_assert(sizeof(struct cw_app_catalog) == 16, "cw_app_catalog wire size");
