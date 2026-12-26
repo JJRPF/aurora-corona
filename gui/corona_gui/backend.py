@@ -389,6 +389,25 @@ def build_sync_launchers_argv(
     return [corona_bin, "sync-apps", "--corona-bin", corona_bin, str(catalog_path)]
 
 
+def build_scan_vm_argv(
+    *,
+    corona_bin: str = "corona",
+    sync_bin: str | None = "corona-sync-apps",
+    catalog_out: Path | str | None = None,
+    data_dir: Path | str | None = None,
+) -> list[str]:
+    """Build argv to scan the running macOS VM and refresh apps.json without writing .desktop files."""
+    if sync_bin:
+        argv = [sync_bin, "--scan-vm", "--catalog-only", "--corona-bin", corona_bin]
+    else:
+        argv = [corona_bin, "sync-apps", "--scan-vm", "--catalog-only", "--corona-bin", corona_bin]
+    if data_dir is not None:
+        argv.extend(["--data-dir", str(data_dir)])
+    if catalog_out is not None:
+        argv.extend(["--catalog-out", str(catalog_out)])
+    return argv
+
+
 def build_handoff_argv(
     *,
     corona_bin: str = "corona",
@@ -518,15 +537,18 @@ class CoronaBackend:
         config_path: Path | None = None,
         catalog_path: Path | None = None,
         corona_bin: str | None = None,
+        sync_apps_bin: str | None = None,
         dispatcher: Dispatcher | None = None,
     ) -> None:
         self._config_path = get_config_path(config_path)
         self._catalog_path = get_catalog_path(catalog_path)
         self._corona_bin = corona_bin or resolve_corona_bin()
+        self._sync_apps_bin = sync_apps_bin
         self._dispatcher: Dispatcher = dispatcher or _default_dispatcher
         self.config: CoronaConfig = load_config(self._config_path)
         self.status: VMStatus = VMStatus()
         self._status_listeners: list[Callable[[VMStatus], None]] = []
+        self._apps_listeners: list[Callable[[], None]] = []
 
     @property
     def corona_bin(self) -> str:
@@ -536,6 +558,10 @@ class CoronaBackend:
     def config_path(self) -> Path:
         return self._config_path
 
+    @property
+    def catalog_path(self) -> Path:
+        return self._catalog_path
+
     def add_status_listener(self, fn: Callable[[VMStatus], None]) -> None:
         if fn not in self._status_listeners:
             self._status_listeners.append(fn)
@@ -544,6 +570,14 @@ class CoronaBackend:
         self.status = new_status
         for listener in list(self._status_listeners):
             self._dispatcher(lambda cb=listener, st=new_status: cb(st))
+
+    def add_apps_listener(self, fn: Callable[[], None]) -> None:
+        if fn not in self._apps_listeners:
+            self._apps_listeners.append(fn)
+
+    def _emit_apps_changed(self) -> None:
+        for listener in list(self._apps_listeners):
+            self._dispatcher(lambda cb=listener: cb())
 
     def save_config(self, config: CoronaConfig) -> CoronaConfig:
         self.config = config.normalized()
@@ -713,31 +747,158 @@ class CoronaBackend:
             post_worker=after,
         )
 
+    def _effective_sync_bin(self) -> str | None:
+        return self._sync_apps_bin if self._sync_apps_bin is not None else resolve_sync_apps_bin()
+
+    def _probe_vm_running_sync(self) -> bool:
+        """Read-only check via `corona status --json` (never boots a VM)."""
+        argv = build_status_argv(corona_bin=self._corona_bin)
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout)
+                if isinstance(parsed, dict) and "vm_state" in parsed:
+                    st = VMStatus.from_json_dict(parsed)
+                    self._emit_status(st)
+                    return st.vm_state == "running"
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+            pass
+        return self.status.vm_state == "running"
+
+    def _refresh_catalog_from_vm_sync(self) -> tuple[bool, str]:
+        """Attempt to scan the running macOS VM into apps.json (never boots a VM)."""
+        if not self._probe_vm_running_sync():
+            return False, "macOS VM is not running; using existing app catalog"
+
+        sync_bin = self._effective_sync_bin()
+        argv = build_scan_vm_argv(
+            corona_bin=self._corona_bin,
+            sync_bin=sync_bin,
+            catalog_out=self._catalog_path,
+        )
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=45,
+                check=False,
+            )
+        except FileNotFoundError:
+            return False, f"App scanner executable not found ({argv[0]})"
+        except subprocess.TimeoutExpired:
+            return False, "Scanning macOS apps timed out; using existing app catalog"
+        except OSError as exc:
+            return False, f"Could not scan macOS apps: {sanitize_text(str(exc))}"
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()
+            tail = sanitize_text(detail[-1]) if detail else f"exit {proc.returncode}"
+            return False, f"Could not scan macOS apps: {tail}"
+
+        self._emit_apps_changed()
+        return True, "Refreshed macOS app catalog from running VM"
+
+    def refresh_apps_from_vm(
+        self,
+        *,
+        on_done: Callable[[ActionResult], None] | None = None,
+    ) -> None:
+        """Scan the running macOS VM to refresh apps.json and reload GUI apps."""
+        def worker() -> None:
+            ok, note = self._refresh_catalog_from_vm_sync()
+            if ok:
+                apps, _is_fb = self.load_apps()
+                res = ActionResult(
+                    ok=True,
+                    message=f"Found {len(apps)} macOS apps from running VM",
+                )
+            else:
+                res = ActionResult(ok=False, message=note, returncode=1)
+            if on_done is not None:
+                self._dispatcher(lambda r=res: on_done(r))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def sync_launchers(
         self,
         *,
         selected_keys: set[str] | None = None,
         on_done: Callable[[ActionResult], None] | None = None,
     ) -> None:
-        sync_bin = resolve_sync_apps_bin()
-        apps, _is_fb = self.load_apps()
-        keys = (
-            selected_keys
-            if selected_keys is not None
-            else resolve_selected_shortcut_keys(apps, self.config)
-        )
-        filtered_payload = filter_catalog_for_shortcuts(apps, keys)
-        chosen_count = len(filtered_payload["apps"])
-        stdin_json = json.dumps(filtered_payload)
-        argv = build_sync_launchers_argv("-", corona_bin=self._corona_bin, sync_bin=sync_bin)
-        self._run_async(
-            argv,
-            timeout=30,
-            stdin_text=stdin_json,
-            on_done=on_done,
-            success_msg=f"Synced {chosen_count} of {len(apps)} Linux shortcuts",
-            error_prefix="Launcher sync failed",
-        )
+        def worker() -> None:
+            scanned, _scan_note = self._refresh_catalog_from_vm_sync()
+            apps, _is_fb = self.load_apps()
+            keys = (
+                selected_keys
+                if selected_keys is not None
+                else resolve_selected_shortcut_keys(apps, self.config)
+            )
+            filtered_payload = filter_catalog_for_shortcuts(apps, keys)
+            chosen_count = len(filtered_payload["apps"])
+            stdin_json = json.dumps(filtered_payload)
+            sync_bin = self._effective_sync_bin()
+            argv = build_sync_launchers_argv("-", corona_bin=self._corona_bin, sync_bin=sync_bin)
+            if scanned:
+                success_msg = (
+                    f"Refreshed {len(apps)} macOS apps · "
+                    f"Synced {chosen_count} of {len(apps)} Linux shortcuts"
+                )
+            else:
+                success_msg = f"Synced {chosen_count} of {len(apps)} Linux shortcuts"
+
+            try:
+                proc = subprocess.run(
+                    argv,
+                    input=stdin_json,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                ok = proc.returncode == 0
+                if ok:
+                    msg = success_msg
+                else:
+                    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()
+                    tail = sanitize_text(detail[-1]) if detail else f"exit {proc.returncode}"
+                    msg = f"Launcher sync failed: {tail}"
+                res = ActionResult(
+                    ok=ok,
+                    message=msg,
+                    stdout=proc.stdout or "",
+                    stderr=proc.stderr or "",
+                    returncode=proc.returncode,
+                )
+            except FileNotFoundError:
+                res = ActionResult(
+                    ok=False,
+                    message=f"Launcher sync failed: executable not found ({argv[0]})",
+                    returncode=127,
+                )
+            except subprocess.TimeoutExpired:
+                res = ActionResult(
+                    ok=False,
+                    message="Launcher sync failed: timed out after 30s",
+                    returncode=124,
+                )
+            except OSError as exc:
+                res = ActionResult(
+                    ok=False,
+                    message=f"Launcher sync failed: {sanitize_text(str(exc))}",
+                    returncode=1,
+                )
+
+            if on_done is not None:
+                self._dispatcher(lambda r=res: on_done(r))
+
+        threading.Thread(target=worker, daemon=True).start()
 
 
 DEMO_APPS: tuple[AppEntry, ...] = (
@@ -891,6 +1052,7 @@ class MockCoronaBackend(CoronaBackend):
         else:
             self.status = VMStatus(vm_state=initial_state)
         self._status_listeners: list[Callable[[VMStatus], None]] = []
+        self._apps_listeners: list[Callable[[], None]] = []
         self.action_log: list[str] = []
         self.last_synced_catalog: dict[str, list[dict[str, Any]]] | None = None
 
@@ -1067,6 +1229,27 @@ class MockCoronaBackend(CoronaBackend):
                 on_done(ActionResult(True, "macOS Desktop opened (demo)"))
 
         self._schedule(self._transition_ms if was_stopped else 0, finish)
+
+    def refresh_apps_from_vm(
+        self,
+        *,
+        on_done: Callable[[ActionResult], None] | None = None,
+    ) -> None:
+        self.action_log.append("refresh_apps_from_vm")
+        if self.status.vm_state != "running":
+            res = ActionResult(
+                ok=False,
+                message="macOS VM is not running; using existing app catalog (demo)",
+                returncode=1,
+            )
+        else:
+            self._emit_apps_changed()
+            res = ActionResult(
+                ok=True,
+                message=f"Found {len(DEMO_APPS)} macOS apps from running VM (demo)",
+            )
+        if on_done is not None:
+            self._dispatcher(lambda: on_done(res))
 
     def sync_launchers(
         self,

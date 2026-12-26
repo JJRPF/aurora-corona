@@ -2,22 +2,27 @@
 # SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 """Sync macOS application catalogs into XDG desktop entries and hicolor icons.
 
-Reads a JSON app catalog (from a file path or stdin) describing macOS apps
-exposed by Corona, extracts the highest-resolution embedded PNG from `.icns`
-files using pure Python stdlib (or copies `.png` icons directly), writes
-XDG-compliant `.desktop` launchers tagged with `X-Corona-Managed=true`,
-maintains `corona-desktop.desktop` for `corona desktop`, and safely prunes
-stale Corona-managed entries without touching non-Corona files.
+Reads a JSON app catalog (from a file path, stdin, or by scanning a running
+macOS VM via `--scan-vm` / `--from-vm`), extracts the highest-resolution
+embedded PNG from `.icns` files using pure Python stdlib (or copies `.png`
+icons directly), writes XDG-compliant `.desktop` launchers tagged with
+`X-Corona-Managed=true`, maintains `corona-desktop.desktop` for `corona
+desktop`, and safely prunes stale Corona-managed entries without touching
+non-Corona files.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import re
+import shutil
+import socket
 import struct
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -46,6 +51,428 @@ DESKTOP_ROLE_FILENAME = "corona-desktop.desktop"
 SAFE_ICON_NAME_RE = re.compile(r"^corona-[a-z0-9][a-z0-9-]*$")
 EXEC_NEEDS_QUOTING_RE = re.compile(r"""[\s"'\\`$&|;<>*?()\[\]#~=%]""")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+VM_SSH_PORTS: dict[str, int] = {
+    "macos": 2222,
+    "macos-nocopy": 2223,
+}
+MAX_GUEST_ICON_BYTES = 16 * 1024 * 1024
+
+LS_CATEGORY_MAP: dict[str, list[str]] = {
+    "public.app-category.business": ["Office"],
+    "public.app-category.developer-tools": ["Development"],
+    "public.app-category.education": ["Education"],
+    "public.app-category.entertainment": ["AudioVideo", "Utility"],
+    "public.app-category.finance": ["Office", "Finance"],
+    "public.app-category.games": ["Game"],
+    "public.app-category.graphics-design": ["Graphics"],
+    "public.app-category.healthcare-fitness": ["Utility"],
+    "public.app-category.lifestyle": ["Utility"],
+    "public.app-category.medical": ["Utility"],
+    "public.app-category.music": ["AudioVideo", "Audio"],
+    "public.app-category.news": ["Network", "News"],
+    "public.app-category.photography": ["Graphics", "Photography"],
+    "public.app-category.productivity": ["Office"],
+    "public.app-category.reference": ["Utility"],
+    "public.app-category.social-networking": ["Network"],
+    "public.app-category.sports": ["Utility"],
+    "public.app-category.travel": ["Utility"],
+    "public.app-category.utilities": ["Utility"],
+    "public.app-category.video": ["AudioVideo", "Video"],
+    "public.app-category.weather": ["Utility"],
+}
+
+WELL_KNOWN_BUNDLE_CATEGORIES: dict[str, list[str]] = {
+    "com.apple.safari": ["Network", "WebBrowser"],
+    "com.apple.mail": ["Network", "Email"],
+    "com.apple.terminal": ["System", "TerminalEmulator"],
+    "com.apple.systempreferences": ["Settings", "System"],
+    "com.apple.finder": ["System", "FileManager"],
+    "com.apple.preview": ["Graphics", "Viewer"],
+    "com.apple.textedit": ["Office", "Utility"],
+    "com.apple.notes": ["Office", "Utility"],
+    "com.apple.ical": ["Office", "Calendar"],
+    "com.apple.photos": ["Graphics", "Photography"],
+    "com.apple.music": ["AudioVideo", "Audio"],
+}
+
+_SANITIZE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"), "<redacted-uuid>"),
+    (re.compile(r"(?i)\b(ecid|serial(?:number)?|password|passwd|secret|token)\s*[:=]\s*\S+"), r"\1=<redacted>"),
+    (re.compile(r"(?i)authorization\s*:\s*bearer\s+\S+"), "Authorization: Bearer <redacted>"),
+    (re.compile(r"/Users/[^/\s]+"), "/Users/<redacted>"),
+    (re.compile(r"/home/[^/\s]+"), "/home/<redacted>"),
+)
+
+# Executed on the macOS guest in a single SSH call (`sh -s`) to enumerate
+# `/Applications`, `$HOME/Applications`, and `/System/Applications`.
+# Uses python3 when available (without triggering Apple's CLT install prompt),
+# and falls back to built-in macOS JXA (`osascript -l JavaScript`).
+_GUEST_SCAN_SH = r"""set -eu
+PY=""
+for cand in "$(command -v python3 2>/dev/null || true)" /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+  [ -n "$cand" ] && [ -x "$cand" ] || continue
+  if [ "$cand" = "/usr/bin/python3" ] && [ "$(uname -s 2>/dev/null || true)" = "Darwin" ]; then
+    xcode-select -p >/dev/null 2>&1 || continue
+  fi
+  if "$cand" -c 'import json, plistlib' >/dev/null 2>&1; then
+    PY="$cand"
+    break
+  fi
+done
+
+if [ -n "$PY" ]; then
+  exec "$PY" - <<'PYEOF'
+import json
+import os
+import plistlib
+import subprocess
+
+MAX_ICON_BYTES = 16 * 1024 * 1024
+
+raw_roots = os.environ.get("CORONA_SCAN_ROOTS", "").strip()
+if raw_roots:
+    scan_dirs = [p for p in raw_roots.split(os.pathsep) if p]
+else:
+    scan_dirs = [
+        "/Applications",
+        os.path.expanduser("~/Applications"),
+        "/System/Applications",
+    ]
+
+
+def read_info_plist(plist_path):
+    try:
+        with open(plist_path, "rb") as fh:
+            data = plistlib.load(fh)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    try:
+        proc = subprocess.run(
+            ["plutil", "-convert", "json", "-o", "-", plist_path],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def find_icon_file(bundle_path, folder_name, display_name, icon_file, icon_name):
+    res_dir = os.path.join(bundle_path, "Contents", "Resources")
+    if not os.path.isdir(res_dir):
+        return None
+    candidates = []
+    for raw in (icon_file, icon_name):
+        s = str(raw or "").strip()
+        if not s or "/" in s or "\\" in s or s in (".", ".."):
+            continue
+        low = s.lower()
+        if low.endswith(".icns") or low.endswith(".png"):
+            candidates.append(s)
+        else:
+            candidates.append(s + ".icns")
+            candidates.append(s + ".png")
+            candidates.append(s)
+    for fallback in ("AppIcon.icns", folder_name + ".icns", display_name + ".icns"):
+        if fallback and "/" not in fallback and "\\" not in fallback:
+            candidates.append(fallback)
+
+    seen_cands = set()
+    for name in candidates:
+        if name in seen_cands:
+            continue
+        seen_cands.add(name)
+        cand_path = os.path.join(res_dir, name)
+        try:
+            if not os.path.isfile(cand_path):
+                continue
+            ext = os.path.splitext(cand_path)[1].lower()
+            if ext not in (".icns", ".png"):
+                continue
+            st = os.stat(cand_path)
+            if 0 < st.st_size <= MAX_ICON_BYTES:
+                return (os.path.realpath(cand_path), int(st.st_size), int(st.st_mtime_ns), ext)
+        except OSError:
+            continue
+
+    # Last-resort fallback: largest .icns directly under Contents/Resources.
+    best = None
+    try:
+        for entry in os.listdir(res_dir):
+            if entry.startswith(".") or not entry.lower().endswith(".icns"):
+                continue
+            cand_path = os.path.join(res_dir, entry)
+            try:
+                if not os.path.isfile(cand_path):
+                    continue
+                st = os.stat(cand_path)
+                if 0 < st.st_size <= MAX_ICON_BYTES:
+                    if best is None or st.st_size > best[1]:
+                        best = (os.path.realpath(cand_path), int(st.st_size), int(st.st_mtime_ns), ".icns")
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return best
+
+
+apps = []
+seen_real = set()
+seen_bids = set()
+seen_names = set()
+
+for root_dir in scan_dirs:
+    if not os.path.isdir(root_dir):
+        continue
+    try:
+        entries = sorted(os.listdir(root_dir), key=lambda s: s.lower())
+    except OSError:
+        continue
+    for entry in entries:
+        if entry.startswith(".") or not entry.lower().endswith(".app"):
+            continue
+        bundle_path = os.path.join(root_dir, entry)
+        try:
+            if not os.path.isdir(bundle_path):
+                continue
+            real_bundle = os.path.realpath(bundle_path)
+        except OSError:
+            continue
+        if real_bundle in seen_real:
+            continue
+        info_path = os.path.join(bundle_path, "Contents", "Info.plist")
+        if not os.path.isfile(info_path):
+            continue
+        info = read_info_plist(info_path)
+        if not info:
+            continue
+        if info.get("LSBackgroundOnly") is True or str(info.get("LSBackgroundOnly", "")).strip() == "1":
+            continue
+
+        folder_name = entry[:-4].strip()
+        if not folder_name:
+            continue
+        raw_disp = info.get("CFBundleDisplayName")
+        raw_name = info.get("CFBundleName")
+        display_name = ""
+        for cand in (raw_disp, raw_name, folder_name):
+            if isinstance(cand, str) and cand.strip():
+                display_name = cand.strip()
+                break
+        if not display_name:
+            continue
+
+        raw_bid = info.get("CFBundleIdentifier")
+        bundle_id = raw_bid.strip() if isinstance(raw_bid, str) else ""
+        if bundle_id and bundle_id.lower() in seen_bids:
+            continue
+        if not bundle_id and display_name.lower() in seen_names:
+            continue
+
+        raw_cat = info.get("LSApplicationCategoryType")
+        ls_category = raw_cat.strip() if isinstance(raw_cat, str) else ""
+
+        icon_file = info.get("CFBundleIconFile")
+        icon_name = info.get("CFBundleIconName")
+        icon_info = find_icon_file(bundle_path, folder_name, display_name, icon_file, icon_name)
+
+        rec = {
+            "name": display_name,
+            "app_arg": folder_name,
+            "bundle_id": bundle_id,
+            "ls_category": ls_category,
+        }
+        if icon_info is not None:
+            rec["guest_icon_path"] = icon_info[0]
+            rec["icon_size"] = icon_info[1]
+            rec["icon_mtime_ns"] = icon_info[2]
+            rec["icon_ext"] = icon_info[3]
+
+        seen_real.add(real_bundle)
+        if bundle_id:
+            seen_bids.add(bundle_id.lower())
+        seen_names.add(display_name.lower())
+        apps.append(rec)
+
+apps.sort(key=lambda a: (a["name"].lower(), a["bundle_id"].lower()))
+print(json.dumps({"apps": apps}))
+PYEOF
+fi
+
+exec /usr/bin/osascript -l JavaScript - <<'JSEOF'
+ObjC.import("Foundation");
+var fm = $.NSFileManager.defaultManager;
+var home = ObjC.unwrap($.NSHomeDirectory());
+var scanDirs = ["/Applications", home + "/Applications", "/System/Applications"];
+var apps = [];
+var seenReal = {};
+var seenBids = {};
+var seenNames = {};
+
+function findIcon(bundlePath, folderName, displayName, iconFile, iconName) {
+  var resDir = bundlePath + "/Contents/Resources";
+  var isDir = Ref();
+  if (!fm.fileExistsAtPathIsDirectory(resDir, isDir) || !isDir[0]) return null;
+  var cands = [];
+  [iconFile, iconName].forEach(function (raw) {
+    if (!raw) return;
+    var s = String(raw).trim();
+    if (!s || s.indexOf("/") !== -1 || s.indexOf("\\") !== -1) return;
+    var low = s.toLowerCase();
+    if (low.endsWith(".icns") || low.endsWith(".png")) {
+      cands.push(s);
+    } else {
+      cands.push(s + ".icns", s + ".png", s);
+    }
+  });
+  cands.push("AppIcon.icns", folderName + ".icns", displayName + ".icns");
+  for (var i = 0; i < cands.length; i++) {
+    var p = resDir + "/" + cands[i];
+    var d = Ref();
+    if (!fm.fileExistsAtPathIsDirectory(p, d) || d[0]) continue;
+    var lowP = p.toLowerCase();
+    var ext = lowP.endsWith(".icns") ? ".icns" : (lowP.endsWith(".png") ? ".png" : "");
+    if (!ext) continue;
+    var attrs = fm.attributesOfItemAtPathError(p, null);
+    if (!attrs) continue;
+    var sz = Number(ObjC.unwrap(attrs.objectForKey($.NSFileSize)) || 0);
+    var mdate = attrs.objectForKey($.NSFileModificationDate);
+    var mns = mdate ? Math.floor(mdate.timeIntervalSince1970 * 1e9) : 0;
+    if (sz > 0 && sz <= 16777216) {
+      var rp = ObjC.unwrap($.NSURL.fileURLWithPath(p).URLByResolvingSymlinksInPath.path);
+      return { path: rp, size: sz, mtime_ns: mns, ext: ext };
+    }
+  }
+  return null;
+}
+
+scanDirs.forEach(function (rootDir) {
+  var isDir = Ref();
+  if (!fm.fileExistsAtPathIsDirectory(rootDir, isDir) || !isDir[0]) return;
+  var items = fm.contentsOfDirectoryAtPathError(rootDir, null);
+  if (!items) return;
+  var list = ObjC.unwrap(items).map(function (x) { return ObjC.unwrap(x); }).sort();
+  list.forEach(function (entry) {
+    if (!entry || entry.startsWith(".") || !entry.toLowerCase().endsWith(".app")) return;
+    var bundlePath = rootDir + "/" + entry;
+    var bDir = Ref();
+    if (!fm.fileExistsAtPathIsDirectory(bundlePath, bDir) || !bDir[0]) return;
+    var realBundle = ObjC.unwrap($.NSURL.fileURLWithPath(bundlePath).URLByResolvingSymlinksInPath.path);
+    if (seenReal[realBundle]) return;
+    var plistPath = bundlePath + "/Contents/Info.plist";
+    if (!fm.fileExistsAtPath(plistPath)) return;
+    var dict = $.NSDictionary.dictionaryWithContentsOfFile(plistPath);
+    if (!dict) return;
+    var bg = dict.objectForKey("LSBackgroundOnly");
+    if (bg && (ObjC.unwrap(bg) === true || String(ObjC.unwrap(bg)) === "1")) return;
+    var folderName = entry.slice(0, -4).trim();
+    if (!folderName) return;
+    var dName = dict.objectForKey("CFBundleDisplayName");
+    var bName = dict.objectForKey("CFBundleName");
+    var name = (dName ? String(ObjC.unwrap(dName)).trim() : "") ||
+               (bName ? String(ObjC.unwrap(bName)).trim() : "") ||
+               folderName;
+    var bidObj = dict.objectForKey("CFBundleIdentifier");
+    var bid = bidObj ? String(ObjC.unwrap(bidObj)).trim() : "";
+    if (bid && seenBids[bid.toLowerCase()]) return;
+    if (!bid && seenNames[name.toLowerCase()]) return;
+    var catObj = dict.objectForKey("LSApplicationCategoryType");
+    var cat = catObj ? String(ObjC.unwrap(catObj)).trim() : "";
+    var ifObj = dict.objectForKey("CFBundleIconFile");
+    var inObj = dict.objectForKey("CFBundleIconName");
+    var icon = findIcon(bundlePath, folderName, name, ifObj ? ObjC.unwrap(ifObj) : "", inObj ? ObjC.unwrap(inObj) : "");
+    var rec = { name: name, app_arg: folderName, bundle_id: bid, ls_category: cat };
+    if (icon) {
+      rec.guest_icon_path = icon.path;
+      rec.icon_size = icon.size;
+      rec.icon_mtime_ns = icon.mtime_ns;
+      rec.icon_ext = icon.ext;
+    }
+    seenReal[realBundle] = true;
+    if (bid) seenBids[bid.toLowerCase()] = true;
+    seenNames[name.toLowerCase()] = true;
+    apps.push(rec);
+  });
+});
+
+apps.sort(function (a, b) {
+  return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+});
+JSON.stringify({ apps: apps });
+JSEOF
+"""
+
+
+def _build_guest_fetch_icons_sh(requests_map: dict[str, str]) -> str:
+    """Build a single-call guest shell script that reads icon files and outputs base64 JSON."""
+    payload_b64 = base64.b64encode(json.dumps(requests_map).encode("utf-8")).decode("ascii")
+    return f"""set -eu
+REQ_B64='{payload_b64}'
+PY=""
+for cand in "$(command -v python3 2>/dev/null || true)" /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+  [ -n "$cand" ] && [ -x "$cand" ] || continue
+  if [ "$cand" = "/usr/bin/python3" ] && [ "$(uname -s 2>/dev/null || true)" = "Darwin" ]; then
+    xcode-select -p >/dev/null 2>&1 || continue
+  fi
+  if "$cand" -c 'import base64, json' >/dev/null 2>&1; then
+    PY="$cand"
+    break
+  fi
+done
+
+if [ -n "$PY" ]; then
+  exec "$PY" - "$REQ_B64" <<'PYEOF'
+import base64
+import json
+import os
+import sys
+
+MAX_BYTES = 16 * 1024 * 1024
+req = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+out = {{}}
+for key, path in req.items():
+    try:
+        if not os.path.isfile(path):
+            continue
+        st = os.stat(path)
+        if st.st_size <= 0 or st.st_size > MAX_BYTES:
+            continue
+        with open(path, "rb") as fh:
+            raw = fh.read(MAX_BYTES + 1)
+        if len(raw) <= MAX_BYTES:
+            out[key] = base64.b64encode(raw).decode("ascii")
+    except OSError:
+        continue
+print(json.dumps({{"icons": out}}))
+PYEOF
+fi
+
+exec /usr/bin/osascript -l JavaScript - "$REQ_B64" <<'JSEOF'
+ObjC.import("Foundation");
+function run(argv) {{
+  var rawReq = $.NSData.alloc.initWithBase64EncodedStringOptions(argv[0], 0);
+  var reqStr = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(rawReq, $.NSUTF8StringEncoding));
+  var req = JSON.parse(reqStr);
+  var out = {{}};
+  Object.keys(req).forEach(function (k) {{
+    var data = $.NSData.dataWithContentsOfFile(req[k]);
+    if (data && data.length > 0 && data.length <= 16777216) {{
+      out[k] = ObjC.unwrap(data.base64EncodedStringWithOptions(0));
+    }}
+  }});
+  return JSON.stringify({{ icons: out }});
+}}
+JSEOF
+"""
 
 
 class SyncError(Exception):
@@ -366,6 +793,369 @@ def render_desktop_session_entry(corona_bin: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def sanitize_log_text(text: str) -> str:
+    """Strip sensitive paths, tokens, UUIDs, serials, ECIDs, and hostnames from error messages."""
+    cleaned = CONTROL_CHARS_RE.sub(" ", text).strip()
+    for pattern, repl in _SANITIZE_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    try:
+        host = socket.gethostname().strip()
+        if len(host) >= 3 and host.lower() != "localhost":
+            cleaned = re.sub(re.escape(host), "<host>", cleaned, flags=re.IGNORECASE)
+    except OSError:
+        pass
+    return cleaned
+
+
+def categories_from_ls_type(ls_category: str, bundle_id: str = "") -> list[str]:
+    """Map macOS LSApplicationCategoryType (or known bundle_id) to XDG Categories."""
+    cat_key = ls_category.strip().lower()
+    if cat_key:
+        if cat_key in LS_CATEGORY_MAP:
+            return list(LS_CATEGORY_MAP[cat_key])
+        if cat_key.startswith("public.app-category.") and cat_key.endswith("-games"):
+            return ["Game"]
+    bid_key = bundle_id.strip().lower()
+    if bid_key in WELL_KNOWN_BUNDLE_CATEGORIES:
+        return list(WELL_KNOWN_BUNDLE_CATEGORIES[bid_key])
+    return ["Utility"]
+
+
+def _resolve_status_corona_bin(corona_bin: str) -> str:
+    """Resolve an executable `corona` path for read-only `status --json` checks."""
+    status_override = os.environ.get("CORONA_STATUS_BIN", "").strip()
+    if status_override:
+        return status_override
+    if "/" in corona_bin:
+        return corona_bin
+    sibling = Path(__file__).resolve().parent.parent / "scripts" / "corona"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    found = shutil.which(corona_bin)
+    return found or corona_bin
+
+
+def _resolve_guest_sh(guest_sh_override: str | None, corona_bin: str) -> Path:
+    """Resolve `scripts/guest.sh` without hardcoding any user paths."""
+    candidates: list[Path] = []
+    if guest_sh_override:
+        candidates.append(Path(guest_sh_override).expanduser())
+    env_gs = os.environ.get("CORONA_GUEST_SH", "").strip()
+    if env_gs:
+        candidates.append(Path(env_gs).expanduser())
+    candidates.append(Path(__file__).resolve().parent.parent / "scripts" / "guest.sh")
+    if "/" in corona_bin:
+        candidates.append(Path(corona_bin).expanduser().resolve().parent / "guest.sh")
+
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    raise SyncError(
+        "guest.sh helper not found (set --guest-sh or CORONA_GUEST_SH)"
+    )
+
+
+def _port_for_vm_name(vm_name: str) -> int:
+    """Return the SSH port for a Corona VM name (2223 for macos-nocopy, 2222 for macos)."""
+    env_port = os.environ.get("CORONA_SSH_PORT", "").strip()
+    if env_port.isdigit() and int(env_port) > 0:
+        return int(env_port)
+    return VM_SSH_PORTS.get(vm_name, 2222)
+
+
+def detect_running_vm(
+    *,
+    corona_bin: str,
+    state_dir: Path | None = None,
+) -> tuple[str, int]:
+    """Detect the currently running macOS VM and SSH port without starting any VM.
+
+    Queries `corona status --json` first; if unavailable, falls back to reading
+    `<state_dir>/state.json`. Raises SyncError if no VM is running.
+    """
+    status_bin = _resolve_status_corona_bin(corona_bin)
+    status_checked = False
+    try:
+        proc = subprocess.run(
+            [status_bin, "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, dict) and "vm_state" in parsed:
+                status_checked = True
+                vm_state = str(parsed.get("vm_state") or "stopped").strip().lower()
+                if vm_state != "running":
+                    raise SyncError(
+                        f"No running macOS VM detected (vm_state={vm_state}); "
+                        "start macOS first to scan installed apps"
+                    )
+                vm_name = str(parsed.get("vm") or "macos").strip() or "macos"
+                return vm_name, _port_for_vm_name(vm_name)
+    except SyncError:
+        raise
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+        status_checked = False
+
+    if not status_checked:
+        sdir = state_dir
+        if sdir is None:
+            env_sd = os.environ.get("CORONA_STATE_DIR", "").strip()
+            sdir = Path(env_sd).expanduser() if env_sd else (Path.home() / ".cache" / "corona")
+        state_file = sdir / "state.json"
+        if state_file.is_file():
+            try:
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                st = None
+            if isinstance(st, dict):
+                vm_name = str(st.get("vm") or "").strip()
+                if vm_name:
+                    return vm_name, _port_for_vm_name(vm_name)
+
+    raise SyncError(
+        "No running macOS VM detected; start macOS before scanning installed apps"
+    )
+
+
+def _run_guest_ssh(
+    guest_sh: Path,
+    ssh_port: int,
+    script_stdin: str,
+    *,
+    timeout: int = 30,
+) -> str:
+    """Execute a shell script on the running guest VM via `guest.sh ssh sh -s`."""
+    env = os.environ.copy()
+    env["CORONA_SSH_PORT"] = str(ssh_port)
+    try:
+        proc = subprocess.run(
+            [str(guest_sh), "ssh", "sh -s"],
+            input=script_stdin,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SyncError(f"Guest SSH scan timed out after {timeout}s") from exc
+    except OSError as exc:
+        raise SyncError(f"Failed to execute guest.sh: {sanitize_log_text(str(exc))}") from exc
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()
+        tail = sanitize_log_text(detail[-1]) if detail else f"exit {proc.returncode}"
+        raise SyncError(f"Guest SSH command failed (port {ssh_port}): {tail}")
+    return proc.stdout
+
+
+def _load_icon_cache_meta(meta_path: Path) -> dict[str, dict[str, int]]:
+    if not meta_path.is_file():
+        return {}
+    try:
+        parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            out: dict[str, dict[str, int]] = {}
+            for k, v in parsed.items():
+                if (
+                    isinstance(k, str)
+                    and isinstance(v, dict)
+                    and isinstance(v.get("size"), int)
+                    and isinstance(v.get("mtime_ns"), int)
+                ):
+                    out[k] = {"size": v["size"], "mtime_ns": v["mtime_ns"]}
+            return out
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return {}
+
+
+def _valid_icon_bytes(raw: bytes, ext: str) -> bool:
+    if not raw or len(raw) > MAX_GUEST_ICON_BYTES:
+        return False
+    if ext == ".icns":
+        return extract_png_from_icns(raw) is not None
+    if ext == ".png":
+        return parse_png_dimensions(raw) is not None
+    return False
+
+
+def scan_vm_catalog(
+    *,
+    data_home: Path,
+    corona_bin: str,
+    guest_sh_override: str | None = None,
+    state_dir: Path | None = None,
+    catalog_out: Path | None = None,
+    fetch_icons: bool = True,
+    dry_run: bool = False,
+) -> tuple[list[dict[str, Any]], Path, str]:
+    """Discover installed macOS apps from the running VM and populate apps.json.
+
+    Returns (catalog_entries, catalog_path, vm_name).
+    """
+    vm_name, ssh_port = detect_running_vm(corona_bin=corona_bin, state_dir=state_dir)
+    guest_sh = _resolve_guest_sh(guest_sh_override, corona_bin)
+
+    raw_stdout = _run_guest_ssh(guest_sh, ssh_port, _GUEST_SCAN_SH, timeout=30)
+    if not raw_stdout.strip():
+        raise SyncError("Guest app scan returned empty output")
+    try:
+        parsed = json.loads(raw_stdout)
+    except json.JSONDecodeError as exc:
+        raise SyncError(f"Guest app scan returned invalid JSON: {exc}") from exc
+
+    raw_apps = parsed.get("apps") if isinstance(parsed, dict) else parsed
+    if not isinstance(raw_apps, list):
+        raise SyncError("Guest app scan payload must contain an 'apps' list")
+
+    if catalog_out is not None:
+        catalog_path = Path(catalog_out).expanduser()
+        icons_dir = catalog_path.parent / "icons"
+    else:
+        catalog_path = data_home / "corona" / "apps.json"
+        icons_dir = data_home / "corona" / "icons"
+    meta_path = icons_dir / ".icon-cache.json"
+    cache_meta = _load_icon_cache_meta(meta_path)
+
+    used_slugs: set[str] = set()
+    prepared: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+    fetch_requests: dict[str, str] = {}
+    pending_meta: dict[str, dict[str, int]] = {}
+
+    for item in raw_apps:
+        if not isinstance(item, dict):
+            continue
+        raw_name = item.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        name = CONTROL_CHARS_RE.sub("", raw_name).strip()
+        if not name:
+            continue
+        raw_arg = item.get("app_arg")
+        app_arg = (
+            CONTROL_CHARS_RE.sub("", raw_arg).strip()
+            if isinstance(raw_arg, str) and raw_arg.strip()
+            else name
+        )
+        raw_bid = item.get("bundle_id")
+        bundle_id = (
+            CONTROL_CHARS_RE.sub("", raw_bid).strip()
+            if isinstance(raw_bid, str)
+            else ""
+        )
+        raw_cat = item.get("ls_category")
+        ls_category = (
+            CONTROL_CHARS_RE.sub("", raw_cat).strip()
+            if isinstance(raw_cat, str)
+            else ""
+        )
+
+        slug = make_unique_slug(name, bundle_id, used_slugs)
+        entry: dict[str, Any] = {
+            "name": name,
+            "app_arg": app_arg,
+            "bundle_id": bundle_id,
+            "categories": categories_from_ls_type(ls_category, bundle_id),
+        }
+
+        icon_spec: dict[str, Any] | None = None
+        guest_icon = item.get("guest_icon_path")
+        icon_ext = str(item.get("icon_ext") or "").strip().lower()
+        icon_size = item.get("icon_size")
+        icon_mtime_ns = item.get("icon_mtime_ns")
+        if (
+            fetch_icons
+            and isinstance(guest_icon, str)
+            and guest_icon.strip()
+            and icon_ext in (".icns", ".png")
+            and isinstance(icon_size, int)
+            and isinstance(icon_mtime_ns, int)
+            and 0 < icon_size <= MAX_GUEST_ICON_BYTES
+        ):
+            icon_filename = f"{slug}{icon_ext}"
+            local_icon_path = icons_dir / icon_filename
+            prev = cache_meta.get(icon_filename)
+            is_cached = (
+                local_icon_path.is_file()
+                and prev is not None
+                and prev.get("size") == icon_size
+                and prev.get("mtime_ns") == icon_mtime_ns
+            )
+            icon_spec = {
+                "filename": icon_filename,
+                "local_path": local_icon_path,
+                "ext": icon_ext,
+                "cached": is_cached,
+            }
+            if not is_cached and not dry_run:
+                fetch_requests[icon_filename] = guest_icon.strip()
+                pending_meta[icon_filename] = {
+                    "size": icon_size,
+                    "mtime_ns": icon_mtime_ns,
+                }
+
+        prepared.append((entry, icon_spec))
+
+    # Fetch missing/changed icons in a single batched SSH call (best-effort; never fatal).
+    fetched_ok: set[str] = set()
+    if fetch_requests and not dry_run:
+        try:
+            fetch_script = _build_guest_fetch_icons_sh(fetch_requests)
+            icon_out = _run_guest_ssh(guest_sh, ssh_port, fetch_script, timeout=45)
+            icon_parsed = json.loads(icon_out) if icon_out.strip() else {}
+            icons_map = icon_parsed.get("icons") if isinstance(icon_parsed, dict) else None
+            if isinstance(icons_map, dict):
+                icons_dir.mkdir(parents=True, exist_ok=True)
+                for fname, b64_data in icons_map.items():
+                    if fname not in fetch_requests or not isinstance(b64_data, str):
+                        continue
+                    ext = Path(fname).suffix.lower()
+                    try:
+                        raw_bytes = base64.b64decode(b64_data, validate=True)
+                    except (ValueError, TypeError):
+                        continue
+                    if not _valid_icon_bytes(raw_bytes, ext):
+                        continue
+                    dest = icons_dir / fname
+                    atomic_write_bytes(dest, raw_bytes, mode=0o644)
+                    cache_meta[fname] = pending_meta[fname]
+                    fetched_ok.add(fname)
+                if fetched_ok:
+                    atomic_write_bytes(
+                        meta_path,
+                        (json.dumps(cache_meta, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                        mode=0o644,
+                    )
+        except (SyncError, OSError, json.JSONDecodeError, ValueError):
+            # Icon caching is optional; skip cleanly if any icon fetch fails.
+            pass
+
+    catalog: list[dict[str, Any]] = []
+    for entry, icon_spec in prepared:
+        if icon_spec is not None:
+            fname = icon_spec["filename"]
+            local_path: Path = icon_spec["local_path"]
+            ext = icon_spec["ext"]
+            if icon_spec["cached"] or fname in fetched_ok or (dry_run and local_path.is_file()):
+                field = "icon_icns" if ext == ".icns" else "icon_png"
+                entry[field] = str(local_path)
+        catalog.append(entry)
+
+    payload_bytes = (json.dumps({"apps": catalog}, indent=2) + "\n").encode("utf-8")
+    if dry_run:
+        print(f"[dry-run] write catalog ({len(catalog)} apps from {vm_name}): {catalog_path}")
+    else:
+        atomic_write_bytes(catalog_path, payload_bytes, mode=0o644)
+        print(f"scanned {len(catalog)} apps from {vm_name} -> {catalog_path}")
+
+    return catalog, catalog_path, vm_name
+
+
 def load_catalog(catalog_arg: str | None) -> list[dict[str, Any]]:
     """Read and validate the JSON catalog from a file path or stdin."""
     if catalog_arg and catalog_arg != "-":
@@ -616,7 +1406,39 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show planned changes without creating, modifying, or deleting files.",
     )
+    parser.add_argument(
+        "--catalog-only",
+        action="store_true",
+        help="With --scan-vm/--from-vm, update apps.json (and cached icons) without writing .desktop files.",
+    )
+    parser.add_argument(
+        "--catalog-out",
+        default=None,
+        help="Override apps.json output path for --scan-vm (default: <data-dir>/corona/apps.json).",
+    )
+    parser.add_argument(
+        "--no-icons",
+        action="store_true",
+        help="With --scan-vm/--from-vm, skip fetching app icons from the guest VM.",
+    )
+    parser.add_argument(
+        "--guest-sh",
+        default=None,
+        help="Override path to scripts/guest.sh when scanning a running VM.",
+    )
+    parser.add_argument(
+        "--state-dir",
+        default=None,
+        help="Override Corona state directory (default: ${CORONA_STATE_DIR:-$HOME/.cache/corona}).",
+    )
     mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--scan-vm",
+        "--from-vm",
+        dest="scan_vm",
+        action="store_true",
+        help="Discover installed .app bundles from the running macOS VM into apps.json.",
+    )
     mode_group.add_argument(
         "--list",
         action="store_true",
@@ -640,6 +1462,30 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_list(data_home)
         if args.clean:
             return cmd_clean(data_home, dry_run=args.dry_run)
+        if args.scan_vm:
+            if args.catalog:
+                raise SyncError("Cannot specify both --scan-vm/--from-vm and a catalog path")
+            state_dir = Path(args.state_dir).expanduser() if args.state_dir else None
+            catalog_out = Path(args.catalog_out).expanduser() if args.catalog_out else None
+            catalog, _catalog_path, _vm_name = scan_vm_catalog(
+                data_home=data_home,
+                corona_bin=args.corona_bin,
+                guest_sh_override=args.guest_sh,
+                state_dir=state_dir,
+                catalog_out=catalog_out,
+                fetch_icons=not args.no_icons,
+                dry_run=args.dry_run,
+            )
+            if args.catalog_only:
+                return 0
+            return cmd_sync(
+                catalog,
+                data_home=data_home,
+                corona_bin=args.corona_bin,
+                dry_run=args.dry_run,
+            )
+        if args.catalog_only:
+            raise SyncError("--catalog-only requires --scan-vm / --from-vm")
         catalog = load_catalog(args.catalog)
         return cmd_sync(
             catalog,

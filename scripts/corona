@@ -47,7 +47,7 @@ case "${1:-}" in
   sync-apps)
     shift
     tool=$(_corona_tool_path linux/corona-sync-apps corona-sync-apps) || { say "linux/corona-sync-apps not found"; exit 1; }
-    exec "$tool" "$@"
+    CORONA_STATUS_BIN="${CORONA_STATUS_BIN:-$self}" CORONA_GUEST_SH="${CORONA_GUEST_SH:-$here/guest.sh}" exec "$tool" "$@"
     ;;
   handoff)
     shift

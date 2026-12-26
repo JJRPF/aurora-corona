@@ -4,27 +4,36 @@
 from __future__ import annotations
 
 import json
+import os
+import plistlib
 import socket
 import struct
 import sys
 import tempfile
+import threading
 import unittest
+import zlib
 from collections import namedtuple
 from pathlib import Path
 
 GUI_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = GUI_DIR.parent
 if str(GUI_DIR) not in sys.path:
     sys.path.insert(0, str(GUI_DIR))
 
 from corona_gui.backend import (  # noqa: E402
     DEMO_APPS,
+    FALLBACK_APPS,
+    ActionResult,
     AppEntry,
+    CoronaBackend,
     MockCoronaBackend,
     VMStatus,
     app_shortcut_key,
     build_desktop_argv,
     build_handoff_argv,
     build_open_argv,
+    build_scan_vm_argv,
     build_status_argv,
     build_stop_argv,
     build_sync_launchers_argv,
@@ -427,6 +436,26 @@ class TestCLIArgvGeneration(unittest.TestCase):
             ["/bin/corona", "sync-apps", "--corona-bin", "/bin/corona", "-"],
         )
         self.assertEqual(
+            build_scan_vm_argv(
+                corona_bin="/bin/corona",
+                sync_bin="/bin/sync",
+                catalog_out="/tmp/apps.json",
+            ),
+            [
+                "/bin/sync",
+                "--scan-vm",
+                "--catalog-only",
+                "--corona-bin",
+                "/bin/corona",
+                "--catalog-out",
+                "/tmp/apps.json",
+            ],
+        )
+        self.assertEqual(
+            build_scan_vm_argv(corona_bin="/bin/corona", sync_bin=None),
+            ["/bin/corona", "sync-apps", "--scan-vm", "--catalog-only", "--corona-bin", "/bin/corona"],
+        )
+        self.assertEqual(
             build_handoff_argv(corona_bin="/bin/corona", url="https://example.com", dry_run=True),
             ["/bin/corona", "handoff", "--url", "https://example.com", "--dry-run"],
         )
@@ -634,6 +663,342 @@ class TestMockBackend(unittest.TestCase):
         self.assertEqual(st.mode, "app")
         self.assertEqual(st.app, "Notes")
         self.assertEqual(st.speed, "fast")
+
+    def test_mock_backend_refresh_apps_from_vm(self) -> None:
+        running = MockCoronaBackend(initial_state="running")
+        reloads: list[int] = []
+        running.add_apps_listener(lambda: reloads.append(1))
+        res_list: list[ActionResult] = []
+        running.refresh_apps_from_vm(on_done=res_list.append)
+        self.assertEqual(len(reloads), 1)
+        self.assertTrue(res_list[0].ok)
+        self.assertIn("refresh_apps_from_vm", running.action_log)
+
+        stopped = MockCoronaBackend(initial_state="stopped")
+        res_stopped: list[ActionResult] = []
+        stopped.refresh_apps_from_vm(on_done=res_stopped.append)
+        self.assertFalse(res_stopped[0].ok)
+
+
+class TestVMCatalogScanAndGUIReload(unittest.TestCase):
+    @staticmethod
+    def _make_valid_png_bytes(width: int = 128, height: int = 128) -> bytes:
+        def chunk(ctype: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        raw = (b"\x00" + b"\x20\x60\xd0" * width) * height
+        return PNG_SIGNATURE + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+    def _create_fake_macos_bundles(self, root: Path) -> tuple[Path, Path, Path]:
+        apps_dir = root / "Applications"
+        user_apps_dir = root / "UserApplications"
+        sys_apps_dir = root / "SystemApplications"
+        cryptex_dir = root / "Cryptexes"
+        for d in (apps_dir, user_apps_dir, sys_apps_dir, cryptex_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        sample_icns = _make_fake_icns([(b"ic08", self._make_valid_png_bytes(256, 256))])
+
+        def write_app(parent: Path, folder: str, info: dict, *, binary: bool = False, icon_name: str | None = None) -> Path:
+            bundle = parent / folder
+            res_dir = bundle / "Contents" / "Resources"
+            res_dir.mkdir(parents=True, exist_ok=True)
+            with open(bundle / "Contents" / "Info.plist", "wb") as fh:
+                plistlib.dump(info, fh, fmt=plistlib.FMT_BINARY if binary else plistlib.FMT_XML)
+            if icon_name:
+                (res_dir / icon_name).write_bytes(sample_icns)
+            return bundle
+
+        write_app(
+            apps_dir,
+            "Gemini.app",
+            {
+                "CFBundleDisplayName": "Gemini",
+                "CFBundleIdentifier": "com.google.Gemini",
+                "LSApplicationCategoryType": "public.app-category.productivity",
+                "CFBundleIconFile": "AppIcon",
+            },
+            icon_name="AppIcon.icns",
+        )
+        write_app(
+            user_apps_dir,
+            "Autodesk Fusion.app",
+            {
+                "CFBundleDisplayName": "Autodesk Fusion",
+                "CFBundleIdentifier": "com.autodesk.fusion360",
+                "LSApplicationCategoryType": "public.app-category.graphics-design",
+                "CFBundleIconName": "FusionIcon",
+            },
+            binary=True,
+            icon_name="FusionIcon.icns",
+        )
+        write_app(
+            cryptex_dir,
+            "Safari.app",
+            {
+                "CFBundleName": "Safari",
+                "CFBundleIdentifier": "com.apple.Safari",
+                "CFBundleIconFile": "compass.icns",
+            },
+            binary=True,
+            icon_name="compass.icns",
+        )
+        os.symlink("../Cryptexes/Safari.app", apps_dir / "Safari.app")
+        write_app(
+            sys_apps_dir,
+            "PlainTool.app",
+            {
+                "CFBundleName": "PlainTool",
+                "CFBundleIdentifier": "com.example.plaintool",
+                "CFBundleIconFile": "MissingIcon.icns",
+            },
+        )
+        os.symlink("/nonexistent/Broken.app", apps_dir / "Broken.app")
+        write_app(apps_dir, ".Hidden.app", {"CFBundleName": "Hidden", "CFBundleIdentifier": "com.example.hidden"})
+        return apps_dir, user_apps_dir, sys_apps_dir
+
+    def _write_mock_tools(
+        self,
+        tmp: Path,
+        *,
+        status_json: str,
+        scan_roots: str,
+        fail_ssh: bool = False,
+    ) -> tuple[Path, Path, Path, Path]:
+        tmp.mkdir(parents=True, exist_ok=True)
+        corona_log = tmp / "corona.log"
+        ssh_log = tmp / "ssh.log"
+        mock_corona = tmp / "mock-corona"
+        mock_corona.write_text(
+            "#!/bin/bash\n"
+            f'printf "%s\\n" "$*" >> "{corona_log}"\n'
+            'if [ "${1:-}" = "status" ] && [ "${2:-}" = "--json" ]; then\n'
+            f"  printf '%s\\n' '{status_json}'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        mock_corona.chmod(0o755)
+
+        mock_guest = tmp / "mock-guest.sh"
+        if fail_ssh:
+            mock_guest.write_text(
+                "#!/bin/bash\n"
+                f'printf "port=%s\\n" "${{CORONA_SSH_PORT:-unset}}" >> "{ssh_log}"\n'
+                'echo "ssh error password=supersecret uuid=123e4567-e89b-12d3-a456-426614174000" >&2\n'
+                "exit 255\n",
+                encoding="utf-8",
+            )
+        else:
+            mock_guest.write_text(
+                "#!/bin/bash\n"
+                f'printf "port=%s\\n" "${{CORONA_SSH_PORT:-unset}}" >> "{ssh_log}"\n'
+                'if [ "${1:-}" = "ssh" ]; then\n'
+                "  shift\n"
+                f'  CORONA_SCAN_ROOTS="{scan_roots}" exec sh -s\n'
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+        mock_guest.chmod(0o755)
+        return mock_corona, mock_guest, corona_log, ssh_log
+
+    def test_sync_launchers_scans_running_vm_reloads_gui_and_syncs_new_apps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            xdg_dir = tmp / "xdg"
+            cfg_path = tmp / "config.json"
+            catalog_path = xdg_dir / "corona" / "apps.json"
+            apps_dir, user_apps_dir, sys_apps_dir = self._create_fake_macos_bundles(tmp / "guest")
+            scan_roots = os.pathsep.join((str(apps_dir), str(user_apps_dir), str(sys_apps_dir)))
+
+            status_json = json.dumps(
+                {
+                    "vm_state": "running",
+                    "vm": "macos-nocopy",
+                    "mode": "desktop",
+                    "app": None,
+                    "speed": "fast",
+                    "fullscreen": False,
+                    "tunnel": "up",
+                }
+            )
+            mock_corona, mock_guest, corona_log, ssh_log = self._write_mock_tools(
+                tmp, status_json=status_json, scan_roots=scan_roots
+            )
+
+            old_env = {k: os.environ.get(k) for k in ("XDG_DATA_HOME", "CORONA_GUEST_SH", "CORONA_STATUS_BIN")}
+            try:
+                os.environ["XDG_DATA_HOME"] = str(xdg_dir)
+                os.environ["CORONA_GUEST_SH"] = str(mock_guest)
+                os.environ["CORONA_STATUS_BIN"] = str(mock_corona)
+
+                backend = CoronaBackend(
+                    config_path=cfg_path,
+                    catalog_path=catalog_path,
+                    corona_bin=str(mock_corona),
+                    sync_apps_bin=str(REPO_ROOT / "linux" / "corona-sync-apps"),
+                )
+
+                # Initially no apps.json -> starter fallback list.
+                initial_apps, is_fb = backend.load_apps()
+                self.assertTrue(is_fb)
+                self.assertEqual(len(initial_apps), len(FALLBACK_APPS))
+
+                reloaded_names: list[set[str]] = []
+                backend.add_apps_listener(
+                    lambda: reloaded_names.append({a.name for a in backend.load_apps()[0]})
+                )
+
+                done_ev = threading.Event()
+                results: list[ActionResult] = []
+
+                def on_done(res: ActionResult) -> None:
+                    results.append(res)
+                    done_ev.set()
+
+                backend.sync_launchers(on_done=on_done)
+                self.assertTrue(done_ev.wait(timeout=15), "sync_launchers timed out")
+                self.assertTrue(results[0].ok, results[0].message)
+                self.assertIn("Refreshed 4 macOS apps", results[0].message)
+
+                # GUI apps listener fired immediately after scan with newly installed apps.
+                self.assertTrue(reloaded_names)
+                self.assertEqual(
+                    reloaded_names[-1],
+                    {"Gemini", "Autodesk Fusion", "Safari", "PlainTool"},
+                )
+
+                loaded_apps, is_fb_after = backend.load_apps()
+                self.assertFalse(is_fb_after)
+                by_name = {a.name: a for a in loaded_apps}
+                self.assertIn("Gemini", by_name)
+                self.assertIn("Autodesk Fusion", by_name)
+                self.assertIn("Safari", by_name)
+
+                # Cached .icns resolves cleanly for GUI rendering; missing icon falls back to symbolic.
+                gem_icon = resolve_app_icon(by_name["Gemini"], xdg_data_home=xdg_dir)
+                self.assertEqual(gem_icon.kind, "bytes")
+                fus_icon = resolve_app_icon(by_name["Autodesk Fusion"], xdg_data_home=xdg_dir)
+                self.assertEqual(fus_icon.kind, "bytes")
+                plain_icon = resolve_app_icon(by_name["PlainTool"], xdg_data_home=xdg_dir)
+                self.assertEqual(plain_icon.kind, "symbolic")
+
+                # Smart defaults synced third-party apps (Gemini, Autodesk Fusion) to .desktop files.
+                self.assertTrue((xdg_dir / "applications" / "corona-gemini.desktop").is_file())
+                self.assertTrue((xdg_dir / "applications" / "corona-autodesk-fusion.desktop").is_file())
+                self.assertFalse((xdg_dir / "applications" / "corona-safari.desktop").is_file())
+
+                # Port 2223 was used for macos-nocopy and no guest path leaked into apps.json.
+                self.assertIn("port=2223", ssh_log.read_text(encoding="utf-8"))
+                raw_catalog = catalog_path.read_text(encoding="utf-8")
+                self.assertNotIn(str(tmp / "guest"), raw_catalog)
+                host = socket.gethostname()
+                if len(host) >= 3 and host.lower() != "localhost":
+                    self.assertNotIn(host, raw_catalog)
+                self.assertNotIn("open ", corona_log.read_text(encoding="utf-8"))
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_stopped_vm_and_ssh_failure_fallback_gracefully_without_booting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            xdg_dir = tmp / "xdg"
+            cfg_path = tmp / "config.json"
+            catalog_path = xdg_dir / "corona" / "apps.json"
+
+            # 1) Stopped VM: never calls SSH, never boots VM, falls back cleanly.
+            stopped_status = json.dumps(
+                {
+                    "vm_state": "stopped",
+                    "vm": None,
+                    "mode": "none",
+                    "app": None,
+                    "speed": None,
+                    "fullscreen": False,
+                    "tunnel": "down",
+                }
+            )
+            mock_corona, mock_guest, corona_log, ssh_log = self._write_mock_tools(
+                tmp, status_json=stopped_status, scan_roots=""
+            )
+
+            old_env = {k: os.environ.get(k) for k in ("XDG_DATA_HOME", "CORONA_GUEST_SH", "CORONA_STATUS_BIN")}
+            try:
+                os.environ["XDG_DATA_HOME"] = str(xdg_dir)
+                os.environ["CORONA_GUEST_SH"] = str(mock_guest)
+                os.environ["CORONA_STATUS_BIN"] = str(mock_corona)
+
+                backend = CoronaBackend(
+                    config_path=cfg_path,
+                    catalog_path=catalog_path,
+                    corona_bin=str(mock_corona),
+                    sync_apps_bin=str(REPO_ROOT / "linux" / "corona-sync-apps"),
+                )
+
+                ev = threading.Event()
+                res_refresh: list[ActionResult] = []
+                backend.refresh_apps_from_vm(on_done=lambda r: (res_refresh.append(r), ev.set()))
+                self.assertTrue(ev.wait(timeout=10))
+                self.assertFalse(res_refresh[0].ok)
+                self.assertIn("not running", res_refresh[0].message.lower())
+                self.assertFalse(ssh_log.exists() and ssh_log.read_text(encoding="utf-8").strip())
+
+                # sync_launchers still succeeds using fallback catalog without booting a VM.
+                ev2 = threading.Event()
+                res_sync: list[ActionResult] = []
+                backend.sync_launchers(on_done=lambda r: (res_sync.append(r), ev2.set()))
+                self.assertTrue(ev2.wait(timeout=10))
+                self.assertTrue(res_sync[0].ok, res_sync[0].message)
+                self.assertNotIn("open", corona_log.read_text(encoding="utf-8"))
+                self.assertNotIn("desktop", corona_log.read_text(encoding="utf-8"))
+
+                # 2) Running VM with SSH failure: sanitizes error and preserves existing apps.json.
+                catalog_path.parent.mkdir(parents=True, exist_ok=True)
+                catalog_path.write_text(
+                    json.dumps({"apps": [{"name": "ExistingApp", "app_arg": "ExistingApp", "bundle_id": "com.example.existing"}]}),
+                    encoding="utf-8",
+                )
+                running_status = json.dumps(
+                    {"vm_state": "running", "vm": "macos", "mode": "desktop", "app": None, "speed": "copy", "fullscreen": False, "tunnel": "up"}
+                )
+                mock_corona2, mock_guest2, _cl2, _sl2 = self._write_mock_tools(
+                    tmp / "sshfail", status_json=running_status, scan_roots="", fail_ssh=True
+                )
+                os.environ["CORONA_GUEST_SH"] = str(mock_guest2)
+                os.environ["CORONA_STATUS_BIN"] = str(mock_corona2)
+
+                backend2 = CoronaBackend(
+                    config_path=cfg_path,
+                    catalog_path=catalog_path,
+                    corona_bin=str(mock_corona2),
+                    sync_apps_bin=str(REPO_ROOT / "linux" / "corona-sync-apps"),
+                )
+                ev3 = threading.Event()
+                res_fail: list[ActionResult] = []
+                backend2.refresh_apps_from_vm(on_done=lambda r: (res_fail.append(r), ev3.set()))
+                self.assertTrue(ev3.wait(timeout=10))
+                self.assertFalse(res_fail[0].ok)
+                self.assertNotIn("supersecret", res_fail[0].message)
+                self.assertNotIn("123e4567-e89b-12d3-a456-426614174000", res_fail[0].message)
+
+                # Existing apps.json intact and still syncs cleanly.
+                apps_still, is_fb = backend2.load_apps()
+                self.assertFalse(is_fb)
+                self.assertEqual([a.name for a in apps_still], ["ExistingApp"])
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

@@ -157,6 +157,13 @@ class AppsView(Gtk.Box):
         self._count_label.set_valign(Gtk.Align.CENTER)
         toolbar.append(self._count_label)
 
+        self._refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic")
+        self._refresh_btn.set_tooltip_text(
+            "Refresh installed macOS apps from the running VM"
+        )
+        self._refresh_btn.connect("clicked", self._on_refresh_clicked)
+        toolbar.append(self._refresh_btn)
+
         shortcuts_btn = Gtk.Button()
         sc_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         sc_inner.append(Gtk.Image.new_from_icon_name("view-list-symbolic"))
@@ -172,13 +179,13 @@ class AppsView(Gtk.Box):
         sync_inner.append(Gtk.Label(label="Sync Linux Launchers"))
         self._sync_btn.set_child(sync_inner)
         self._sync_btn.set_tooltip_text(
-            "Sync selected macOS apps to XDG .desktop launchers in ~/.local/share/applications"
+            "Refresh apps from the running macOS VM and sync selected .desktop launchers"
         )
         self._sync_btn.connect("clicked", self._on_sync_clicked)
         toolbar.append(self._sync_btn)
 
         self._fallback_label = Gtk.Label(
-            label="Showing starter macOS apps — install or refresh ~/.local/share/corona/apps.json to list all guest apps.",
+            label="Showing starter macOS apps — start macOS and click Refresh or Sync Linux Launchers to discover installed apps.",
             xalign=0.0,
             wrap=True,
         )
@@ -209,6 +216,7 @@ class AppsView(Gtk.Box):
         )
         self._content_stack.add_named(empty, "empty")
 
+        self._backend.add_apps_listener(self.reload_apps)
         self.reload_apps()
         self.update_status(self._backend.status)
         self.update_config(self._backend.config)
@@ -364,11 +372,26 @@ class AppsView(Gtk.Box):
             self._on_toast("Starting macOS VM…")
             self._backend.start_vm(on_done=lambda res: self._on_toast(res.message))
 
-    def _on_sync_clicked(self, _btn: Gtk.Button) -> None:
+    def _on_refresh_clicked(self, _btn: Gtk.Button) -> None:
+        self._refresh_btn.set_sensitive(False)
         self._sync_btn.set_sensitive(False)
 
         def done(res: ActionResult) -> None:
+            self._refresh_btn.set_sensitive(True)
             self._sync_btn.set_sensitive(True)
+            self.reload_apps()
+            self._on_toast(res.message)
+
+        self._backend.refresh_apps_from_vm(on_done=done)
+
+    def _on_sync_clicked(self, _btn: Gtk.Button) -> None:
+        self._refresh_btn.set_sensitive(False)
+        self._sync_btn.set_sensitive(False)
+
+        def done(res: ActionResult) -> None:
+            self._refresh_btn.set_sensitive(True)
+            self._sync_btn.set_sensitive(True)
+            self.reload_apps()
             self._on_toast(res.message)
 
         self._backend.sync_launchers(on_done=done)

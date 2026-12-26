@@ -515,6 +515,224 @@ GNOME_NAME=$(env -i PATH="/usr/bin:/bin" XDG_CURRENT_DESKTOP="GNOME" \
   bash -euo pipefail -c 'source "$1"; compositor_name; compositor_hide_reims; compositor_show_reims; compositor_toggle_float' _ "$COMPOSITOR_SH")
 assert_eq "GNOME maps to generic compositor" "$GNOME_NAME" "generic"
 
+# ---------------------------------------------------------------------------
+# 5. linux/corona-sync-apps --scan-vm / --from-vm (offline mocked guest SSH)
+# ---------------------------------------------------------------------------
+
+FAKE_MAC="$TMP/fake-macos"
+mkdir -p \
+  "$FAKE_MAC/Applications" \
+  "$FAKE_MAC/HomeApplications" \
+  "$FAKE_MAC/SystemApplications" \
+  "$FAKE_MAC/Cryptexes"
+
+python3 - "$FAKE_MAC" "$TMP/assets/safari.icns" <<'PY'
+import os, plistlib, shutil, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+sample_icns = Path(sys.argv[2])
+
+def make_bundle(parent: Path, folder: str, info: dict, *, fmt=plistlib.FMT_XML, icon_rel: str | None = None) -> Path:
+    b = parent / folder
+    (b / "Contents" / "Resources").mkdir(parents=True, exist_ok=True)
+    with open(b / "Contents" / "Info.plist", "wb") as fh:
+        plistlib.dump(info, fh, fmt=fmt)
+    if icon_rel:
+        shutil.copyfile(sample_icns, b / "Contents" / "Resources" / icon_rel)
+    return b
+
+# /Applications/Gemini.app (XML plist + CFBundleIconFile without extension)
+make_bundle(
+    root / "Applications",
+    "Gemini.app",
+    {
+        "CFBundleDisplayName": "Gemini",
+        "CFBundleIdentifier": "com.google.Gemini",
+        "LSApplicationCategoryType": "public.app-category.productivity",
+        "CFBundleIconFile": "AppIcon",
+    },
+    fmt=plistlib.FMT_XML,
+    icon_rel="AppIcon.icns",
+)
+
+# ~/Applications/Autodesk Fusion.app (binary plist + spaces + CFBundleIconName)
+make_bundle(
+    root / "HomeApplications",
+    "Autodesk Fusion.app",
+    {
+        "CFBundleDisplayName": "Autodesk Fusion",
+        "CFBundleIdentifier": "com.autodesk.fusion360",
+        "LSApplicationCategoryType": "public.app-category.graphics-design",
+        "CFBundleIconName": "FusionIcon",
+    },
+    fmt=plistlib.FMT_BINARY,
+    icon_rel="FusionIcon.icns",
+)
+
+# Symlinked /Applications/Safari.app -> ../Cryptexes/Safari.app (and duplicate in /System/Applications)
+make_bundle(
+    root / "Cryptexes",
+    "Safari.app",
+    {
+        "CFBundleName": "Safari",
+        "CFBundleIdentifier": "com.apple.Safari",
+        "CFBundleIconFile": "compass.icns",
+    },
+    fmt=plistlib.FMT_BINARY,
+    icon_rel="compass.icns",
+)
+os.symlink("../Cryptexes/Safari.app", root / "Applications" / "Safari.app")
+os.symlink("../Cryptexes/Safari.app", root / "SystemApplications" / "Safari.app")
+
+# /System/Applications/NoIconApp.app (missing icon -> skip icon cleanly)
+make_bundle(
+    root / "SystemApplications",
+    "NoIconApp.app",
+    {
+        "CFBundleName": "NoIconApp",
+        "CFBundleIdentifier": "com.example.noicon",
+        "CFBundleIconFile": "DoesNotExist.icns",
+    },
+)
+
+# Skipped bundles: hidden, broken symlink, missing Info.plist, LSBackgroundOnly
+make_bundle(
+    root / "Applications",
+    ".Hidden.app",
+    {"CFBundleName": "Hidden", "CFBundleIdentifier": "com.example.hidden"},
+)
+os.symlink("/nonexistent/Missing.app", root / "Applications" / "Broken.app")
+(root / "Applications" / "EmptyBundle.app" / "Contents").mkdir(parents=True, exist_ok=True)
+make_bundle(
+    root / "Applications",
+    "BgHelper.app",
+    {
+        "CFBundleName": "BgHelper",
+        "CFBundleIdentifier": "com.example.bg",
+        "LSBackgroundOnly": True,
+    },
+)
+PY
+pass "prepared offline fake macOS app bundles (XML, binary, symlink, ~/Applications, broken/hidden)"
+
+MOCK_VM_DIR="$TMP/mock-vm"
+mkdir -p "$MOCK_VM_DIR" "$TMP/vm-xdg" "$TMP/vm-state"
+VM_STATUS_FILE="$MOCK_VM_DIR/status.json"
+SSH_LOG="$MOCK_VM_DIR/ssh-calls.log"
+CORONA_LOG="$MOCK_VM_DIR/corona-calls.log"
+
+cat > "$MOCK_VM_DIR/mock-corona" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$CORONA_LOG"
+if [[ "\${1:-}" == "status" && "\${2:-}" == "--json" ]]; then
+  cat "$VM_STATUS_FILE"
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "$MOCK_VM_DIR/mock-corona"
+
+cat > "$MOCK_VM_DIR/mock-guest.sh" <<EOF
+#!/bin/bash
+printf 'port=%s cmd=%s\n' "\${CORONA_SSH_PORT:-unset}" "\$*" >> "$SSH_LOG"
+if [[ "\${1:-}" == "ssh" ]]; then
+  shift
+  CORONA_SCAN_ROOTS="$FAKE_MAC/Applications:$FAKE_MAC/HomeApplications:$FAKE_MAC/SystemApplications" exec sh -s
+fi
+exit 1
+EOF
+chmod +x "$MOCK_VM_DIR/mock-guest.sh"
+
+# 5a. Stopped VM must fail cleanly without calling guest.sh or booting any VM.
+printf '{"vm_state":"stopped","vm":null,"mode":"none","app":null,"speed":null,"fullscreen":false,"tunnel":"down"}\n' > "$VM_STATUS_FILE"
+: > "$SSH_LOG"
+: > "$CORONA_LOG"
+if XDG_DATA_HOME="$TMP/vm-xdg" "$SYNC_APPS" --scan-vm --catalog-only \
+    --corona-bin "$MOCK_VM_DIR/mock-corona" \
+    --guest-sh "$MOCK_VM_DIR/mock-guest.sh" >/dev/null 2>&1; then
+  fail "--scan-vm must fail when no VM is running"
+else
+  pass "--scan-vm fails cleanly when VM is stopped"
+fi
+if [[ -s "$SSH_LOG" ]]; then
+  fail "--scan-vm must not call guest.sh when VM is stopped"
+else
+  pass "--scan-vm skips SSH when VM is stopped"
+fi
+if grep -Eq '^(open|desktop|start)' "$CORONA_LOG"; then
+  fail "--scan-vm must never boot a VM"
+else
+  pass "--scan-vm never boots a VM"
+fi
+
+# 5b. Running macos-nocopy -> port 2223, --catalog-only writes apps.json + caches icons, no .desktop files.
+printf '{"vm_state":"running","vm":"macos-nocopy","mode":"desktop","app":null,"speed":"fast","fullscreen":false,"tunnel":"up"}\n' > "$VM_STATUS_FILE"
+: > "$SSH_LOG"
+XDG_DATA_HOME="$TMP/vm-xdg" "$SYNC_APPS" --scan-vm --catalog-only \
+  --corona-bin "$MOCK_VM_DIR/mock-corona" \
+  --guest-sh "$MOCK_VM_DIR/mock-guest.sh" >/dev/null
+
+assert_contains "macos-nocopy scan uses SSH port 2223" "$(cat "$SSH_LOG")" "port=2223"
+assert_file_exists "apps.json created by --scan-vm --catalog-only" "$TMP/vm-xdg/corona/apps.json"
+assert_file_missing "--catalog-only writes no .desktop files" "$TMP/vm-xdg/applications/corona-gemini.desktop"
+assert_file_exists "Gemini icon cached locally" "$TMP/vm-xdg/corona/icons/gemini.icns"
+assert_file_exists "Autodesk Fusion icon cached locally" "$TMP/vm-xdg/corona/icons/autodesk-fusion.icns"
+assert_file_exists "Safari icon cached locally" "$TMP/vm-xdg/corona/icons/safari.icns"
+
+python3 - "$TMP/vm-xdg/corona/apps.json" "$FAKE_MAC" <<'PY'
+import json, sys
+from pathlib import Path
+
+raw = Path(sys.argv[1]).read_text(encoding="utf-8")
+fake_mac = sys.argv[2]
+assert fake_mac not in raw, "guest paths must never appear in apps.json"
+data = json.loads(raw)
+apps = {a["name"]: a for a in data["apps"]}
+assert set(apps.keys()) == {"Autodesk Fusion", "Gemini", "NoIconApp", "Safari"}, f"unexpected apps: {sorted(apps)}"
+assert apps["Gemini"]["bundle_id"] == "com.google.Gemini"
+assert apps["Gemini"]["app_arg"] == "Gemini"
+assert apps["Gemini"]["categories"] == ["Office"]
+assert apps["Gemini"]["icon_icns"].endswith("gemini.icns")
+assert apps["Autodesk Fusion"]["bundle_id"] == "com.autodesk.fusion360"
+assert apps["Autodesk Fusion"]["app_arg"] == "Autodesk Fusion"
+assert apps["Autodesk Fusion"]["categories"] == ["Graphics"]
+assert apps["Autodesk Fusion"]["icon_icns"].endswith("autodesk-fusion.icns")
+assert apps["Safari"]["bundle_id"] == "com.apple.Safari"
+assert apps["Safari"]["categories"] == ["Network", "WebBrowser"]
+assert "icon_icns" not in apps["NoIconApp"] and "icon_png" not in apps["NoIconApp"]
+PY
+pass "apps.json schema, symlink dedup, ~/Applications, categories, and icon fallback verified"
+
+# 5c. Repeat --from-vm --catalog-only reuses cached icons (1 SSH call instead of 2).
+: > "$SSH_LOG"
+XDG_DATA_HOME="$TMP/vm-xdg" "$SYNC_APPS" --from-vm --catalog-only \
+  --corona-bin "$MOCK_VM_DIR/mock-corona" \
+  --guest-sh "$MOCK_VM_DIR/mock-guest.sh" >/dev/null
+SSH_COUNT=$(wc -l < "$SSH_LOG" | tr -d ' ')
+assert_eq "repeated --from-vm skips re-fetching unchanged cached icons" "$SSH_COUNT" "1"
+
+# 5d. Running macos -> port 2222, full --scan-vm syncs .desktop launchers & hicolor icons.
+printf '{"vm_state":"running","vm":"macos","mode":"desktop","app":null,"speed":"copy","fullscreen":false,"tunnel":"up"}\n' > "$VM_STATUS_FILE"
+: > "$SSH_LOG"
+XDG_DATA_HOME="$TMP/vm-xdg" "$SYNC_APPS" --scan-vm \
+  --corona-bin "$MOCK_VM_DIR/mock-corona" \
+  --guest-sh "$MOCK_VM_DIR/mock-guest.sh" >/dev/null
+assert_contains "macos scan uses SSH port 2222" "$(cat "$SSH_LOG")" "port=2222"
+assert_file_exists "full --scan-vm creates corona-gemini.desktop" "$TMP/vm-xdg/applications/corona-gemini.desktop"
+assert_file_exists "full --scan-vm creates corona-autodesk-fusion.desktop" "$TMP/vm-xdg/applications/corona-autodesk-fusion.desktop"
+assert_contains "Autodesk Fusion Exec quotes spaced app_arg" "$(cat "$TMP/vm-xdg/applications/corona-autodesk-fusion.desktop")" 'open "Autodesk Fusion"'
+assert_file_exists "full --scan-vm extracts Autodesk Fusion hicolor icon" "$TMP/vm-xdg/icons/hicolor/1024x1024/apps/corona-autodesk-fusion.png"
+
+# 5e. state.json fallback when status binary is unavailable.
+printf '{"vm":"macos-nocopy","mode":"desktop"}\n' > "$TMP/vm-state/state.json"
+: > "$SSH_LOG"
+XDG_DATA_HOME="$TMP/vm-xdg" "$SYNC_APPS" --scan-vm --catalog-only \
+  --corona-bin "$MOCK_VM_DIR/nonexistent-corona" \
+  --state-dir "$TMP/vm-state" \
+  --guest-sh "$MOCK_VM_DIR/mock-guest.sh" >/dev/null
+assert_contains "state.json fallback resolves macos-nocopy port 2223" "$(cat "$SSH_LOG")" "port=2223"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 if [[ "$FAIL" -ne 0 ]]; then
   exit 1
