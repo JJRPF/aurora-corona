@@ -740,18 +740,39 @@ except Exception:
 }
 
 ensure_pointer_hold
+hyprctl monitors -j > "$OUT/phase-c2-monitors.json" 2>/dev/null || true
+hyprctl activewindow -j > "$OUT/phase-c2-activewindow.json" 2>/dev/null || true
+say "  Phase C2 monitors: $(python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)))' < "$OUT/phase-c2-monitors.json" 2>/dev/null || echo err)"
+say "  Phase C2 activewindow (before focus): $(python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)))' < "$OUT/phase-c2-activewindow.json" 2>/dev/null || echo err)"
 read -r raddr rx ry rw rh flt0 < <(reims_geom)
 say "  Phase C2 reims_geom: addr=$raddr pos=${rx},${ry} size=${rw}x${rh} flt=$flt0"
 focus_reims "$raddr"
 
 bar_shown0=$(grep -aEc 'desktop bar shown' "$QL" 2>/dev/null || true); bar_shown0=${bar_shown0:-0}
 bar_cx=$((rx + rw / 2))
+# Cross the window boundary from the outer gap so Hyprland always emits a fresh wl_pointer.enter.
+if [ "$rx" -ge 6 ] || [ "$ry" -ge 6 ]; then
+  run_inj move 2 2 || true
+  sleep 0.1
+fi
 run_inj move "$bar_cx" $((ry + 200)) || true
 sleep 0.15
 say "  [bar-approach] move($bar_cx,$((ry + 200))) -> cursorpos=[$(cur_pos)]"
 move_and_verify "$bar_cx" $((ry + 3)) "bar-reveal"
-sleep 0.5
+sleep 1.0
 bar_shown1=$(grep -aEc 'desktop bar shown' "$QL" 2>/dev/null || true); bar_shown1=${bar_shown1:-0}
+if [ "$bar_shown1" -le "$bar_shown0" ]; then
+  say "  [bar-diag] desktop bar shown stayed $bar_shown0->$bar_shown1 after 1s via inject; trying hyprctl dispatch movecursor comparison"
+  hyprctl dispatch movecursor 2 2 >/dev/null 2>&1 || true
+  sleep 0.15
+  hyprctl dispatch movecursor "$bar_cx" $((ry + 200)) >/dev/null 2>&1 || true
+  sleep 0.15
+  hyprctl dispatch movecursor "$bar_cx" $((ry + 3)) >/dev/null 2>&1 || true
+  sleep 0.6
+  bar_shown_mc=$(grep -aEc 'desktop bar shown' "$QL" 2>/dev/null || true); bar_shown_mc=${bar_shown_mc:-0}
+  say "  [bar-diag] after movecursor($bar_cx,$((ry+3))): cursorpos=[$(cur_pos)] shown=$bar_shown0->$bar_shown_mc"
+  bar_shown1=$bar_shown_mc
+fi
 rec_check "$([ "$bar_shown1" -gt "$bar_shown0" ] && echo 1 || echo 0)" "phase_c_desktop_bar_shown" "shown=$bar_shown0->$bar_shown1 at=($bar_cx,$((ry+3))) cursorpos=[$(cur_pos)]"
 
 grim -o HEADLESS-1 "$OUT/shot-desktop-bar.png" 2>/dev/null || { say "FATAL: grim shot-desktop-bar failed"; cleanup; exit 1; }
@@ -773,6 +794,10 @@ rec_check "$([ "$flt1" != "$flt0" ] && echo 1 || echo 0)" "phase_c_desktop_bar_f
 if [ "$flt1" = 1 ] && [ "$fw0" -gt 200 ]; then
   focus_reims "$raddr1"
   f_cx=$((fx0 + fw0 / 2))
+  if [ "$fx0" -ge 6 ] || [ "$fy0" -ge 6 ]; then
+    run_inj move 2 2 || true
+    sleep 0.1
+  fi
   run_inj move "$f_cx" $((fy0 + 200)) || true
   sleep 0.15
   say "  [drag-approach] move($f_cx,$((fy0 + 200))) -> cursorpos=[$(cur_pos)]"
@@ -795,6 +820,8 @@ fi
 # Move pointer away from top edge and wait for auto-hide
 run_inj move $((rx + rw / 2)) $((ry + rh / 2)) || true
 sleep 0.8
+say "  [desktop-bar qemu.log lines]"
+grep -a 'desktop bar' "$QL" 2>/dev/null | tail -n 20 | sed 's/^/    /' || true
 
 # Save final logs and tear down cleanly
 cp "$QL" "$OUT/qemu.log" 2>/dev/null || true

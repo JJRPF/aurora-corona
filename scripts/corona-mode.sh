@@ -363,10 +363,30 @@ show_reims() {
   IFS=$'\t' read -r addr ws fl rw rh fs <<< "$info"
   active_ws=$(hyprctl activeworkspace -j 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id",""))' 2>/dev/null)
   [ -n "$active_ws" ] || return 1
+  # hide_reims floats the window at monitor height + 30pt (for macOS's menu bar); reset an oversized
+  # floating geometry before tiling so toggling float later keeps the window and top-edge bar on screen.
+  local float_sz="" fw="" fh=""
+  if [ "$fl" != 0 ]; then
+    float_sz=$(hyprctl monitors -j 2>/dev/null | python3 -c '
+import json, sys
+ms = [m for m in json.load(sys.stdin) if m.get("width", 0) > 0 and m.get("height", 0) > 0 and m.get("disabled") is not True]
+m = next((x for x in ms if x.get("focused")), ms[0] if ms else None)
+if m:
+    s = float(m["scale"])
+    mw, mh = m["width"] / s, m["height"] / s
+    rw, rh = int(sys.argv[1]), int(sys.argv[2])
+    if rw >= mw - 20 or rh >= mh - 20:
+        print(max(640, int(round(mw * 0.8))), max(400, int(round(mh * 0.8))))
+' "$rw" "$rh" 2>/dev/null)
+    fw=${float_sz%% *}; fh=${float_sz##* }
+  fi
   if hypr_has_lua; then
     hyprctl eval 'hl.window_rule({name="corona-hide-reims", enabled=false})' >/dev/null 2>&1 || true
     [ "$ws" != "$active_ws" ] && hyprctl dispatch "hl.dsp.window.move({ workspace = \"$active_ws\", follow = false, window = \"address:$addr\" })" >/dev/null 2>&1
-    [ "$fl" != 0 ] && hyprctl dispatch "hl.dsp.window.float({ action = \"off\", window = \"address:$addr\" })" >/dev/null 2>&1
+    if [ "$fl" != 0 ]; then
+      [ -n "$float_sz" ] && hyprctl dispatch "hl.dsp.window.resize({ x = $fw, y = $fh, relative = false, window = \"address:$addr\" })" >/dev/null 2>&1
+      hyprctl dispatch "hl.dsp.window.float({ action = \"off\", window = \"address:$addr\" })" >/dev/null 2>&1
+    fi
     if [ "$want_fs" = 1 ]; then
       hyprctl dispatch "hl.dsp.window.fullscreen({ mode = \"fullscreen\", action = \"set\", window = \"address:$addr\" })" >/dev/null 2>&1
     elif [ "$fs" != 0 ]; then
@@ -375,7 +395,10 @@ show_reims() {
     hyprctl dispatch "hl.dsp.focus({ window = \"address:$addr\" })" >/dev/null 2>&1
   else
     [ "$ws" != "$active_ws" ] && hyprctl dispatch movetoworkspacesilent "$active_ws,address:$addr" >/dev/null 2>&1
-    [ "$fl" != 0 ] && hyprctl dispatch settiled "address:$addr" >/dev/null 2>&1
+    if [ "$fl" != 0 ]; then
+      [ -n "$float_sz" ] && hyprctl dispatch resizewindowpixel "exact $fw $fh,address:$addr" >/dev/null 2>&1
+      hyprctl dispatch settiled "address:$addr" >/dev/null 2>&1
+    fi
     hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1
     if [ "$want_fs" = 1 ]; then
       hyprctl dispatch fullscreenstate "2 0" >/dev/null 2>&1
