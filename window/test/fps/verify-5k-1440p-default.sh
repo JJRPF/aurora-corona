@@ -662,9 +662,17 @@ sleep 4
 QPID_B=$(pgrep -f "qemu-system-aarch64.*macos-nocopy" | head -n 1 || true)
 rec_check "$([ "$rc_dfs" = 0 ] && [ "$QPID_B" = "$QPID" ] && echo 1 || echo 0)" "phase_b_desktop_fs_reuse_vm" "rc=$rc_dfs pid=$QPID_B (was $QPID)"
 
-dfs_disp=$(guest_display_info)
+dfs_disp=""
+bw=0; bh=0; bpw=0; bph=0; bsc=0
+for _ in $(seq 12); do
+  dfs_disp=$(guest_display_info)
+  read -r bw bh bpw bph bsc <<< "${dfs_disp:-0 0 0 0 0}"
+  if [ "$bw" = 2560 ] && [ "$bh" = 1440 ] && [ "$bpw" = 2560 ] && [ "$bph" = 1440 ] && [ "$bsc" = 1 ]; then
+    break
+  fi
+  sleep 0.5
+done
 say "  Phase B guest display: $dfs_disp"
-read -r bw bh bpw bph bsc <<< "${dfs_disp:-0 0 0 0 0}"
 rec_check "$([ "$bw" = 2560 ] && [ "$bh" = 1440 ] && [ "$bpw" = 2560 ] && [ "$bph" = 1440 ] && [ "$bsc" = 1 ] && echo 1 || echo 0)" "phase_b_desktop_fs_2560x1440_1x" "pt=${bw}x${bh} px=${bpw}x${bph} sc=$bsc"
 
 reims_b_cli=$(hyprctl clients -j 2>/dev/null | python3 -c '
@@ -696,9 +704,17 @@ sleep 4
 QPID_C=$(pgrep -f "qemu-system-aarch64.*macos-nocopy" | head -n 1 || true)
 rec_check "$([ "$rc_dt" = 0 ] && [ "$QPID_C" = "$QPID" ] && echo 1 || echo 0)" "phase_c_desktop_tiled_reuse_vm" "rc=$rc_dt pid=$QPID_C"
 
-dt_disp=$(guest_display_info)
+dt_disp=""
+cw=0; ch=0; cpw=0; cph=0; csc=0
+for _ in $(seq 12); do
+  dt_disp=$(guest_display_info)
+  read -r cw ch cpw cph csc <<< "${dt_disp:-0 0 0 0 0}"
+  if [ "$csc" = 1 ] && [ "$cpw" = "$cw" ] && [ "$cph" = "$ch" ] && [ "$cpw" -gt 1000 ] && [ "$cpw" -le 2560 ] && [ "$cpw" -lt 2560 ]; then
+    break
+  fi
+  sleep 0.5
+done
 say "  Phase C guest display: $dt_disp"
-read -r cw ch cpw cph csc <<< "${dt_disp:-0 0 0 0 0}"
 rec_check "$([ "$csc" = 1 ] && [ "$cpw" = "$cw" ] && [ "$cph" = "$ch" ] && [ "$cpw" -gt 1000 ] && [ "$cpw" -le 2560 ] && echo 1 || echo 0)" "phase_c_desktop_tiled_stays_scale_1" "pt=${cw}x${ch} px=${cpw}x${cph} sc=$csc"
 
 hyprctl clients -j > "$OUT/phase-c-clients.json" 2>/dev/null || true

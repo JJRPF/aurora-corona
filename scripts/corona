@@ -32,7 +32,7 @@ reims_env() { XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:p
 guest_up() { G ssh true 2>/dev/null; }
 # shut a VM down cleanly (guest first, then reims-ctl); $1 = VM name, $2 = its ssh port
 stop_vm() { say "stopping the VM $1 (one macOS VM at a time)"; CORONA_SSH_PORT=$2 "$GS" ssh "sudo -S shutdown -h now" < "$PWF" >/dev/null 2>&1; for i in $(seq 25); do vm_running "$1" || break; sleep 1; done; reims_env stop "$1"; }
-FAST_QEMU=$HOME/.local/share/corona-reims-fps-out/qemu/20261225-234213-speed2-hidpi-bar3-2e2ee5ee3/bin/qemu-system-aarch64
+FAST_QEMU=$HOME/.local/share/corona-reims-fps-out/qemu/20261226-000731-speed2-hidpi-bar4-75574645e/bin/qemu-system-aarch64
 nocopy_qemu() {
   if [ "${fast:-0}" = 1 ]; then
     q=${CORONA_NOCOPY_QEMU:-$FAST_QEMU}
