@@ -1,0 +1,203 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later */
+/* Theme-aware Libadwaita stylesheet supporting Light and Dark modes cleanly */
+
+.hero-card {
+  padding: 18px 20px;
+  border-radius: 14px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+}
+
+.dark-theme .hero-card {
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.status-pill {
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-weight: 700;
+  font-size: 0.88em;
+}
+
+.status-dot {
+  min-width: 9px;
+  min-height: 9px;
+  border-radius: 999px;
+}
+
+/* Running */
+.status-running {
+  background-color: rgba(46, 194, 126, 0.16);
+  color: #1b7f4d;
+}
+.status-running .status-dot {
+  background-color: #2ec27e;
+}
+.dark-theme .status-running {
+  background-color: rgba(46, 194, 126, 0.22);
+  color: #57e389;
+}
+.dark-theme .status-running .status-dot {
+  background-color: #57e389;
+}
+
+/* Starting */
+.status-starting {
+  background-color: rgba(229, 165, 10, 0.18);
+  color: #9a6700;
+}
+.status-starting .status-dot {
+  background-color: #e5a50a;
+}
+.dark-theme .status-starting {
+  background-color: rgba(246, 211, 45, 0.20);
+  color: #f8e45c;
+}
+.dark-theme .status-starting .status-dot {
+  background-color: #f8e45c;
+}
+
+/* Paused */
+.status-paused {
+  background-color: rgba(53, 132, 228, 0.16);
+  color: #1a5fb4;
+}
+.status-paused .status-dot {
+  background-color: #3584e4;
+}
+.dark-theme .status-paused {
+  background-color: rgba(98, 160, 234, 0.22);
+  color: #78aeed;
+}
+.dark-theme .status-paused .status-dot {
+  background-color: #78aeed;
+}
+
+/* Stopped */
+.status-stopped {
+  background-color: rgba(142, 142, 147, 0.16);
+}
+.status-stopped .status-dot {
+  background-color: #8e8e93;
+}
+.dark-theme .status-stopped {
+  background-color: rgba(180, 180, 188, 0.18);
+  color: #d0d0d6;
+}
+.dark-theme .status-stopped .status-dot {
+  background-color: #a8a8b0;
+}
+
+/* Display preset & Demo badges */
+.preset-badge {
+  border-radius: 999px;
+  padding: 4px 11px;
+  background-color: rgba(128, 128, 128, 0.14);
+  font-size: 0.84em;
+  font-weight: 600;
+}
+.dark-theme .preset-badge {
+  background-color: rgba(255, 255, 255, 0.10);
+}
+
+.demo-badge {
+  border-radius: 999px;
+  padding: 3px 10px;
+  background-color: rgba(53, 132, 228, 0.16);
+  color: #1a5fb4;
+  font-size: 0.78em;
+  font-weight: 700;
+}
+.dark-theme .demo-badge {
+  background-color: rgba(98, 160, 234, 0.24);
+  color: #8ec0f7;
+}
+
+/* App tiles and icons */
+.app-tile {
+  padding: 14px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+.dark-theme .app-tile {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.app-icon-badge {
+  border-radius: 11px;
+  background-color: rgba(53, 132, 228, 0.14);
+  color: #1c71d8;
+}
+.dark-theme .app-icon-badge {
+  background-color: rgba(98, 160, 234, 0.20);
+  color: #8ec0f7;
+}
+
+.app-real-icon {
+  border-radius: 10px;
+}
+
+/* Sidebar status strip */
+.sidebar-status-box {
+  padding: 10px 12px;
+  margin: 8px 10px 12px 10px;
+  border-radius: 10px;
+  background-color: rgba(128, 128, 128, 0.10);
+}
+.dark-theme .sidebar-status-box {
+  background-color: rgba(255, 255, 255, 0.07);
+}
+
+/* Setup Wizard stepper chips */
+.step-chip {
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 0.86em;
+  font-weight: 600;
+}
+.step-chip-active {
+  background-color: rgba(53, 132, 228, 0.18);
+  color: #1a5fb4;
+}
+.dark-theme .step-chip-active {
+  background-color: rgba(98, 160, 234, 0.24);
+  color: #8ec0f7;
+}
+
+/* Shortcut tags (stock macOS vs app) */
+.tag-pill {
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 0.78em;
+  font-weight: 600;
+}
+.tag-stock {
+  background-color: rgba(128, 128, 128, 0.14);
+}
+.dark-theme .tag-stock {
+  background-color: rgba(255, 255, 255, 0.09);
+}
+.tag-app {
+  background-color: rgba(53, 132, 228, 0.15);
+  color: #1a5fb4;
+}
+.dark-theme .tag-app {
+  background-color: rgba(98, 160, 234, 0.22);
+  color: #8ec0f7;
+}
+
+/* Diagnostics log viewer */
+.log-card {
+  border-radius: 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+}
+.dark-theme .log-card {
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.log-textview {
+  font-family: monospace;
+  font-size: 0.88em;
+  background: transparent;
+}
