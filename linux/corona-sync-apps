@@ -728,6 +728,7 @@ def render_app_desktop(
     bundle_id: str,
     app_arg: str,
     corona_bin: str,
+    launcher_bin: str | None = None,
     icon_name: str | None,
     categories: str,
     mimetypes: str,
@@ -739,7 +740,11 @@ def render_app_desktop(
     if bundle_id:
         sanitize_desktop_value(bundle_id, "bundle_id")
 
-    exec_cmd = f"{xdg_quote_exec_arg(corona_bin)} open {xdg_quote_exec_arg(app_arg)}"
+    if launcher_bin:
+        sanitize_desktop_value(launcher_bin, "launcher-bin")
+        exec_cmd = f"{xdg_quote_exec_arg(launcher_bin)} --app {xdg_quote_exec_arg(app_arg)} %f"
+    else:
+        exec_cmd = f"{xdg_quote_exec_arg(corona_bin)} open {xdg_quote_exec_arg(app_arg)}"
     wm_class = f"corona.{bundle_id}" if bundle_id else f"corona.{slug}"
 
     lines = [
@@ -773,9 +778,16 @@ def render_app_desktop(
     return "\n".join(lines) + "\n"
 
 
-def render_desktop_session_entry(corona_bin: str) -> str:
+def render_desktop_session_entry(
+    corona_bin: str,
+    launcher_bin: str | None = None,
+) -> str:
     """Render corona-desktop.desktop for launching the full macOS desktop."""
-    exec_cmd = f"{xdg_quote_exec_arg(corona_bin)} desktop"
+    if launcher_bin:
+        sanitize_desktop_value(launcher_bin, "launcher-bin")
+        exec_cmd = f"{xdg_quote_exec_arg(launcher_bin)} --desktop"
+    else:
+        exec_cmd = f"{xdg_quote_exec_arg(corona_bin)} desktop"
     lines = [
         "[Desktop Entry]",
         "Type=Application",
@@ -1260,10 +1272,13 @@ def cmd_sync(
     *,
     data_home: Path,
     corona_bin: str,
+    launcher_bin: str | None = None,
     dry_run: bool,
 ) -> int:
     """Sync desktop entries and icons, then prune stale Corona-managed entries."""
     sanitize_desktop_value(corona_bin, "corona-bin")
+    if launcher_bin:
+        sanitize_desktop_value(launcher_bin, "launcher-bin")
     apps_dir = data_home / "applications"
     icons_root = data_home / "icons"
 
@@ -1319,6 +1334,7 @@ def cmd_sync(
             bundle_id=app["bundle_id"],
             app_arg=app["app_arg"],
             corona_bin=corona_bin,
+            launcher_bin=launcher_bin,
             icon_name=icon_name,
             categories=categories,
             mimetypes=mimetypes,
@@ -1343,7 +1359,10 @@ def cmd_sync(
         )
         had_collision = True
     else:
-        session_content = render_desktop_session_entry(corona_bin)
+        session_content = render_desktop_session_entry(
+            corona_bin,
+            launcher_bin=launcher_bin,
+        )
         if dry_run:
             print(f"[dry-run] write desktop: {desktop_session_path}")
         else:
@@ -1395,6 +1414,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--corona-bin",
         default=os.environ.get("CORONA_BIN", "corona"),
         help="Path or command name for the corona executable (default: corona).",
+    )
+    parser.add_argument(
+        "--launcher-bin",
+        default=None,
+        help="Optional corona-wake-launch wrapper path to use in .desktop Exec lines.",
     )
     parser.add_argument(
         "--data-dir",
@@ -1482,6 +1506,7 @@ def main(argv: list[str] | None = None) -> int:
                 catalog,
                 data_home=data_home,
                 corona_bin=args.corona_bin,
+                launcher_bin=args.launcher_bin,
                 dry_run=args.dry_run,
             )
         if args.catalog_only:
@@ -1491,6 +1516,7 @@ def main(argv: list[str] | None = None) -> int:
             catalog,
             data_home=data_home,
             corona_bin=args.corona_bin,
+            launcher_bin=args.launcher_bin,
             dry_run=args.dry_run,
         )
     except SyncError as exc:
