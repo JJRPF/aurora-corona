@@ -187,6 +187,7 @@ class CoronaWindow(Adw.ApplicationWindow):
             backend,
             on_toast=self.show_toast,
             on_open_shortcuts=self.open_shortcuts_dialog,
+            on_config_changed=self._handle_config_changed,
         )
         self._settings_view = SettingsView(
             backend,

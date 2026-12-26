@@ -26,17 +26,22 @@ from corona_gui.backend import (  # noqa: E402
     FALLBACK_APPS,
     ActionResult,
     AppEntry,
+    CommandOutput,
     CoronaBackend,
     MockCoronaBackend,
     VMStatus,
     app_shortcut_key,
     build_desktop_argv,
     build_handoff_argv,
+    build_launch_env,
     build_open_argv,
+    build_reims_pause_argv,
+    build_reims_resume_argv,
     build_scan_vm_argv,
     build_status_argv,
     build_stop_argv,
     build_sync_launchers_argv,
+    filter_apps,
     filter_catalog_for_shortcuts,
     is_stock_macos_app,
     load_app_catalog,
@@ -45,8 +50,13 @@ from corona_gui.backend import (  # noqa: E402
     smart_default_shortcut_keys,
 )
 from corona_gui.config import (  # noqa: E402
+    DEFAULT_SHARED_FOLDER,
     SCHEMA_VERSION,
+    VALID_DISPLAY_QUALITY,
+    VALID_IDLE_PAUSE_MINUTES,
     CoronaConfig,
+    format_display_path,
+    infer_display_quality,
     load_config,
     save_config,
     should_show_header_setup_button,
@@ -999,6 +1009,422 @@ class TestVMCatalogScanAndGUIReload(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+
+class TestSeamlessModeConfig(unittest.TestCase):
+    def test_seamless_defaults_and_persistence(self) -> None:
+        cfg = CoronaConfig()
+        self.assertEqual(cfg.display_quality, "fast_1440p")
+        self.assertEqual(cfg.idle_pause_minutes, 15)
+        self.assertEqual(cfg.shared_folder_path, DEFAULT_SHARED_FOLDER)
+        self.assertEqual(VALID_IDLE_PAUSE_MINUTES, (0, 5, 15, 30))
+        self.assertEqual(VALID_DISPLAY_QUALITY, ("native_hidpi", "balanced_3k", "fast_1440p"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            updated = cfg.with_display_quality("native_hidpi")
+            updated.idle_pause_minutes = 30
+            updated.virtiofs_home = True
+            updated.shared_folder_path = "~/SharedMac"
+            updated.linux_handoff = False
+            save_config(updated, cfg_path)
+
+            reloaded = load_config(cfg_path)
+            self.assertEqual(reloaded.display_quality, "native_hidpi")
+            self.assertEqual(reloaded.maxpx, "0")
+            self.assertEqual(reloaded.scale, "2")
+            self.assertEqual(reloaded.idle_pause_minutes, 30)
+            self.assertTrue(reloaded.virtiofs_home)
+            self.assertEqual(reloaded.shared_folder_path, "~/SharedMac")
+            self.assertFalse(reloaded.linux_handoff)
+
+            summary = reloaded.safe_summary()
+            self.assertEqual(summary["display_quality"], "native_hidpi")
+            self.assertEqual(summary["idle_pause_minutes"], 30)
+            self.assertTrue(summary["shared_folder_configured"])
+            self.assertNotIn("shared_folder_path", summary)
+
+    def test_display_quality_presets_and_coercion(self) -> None:
+        base = CoronaConfig()
+
+        native = base.with_display_quality("native_hidpi")
+        self.assertEqual((native.maxpx, native.scale), ("0", "2"))
+        self.assertEqual(native.display_preset_badge(), "Native HiDPI 2×")
+
+        balanced = base.with_display_quality("balanced_3k")
+        self.assertEqual((balanced.maxpx, balanced.scale), ("3200", "auto"))
+        self.assertEqual(balanced.display_preset_badge(), "Balanced 3K")
+
+        fast = base.with_display_quality("fast_1440p")
+        self.assertEqual((fast.maxpx, fast.scale), ("2560", "auto"))
+        self.assertEqual(fast.display_preset_badge(), "Fast 1440p")
+
+        self.assertEqual(infer_display_quality("0", "2"), "native_hidpi")
+        self.assertEqual(infer_display_quality("3200", "auto"), "balanced_3k")
+        self.assertEqual(infer_display_quality("2560", "auto"), "fast_1440p")
+
+        # Out-of-range idle_pause_minutes snaps to nearest valid option
+        snapped = CoronaConfig.from_dict({"idle_pause_minutes": 12, "display_quality": "invalid"})
+        self.assertEqual(snapped.idle_pause_minutes, 15)
+        self.assertEqual(snapped.display_quality, "fast_1440p")
+
+    def test_format_display_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            sub = fake_home / "Projects" / "Share"
+            sub.mkdir(parents=True)
+            self.assertEqual(format_display_path(str(sub), home=fake_home), "~/Projects/Share")
+            self.assertEqual(format_display_path(str(fake_home), home=fake_home), "~")
+            self.assertEqual(format_display_path("~/Downloads", home=fake_home), "~/Downloads")
+            self.assertEqual(format_display_path("", home=fake_home), DEFAULT_SHARED_FOLDER)
+
+
+class TestPauseResumeAndSeamlessBackend(unittest.TestCase):
+    def test_pause_and_resume_state_machine_with_mock_runner(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_runner(argv, _timeout, _stdin, _env):
+            calls.append(list(argv))
+            return CommandOutput(returncode=0, stdout="ok\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = CoronaBackend(
+                config_path=Path(tmp) / "config.json",
+                catalog_path=Path(tmp) / "apps.json",
+                corona_bin="/opt/corona",
+                reims_bin="/opt/reims-ctl",
+                command_runner=fake_runner,
+                run_sync=True,
+            )
+            backend.status = VMStatus(vm_state="running", vm="macos-nocopy", speed="fast", tunnel="up")
+
+            seen_states: list[str] = []
+            backend.add_status_listener(lambda st: seen_states.append(st.vm_state))
+
+            pause_res: list[ActionResult] = []
+            backend.pause_vm(on_done=pause_res.append)
+            self.assertTrue(pause_res[0].ok)
+            self.assertEqual(backend.status.vm_state, "paused")
+            self.assertEqual(calls[-1], build_reims_pause_argv("macos-nocopy", reims_bin="/opt/reims-ctl"))
+
+            resume_res: list[ActionResult] = []
+            backend.resume_vm(on_done=resume_res.append)
+            self.assertTrue(resume_res[0].ok)
+            self.assertEqual(backend.status.vm_state, "running")
+            self.assertEqual(calls[-1], build_reims_resume_argv("macos-nocopy", reims_bin="/opt/reims-ctl"))
+            self.assertEqual(seen_states, ["paused", "running"])
+
+    def test_pause_resume_clean_fallback_when_reims_unavailable_or_failing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Missing reims-ctl binary
+            backend = CoronaBackend(
+                config_path=Path(tmp) / "config.json",
+                catalog_path=Path(tmp) / "apps.json",
+                corona_bin="/opt/corona",
+                reims_bin="",
+                run_sync=True,
+            )
+            backend.status = VMStatus(vm_state="running", vm="macos-nocopy")
+
+            res_list: list[ActionResult] = []
+            backend.pause_vm(on_done=res_list.append)
+            self.assertFalse(res_list[0].ok)
+            self.assertIn("reims-ctl not found", res_list[0].message)
+            self.assertEqual(backend.status.vm_state, "running")
+
+            # Guard when stopped
+            backend.status = VMStatus(vm_state="stopped")
+            res_stopped: list[ActionResult] = []
+            backend.pause_vm(on_done=res_stopped.append)
+            self.assertFalse(res_stopped[0].ok)
+            res_resume_stopped: list[ActionResult] = []
+            backend.resume_vm(on_done=res_resume_stopped.append)
+            self.assertFalse(res_resume_stopped[0].ok)
+
+            # Non-zero exit from reims-ctl
+            failing_backend = CoronaBackend(
+                config_path=Path(tmp) / "config2.json",
+                catalog_path=Path(tmp) / "apps2.json",
+                corona_bin="/opt/corona",
+                reims_bin="/opt/reims-ctl",
+                command_runner=lambda _a, _t, _s, _e: CommandOutput(1, "", "pause not supported"),
+                run_sync=True,
+            )
+            failing_backend.status = VMStatus(vm_state="running", vm="macos-nocopy")
+            fail_res: list[ActionResult] = []
+            failing_backend.pause_vm(on_done=fail_res.append)
+            self.assertFalse(fail_res[0].ok)
+            self.assertIn("pause not supported", fail_res[0].message)
+            self.assertEqual(failing_backend.status.vm_state, "running")
+
+    def test_launch_app_auto_resumes_paused_vm_and_passes_seamless_env(self) -> None:
+        recorded: list[tuple[list[str], dict[str, str] | None]] = []
+
+        def fake_runner(argv, _timeout, _stdin, env):
+            recorded.append((list(argv), dict(env) if env else None))
+            if argv[:3] == ["/opt/corona", "status", "--json"]:
+                return CommandOutput(
+                    0,
+                    json.dumps({"vm_state": "running", "vm": "macos-nocopy", "mode": "app", "app": "Safari"}),
+                )
+            return CommandOutput(0, "ok\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = CoronaBackend(
+                config_path=Path(tmp) / "config.json",
+                catalog_path=Path(tmp) / "apps.json",
+                corona_bin="/opt/corona",
+                reims_bin="/opt/reims-ctl",
+                command_runner=fake_runner,
+                run_sync=True,
+            )
+            cfg = backend.config.with_display_quality("balanced_3k")
+            cfg.virtiofs_home = True
+            cfg.shared_folder_path = tmp
+            cfg.linux_handoff = True
+            backend.save_config(cfg)
+            backend.status = VMStatus(vm_state="paused", vm="macos-nocopy", speed="fast")
+
+            results: list[ActionResult] = []
+            backend.launch_app(AppEntry(name="Safari", app_arg="Safari"), on_done=results.append)
+
+            self.assertTrue(results[0].ok)
+            self.assertIn("Resumed VM", results[0].message)
+            # 1st call: reims-ctl resume macos-nocopy
+            self.assertEqual(recorded[0][0], ["/opt/reims-ctl", "resume", "macos-nocopy"])
+            # 2nd call: corona open Safari maxpx=3200 --clipboard with M2V_MULTIMIP_FEEDBACK_LOOP=1
+            self.assertEqual(
+                recorded[1][0],
+                ["/opt/corona", "open", "Safari", "maxpx=3200", "--clipboard"],
+            )
+            env_passed = recorded[1][1] or {}
+            self.assertEqual(env_passed.get("M2V_MULTIMIP_FEEDBACK_LOOP"), "1")
+            self.assertEqual(env_passed.get("CORONA_LINUX_HANDOFF"), "1")
+            self.assertEqual(env_passed.get("CORONA_HOST_ROOT"), tmp)
+            self.assertEqual(backend.status.vm_state, "running")
+
+    def test_sync_launchers_invokes_scan_vm_when_running(self) -> None:
+        recorded: list[tuple[list[str], str | None]] = []
+
+        def fake_runner(argv, _timeout, stdin_text, _env):
+            recorded.append((list(argv), stdin_text))
+            return CommandOutput(0, "synced\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog = Path(tmp) / "apps.json"
+            catalog.write_text(
+                json.dumps(
+                    {
+                        "apps": [
+                            {"name": "Safari", "bundle_id": "com.apple.Safari"},
+                            {"name": "Pages", "bundle_id": "com.apple.iWork.Pages"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            backend = CoronaBackend(
+                config_path=Path(tmp) / "config.json",
+                catalog_path=catalog,
+                corona_bin="/opt/corona",
+                sync_apps_bin="/opt/corona-sync-apps",
+                command_runner=fake_runner,
+                run_sync=True,
+            )
+
+            # 1. Running VM + default shortcut config => --scan-vm --catalog-only then smart-default stdin sync
+            backend.status = VMStatus(vm_state="running", vm="macos-nocopy")
+            res1: list[ActionResult] = []
+            backend.sync_launchers(scan_vm_if_running=True, on_done=res1.append)
+            self.assertTrue(res1[0].ok)
+            self.assertEqual(
+                recorded[0][0],
+                [
+                    "/opt/corona-sync-apps",
+                    "--scan-vm",
+                    "--catalog-only",
+                    "--corona-bin",
+                    "/opt/corona",
+                    "--catalog-out",
+                    str(catalog),
+                ],
+            )
+            self.assertIsNone(recorded[0][1])
+            self.assertEqual(
+                recorded[1][0],
+                ["/opt/corona-sync-apps", "--corona-bin", "/opt/corona", "-"],
+            )
+            default_payload = json.loads(recorded[1][1] or "{}")
+            # Smart defaults keep productivity app Pages and exclude stock Safari.
+            self.assertEqual([a["name"] for a in default_payload["apps"]], ["Pages"])
+
+            # 2. Running VM + custom shortcut selection => --scan-vm --catalog-only then stdin sync
+            recorded.clear()
+            backend.save_config(
+                CoronaConfig(shortcut_apps=["com.apple.iWork.Pages"], shortcut_apps_configured=True)
+            )
+            res2: list[ActionResult] = []
+            backend.sync_launchers(scan_vm_if_running=True, on_done=res2.append)
+            self.assertTrue(res2[0].ok)
+            self.assertEqual(
+                recorded[0][0],
+                [
+                    "/opt/corona-sync-apps",
+                    "--scan-vm",
+                    "--catalog-only",
+                    "--corona-bin",
+                    "/opt/corona",
+                    "--catalog-out",
+                    str(catalog),
+                ],
+            )
+            self.assertEqual(
+                recorded[1][0],
+                ["/opt/corona-sync-apps", "--corona-bin", "/opt/corona", "-"],
+            )
+            synced_payload = json.loads(recorded[1][1] or "{}")
+            self.assertEqual([a["name"] for a in synced_payload["apps"]], ["Pages"])
+
+            # 3. Stopped VM => local catalog sync only (no --scan-vm)
+            recorded.clear()
+            backend.status = VMStatus(vm_state="stopped")
+            res3: list[ActionResult] = []
+            backend.sync_launchers(scan_vm_if_running=True, on_done=res3.append)
+            self.assertTrue(res3[0].ok)
+            self.assertEqual(len(recorded), 1)
+            self.assertNotIn("--scan-vm", recorded[0][0])
+
+    def test_app_grid_filtering_and_launch_commands_by_quality_preset(self) -> None:
+        apps = list(DEMO_APPS)
+        self.assertEqual(len(filter_apps(apps, "")), len(apps))
+        self.assertEqual([a.name for a in filter_apps(apps, "pixel")], ["Pixelmator Pro"])
+        self.assertEqual([a.name for a in filter_apps(apps, "com.apple.safari")], ["Safari"])
+        self.assertEqual(
+            {a.name for a in filter_apps(apps, "spreadsheet")},
+            {"Numbers"},
+        )
+        self.assertEqual(filter_apps(apps, "nonexistent-app-xyz"), [])
+
+        # Launch command construction across all 3 presets
+        base = CoronaConfig()
+        self.assertEqual(
+            build_open_argv("Pages", base.with_display_quality("native_hidpi"), corona_bin="corona"),
+            ["corona", "open", "Pages", "maxpx=0", "scale=2", "--clipboard"],
+        )
+        self.assertEqual(
+            build_open_argv("Pages", base.with_display_quality("balanced_3k"), corona_bin="corona"),
+            ["corona", "open", "Pages", "maxpx=3200", "--clipboard"],
+        )
+        self.assertEqual(
+            build_open_argv("Pages", base.with_display_quality("fast_1440p"), corona_bin="corona"),
+            ["corona", "open", "Pages", "maxpx=2560", "--clipboard"],
+        )
+
+        env_off = build_launch_env(CoronaConfig(linux_handoff=False, virtiofs_home=False))
+        self.assertEqual(env_off["M2V_MULTIMIP_FEEDBACK_LOOP"], "1")
+        self.assertEqual(env_off["CORONA_LINUX_HANDOFF"], "0")
+        self.assertNotIn("CORONA_HOST_ROOT", env_off)
+
+    def test_mock_backend_paused_auto_resume_and_scan_vm(self) -> None:
+        backend = MockCoronaBackend(initial_state="paused", transition_ms=0)
+        self.assertEqual(backend.status.vm_state, "paused")
+
+        res_launch: list[ActionResult] = []
+        backend.launch_app(AppEntry(name="Keynote", app_arg="Keynote"), on_done=res_launch.append)
+        self.assertTrue(res_launch[0].ok)
+        self.assertIn("Resumed VM", res_launch[0].message)
+        self.assertEqual(backend.status.vm_state, "running")
+        self.assertIn("auto_resume", backend.action_log)
+
+        res_sync: list[ActionResult] = []
+        backend.sync_launchers(scan_vm_if_running=True, on_done=res_sync.append)
+        self.assertTrue(res_sync[0].ok)
+        self.assertIn("Scanned VM", res_sync[0].message)
+        self.assertTrue(any(entry.startswith("sync_launchers:scan_vm:") for entry in backend.action_log))
+
+
+class TestUIAndModelSmoke(unittest.TestCase):
+    def test_app_modules_import_and_cli_args_parse(self) -> None:
+        from corona_gui.app import SIDEBAR_PAGES, build_arg_parser
+        from corona_gui.views.apps import AppsView
+        from corona_gui.views.diagnostics import DiagnosticsView
+        from corona_gui.views.settings import SettingsView
+
+        self.assertEqual(SIDEBAR_PAGES, ("apps", "settings", "diagnostics"))
+        self.assertTrue(hasattr(AppsView, "update_status"))
+        self.assertTrue(hasattr(AppsView, "update_config"))
+        self.assertTrue(hasattr(SettingsView, "sync_from_config"))
+        self.assertTrue(hasattr(DiagnosticsView, "refresh"))
+
+        args = build_arg_parser().parse_args(["--demo", "--theme", "dark", "--capture-page", "settings"])
+        self.assertTrue(args.demo)
+        self.assertEqual(args.theme, "dark")
+        self.assertEqual(args.capture_page, "settings")
+
+    def test_views_model_and_stylesheet_smoke(self) -> None:
+        css_path = GUI_DIR / "corona_gui" / "style.css"
+        css_text = css_path.read_text(encoding="utf-8")
+        for required_class in (
+            ".hero-card",
+            ".card-controls-bar",
+            ".app-launch-btn",
+            ".status-running",
+            ".status-paused",
+            ".status-stopped",
+            ".dark-theme",
+        ):
+            self.assertIn(required_class, css_text)
+
+        from corona_gui.views.apps import _STATUS_CLASSES, _STATUS_LABELS
+
+        for state in ("running", "paused", "stopped", "starting"):
+            self.assertIn(state, _STATUS_LABELS)
+            self.assertIn(f"status-{state}", _STATUS_CLASSES)
+
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw, Gdk, Gtk
+
+        if not Gtk.init_check() or Gdk.Display.get_default() is None:
+            return
+        Adw.init()
+
+        from corona_gui.views.apps import AppsView
+        from corona_gui.views.settings import SettingsView
+
+        backend = MockCoronaBackend(initial_state="running", transition_ms=0)
+        toasts: list[str] = []
+        changed: list[CoronaConfig] = []
+
+        apps_view = AppsView(
+            backend,
+            on_toast=toasts.append,
+            on_open_shortcuts=lambda: None,
+            on_config_changed=changed.append,
+        )
+        settings_view = SettingsView(
+            backend,
+            on_config_changed=changed.append,
+            on_toast=toasts.append,
+            on_open_shortcuts=lambda: None,
+            on_open_wizard=lambda: None,
+        )
+
+        # Exercise state transitions and config updates across both views
+        backend.pause_vm()
+        apps_view.update_status(backend.status)
+        self.assertEqual(apps_view._pause_resume_label.get_label(), "Resume")
+
+        backend.resume_vm()
+        apps_view.update_status(backend.status)
+        self.assertEqual(apps_view._pause_resume_label.get_label(), "Pause")
+
+        new_cfg = backend.save_config(backend.config.with_display_quality("native_hidpi"))
+        apps_view.update_config(new_cfg)
+        settings_view.sync_from_config(new_cfg)
+        self.assertEqual(apps_view._preset_badge.get_label(), "Native HiDPI 2×")
 
 
 if __name__ == "__main__":

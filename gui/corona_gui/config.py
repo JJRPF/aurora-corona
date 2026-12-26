@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -16,13 +16,29 @@ VALID_THEMES: tuple[str, ...] = ("system", "light", "dark")
 VALID_MAXPX: tuple[str, ...] = ("auto", "0", "2560", "3200", "3840")
 VALID_SCALE: tuple[str, ...] = ("auto", "1", "2")
 VALID_IDLE_MINUTES: tuple[int, ...] = (0, 10, 20, 30, 60)
+VALID_IDLE_PAUSE_MINUTES: tuple[int, ...] = (0, 5, 15, 30)
+VALID_DISPLAY_QUALITY: tuple[str, ...] = ("native_hidpi", "balanced_3k", "fast_1440p")
 RAM_GB_MIN = 4
 RAM_GB_MAX = 16
+
+DEFAULT_SHARED_FOLDER = "~/Downloads"
 
 THEME_LABELS: dict[str, str] = {
     "system": "Auto (System)",
     "light": "Light",
     "dark": "Dark",
+}
+
+DISPLAY_QUALITY_LABELS: dict[str, str] = {
+    "native_hidpi": "Native HiDPI 2×",
+    "balanced_3k": "Balanced 3K",
+    "fast_1440p": "Fast 1440p",
+}
+
+DISPLAY_QUALITY_SETTINGS: dict[str, tuple[str, str]] = {
+    "native_hidpi": ("0", "2"),
+    "balanced_3k": ("3200", "auto"),
+    "fast_1440p": ("2560", "auto"),
 }
 
 MAXPX_LABELS: dict[str, str] = {
@@ -53,6 +69,13 @@ IDLE_LABELS: dict[int, str] = {
     20: "20 min",
     30: "30 min",
     60: "60 min",
+}
+
+IDLE_PAUSE_LABELS: dict[int, str] = {
+    0: "Off",
+    5: "5m",
+    15: "15m",
+    30: "30m",
 }
 
 # Built-in stock macOS apps excluded from Linux shortcuts by default (still user-selectable).
@@ -197,6 +220,25 @@ def _coerce_scale(value: Any, default: str = "auto") -> str:
     return default
 
 
+def infer_display_quality(maxpx: str, scale: str) -> str:
+    """Infer the closest Seamless Mode display quality preset from maxpx/scale."""
+    m = _coerce_maxpx(maxpx)
+    s = _coerce_scale(scale)
+    if m == "0" and s == "2":
+        return "native_hidpi"
+    if m in ("3200", "3840"):
+        return "balanced_3k"
+    return "fast_1440p"
+
+
+def _coerce_display_quality(value: Any, maxpx: str, scale: str) -> str:
+    if value is not None:
+        raw = str(value).strip().lower()
+        if raw in VALID_DISPLAY_QUALITY:
+            return raw
+    return infer_display_quality(maxpx, scale)
+
+
 def _coerce_ram_gb(value: Any, default: int = 8) -> int:
     try:
         parsed = int(value)
@@ -213,6 +255,23 @@ def _coerce_idle_minutes(value: Any, default: int = 20) -> int:
     if parsed in VALID_IDLE_MINUTES:
         return parsed
     return min(VALID_IDLE_MINUTES, key=lambda opt: abs(opt - parsed))
+
+
+def _coerce_idle_pause_minutes(value: Any, default: int = 15) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    if parsed in VALID_IDLE_PAUSE_MINUTES:
+        return parsed
+    return min(VALID_IDLE_PAUSE_MINUTES, key=lambda opt: abs(opt - parsed))
+
+
+def _coerce_shared_folder_path(value: Any, default: str = DEFAULT_SHARED_FOLDER) -> str:
+    if not isinstance(value, str):
+        return default
+    cleaned = value.strip()
+    return cleaned if cleaned else default
 
 
 def _coerce_shortcut_apps(value: Any) -> list[str] | None:
@@ -232,6 +291,19 @@ def _coerce_shortcut_apps(value: Any) -> list[str] | None:
     return cleaned
 
 
+def format_display_path(path_str: str, home: Path | None = None) -> str:
+    """Shorten a home-rooted path to ~/... for clean, privacy-friendly display."""
+    cleaned = (path_str or "").strip() or DEFAULT_SHARED_FOLDER
+    if cleaned.startswith("~"):
+        return cleaned
+    base = home if home is not None else Path.home()
+    try:
+        rel = Path(cleaned).resolve().relative_to(base.resolve())
+        return "~" if str(rel) == "." else f"~/{rel.as_posix()}"
+    except (ValueError, OSError):
+        return cleaned
+
+
 @dataclass
 class CoronaConfig:
     """User preferences persisted in ~/.config/corona/config.json."""
@@ -240,13 +312,16 @@ class CoronaConfig:
     # Appearance
     theme: str = "system"
     # Display & Performance
+    display_quality: str = "fast_1440p"
     maxpx: str = "auto"
     scale: str = "auto"
     hud_enabled: bool = False
     # VM & Resources
     ram_gb: int = 8
+    idle_pause_minutes: int = 15
     idle_stop_minutes: int = 20
     virtiofs_home: bool = False
+    shared_folder_path: str = DEFAULT_SHARED_FOLDER
     # Desktop Integration
     clipboard_sync: bool = True
     linux_handoff: bool = True
@@ -261,15 +336,20 @@ class CoronaConfig:
         """Return a copy with all fields validated and clamped."""
         shortcuts = _coerce_shortcut_apps(self.shortcut_apps)
         configured = _coerce_bool(self.shortcut_apps_configured, shortcuts is not None)
+        maxpx = _coerce_maxpx(self.maxpx)
+        scale = _coerce_scale(self.scale)
         return CoronaConfig(
             schema_version=SCHEMA_VERSION,
             theme=_coerce_theme(self.theme),
-            maxpx=_coerce_maxpx(self.maxpx),
-            scale=_coerce_scale(self.scale),
+            display_quality=_coerce_display_quality(self.display_quality, maxpx, scale),
+            maxpx=maxpx,
+            scale=scale,
             hud_enabled=_coerce_bool(self.hud_enabled, False),
             ram_gb=_coerce_ram_gb(self.ram_gb, 8),
+            idle_pause_minutes=_coerce_idle_pause_minutes(self.idle_pause_minutes, 15),
             idle_stop_minutes=_coerce_idle_minutes(self.idle_stop_minutes, 20),
             virtiofs_home=_coerce_bool(self.virtiofs_home, False),
+            shared_folder_path=_coerce_shared_folder_path(self.shared_folder_path),
             clipboard_sync=_coerce_bool(self.clipboard_sync, True),
             linux_handoff=_coerce_bool(self.linux_handoff, True),
             auto_sync_launchers=_coerce_bool(self.auto_sync_launchers, True),
@@ -278,6 +358,14 @@ class CoronaConfig:
             ipsw_path=str(self.ipsw_path).strip() if isinstance(self.ipsw_path, str) else "",
             setup_completed=_coerce_bool(self.setup_completed, False),
         )
+
+    def with_display_quality(self, preset: str) -> CoronaConfig:
+        """Return a copy with display_quality and its matching maxpx/scale applied."""
+        key = preset.strip().lower() if isinstance(preset, str) else "fast_1440p"
+        if key not in DISPLAY_QUALITY_SETTINGS:
+            key = "fast_1440p"
+        maxpx, scale = DISPLAY_QUALITY_SETTINGS[key]
+        return replace(self, display_quality=key, maxpx=maxpx, scale=scale).normalized()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CoronaConfig:
@@ -290,17 +378,26 @@ class CoronaConfig:
             data.get("shortcut_apps_configured"),
             shortcuts is not None,
         )
+        maxpx = _coerce_maxpx(data.get("maxpx"), defaults.maxpx)
+        scale = _coerce_scale(data.get("scale"), defaults.scale)
         return cls(
             schema_version=SCHEMA_VERSION,
             theme=_coerce_theme(data.get("theme"), defaults.theme),
-            maxpx=_coerce_maxpx(data.get("maxpx"), defaults.maxpx),
-            scale=_coerce_scale(data.get("scale"), defaults.scale),
+            display_quality=_coerce_display_quality(data.get("display_quality"), maxpx, scale),
+            maxpx=maxpx,
+            scale=scale,
             hud_enabled=_coerce_bool(data.get("hud_enabled"), defaults.hud_enabled),
             ram_gb=_coerce_ram_gb(data.get("ram_gb"), defaults.ram_gb),
+            idle_pause_minutes=_coerce_idle_pause_minutes(
+                data.get("idle_pause_minutes"), defaults.idle_pause_minutes
+            ),
             idle_stop_minutes=_coerce_idle_minutes(
                 data.get("idle_stop_minutes"), defaults.idle_stop_minutes
             ),
             virtiofs_home=_coerce_bool(data.get("virtiofs_home"), defaults.virtiofs_home),
+            shared_folder_path=_coerce_shared_folder_path(
+                data.get("shared_folder_path"), defaults.shared_folder_path
+            ),
             clipboard_sync=_coerce_bool(data.get("clipboard_sync"), defaults.clipboard_sync),
             linux_handoff=_coerce_bool(data.get("linux_handoff"), defaults.linux_handoff),
             auto_sync_launchers=_coerce_bool(
@@ -330,12 +427,15 @@ class CoronaConfig:
         return cls(
             schema_version=SCHEMA_VERSION,
             theme=_coerce_theme(theme),
+            display_quality="fast_1440p",
             maxpx="auto",
             scale="auto",
             hud_enabled=False,
             ram_gb=8,
+            idle_pause_minutes=15,
             idle_stop_minutes=20,
             virtiofs_home=False,
+            shared_folder_path=DEFAULT_SHARED_FOLDER,
             clipboard_sync=True,
             linux_handoff=True,
             auto_sync_launchers=True,
@@ -351,12 +451,15 @@ class CoronaConfig:
 
     def display_preset_badge(self) -> str:
         """Short label summarizing the active display & scaling preset."""
-        base = MAXPX_BADGES.get(self.maxpx, self.maxpx)
-        parts = [base]
-        if self.scale == "1":
-            parts.append("1×")
-        elif self.scale == "2":
-            parts.append("2× HiDPI")
+        if (self.maxpx, self.scale) == DISPLAY_QUALITY_SETTINGS.get(self.display_quality):
+            parts = [DISPLAY_QUALITY_LABELS.get(self.display_quality, self.display_quality)]
+        else:
+            base = MAXPX_BADGES.get(self.maxpx, self.maxpx)
+            parts = [base]
+            if self.scale == "1":
+                parts.append("1×")
+            elif self.scale == "2":
+                parts.append("2× HiDPI")
         if self.hud_enabled:
             parts.append("HUD")
         return " · ".join(parts)
@@ -366,12 +469,15 @@ class CoronaConfig:
         return {
             "schema_version": self.schema_version,
             "theme": self.theme,
+            "display_quality": self.display_quality,
             "maxpx": self.maxpx,
             "scale": self.scale,
             "hud_enabled": self.hud_enabled,
             "ram_gb": self.ram_gb,
+            "idle_pause_minutes": self.idle_pause_minutes,
             "idle_stop_minutes": self.idle_stop_minutes,
             "virtiofs_home": self.virtiofs_home,
+            "shared_folder_configured": bool(self.shared_folder_path),
             "clipboard_sync": self.clipboard_sync,
             "linux_handoff": self.linux_handoff,
             "auto_sync_launchers": self.auto_sync_launchers,
