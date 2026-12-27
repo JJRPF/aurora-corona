@@ -402,6 +402,36 @@ print(f"{pt_w:g} {pt_h:g} {x:g} {y:g} {w:g} {h:g} {owner}")
 '
 }
 
+# Filter unified-log lines to TrackBVFSProbe / NetworkVolumes / virtiofs
+# events (plus surrounding context lines so paired AUTHREQ_RESULT / REPLY lines
+# are preserved while unrelated Calendar/AddressBook TCC chatter is dropped).
+filter_vfs_failure_logs() {
+    python3 -c '
+import re, sys
+
+lines = sys.stdin.read().splitlines()
+pat = re.compile(
+    r"TrackBVFSProbe|trackb-vfs|com\.corona\.trackb|SystemPolicyNetworkVolumes|AppleVirtIOFS|virtiofs",
+    re.IGNORECASE,
+)
+keep = [False] * len(lines)
+for idx, ln in enumerate(lines):
+    if pat.search(ln):
+        lo = max(0, idx - 4)
+        hi = min(len(lines), idx + 7)
+        for j in range(lo, hi):
+            keep[j] = True
+
+matched = [ln for ln, k in zip(lines, keep) if k]
+if matched:
+    out = matched[-80:]
+else:
+    out = lines[-40:]
+if out:
+    print("\n".join(out))
+'
+}
+
 # Locate the "Allow" button inside a macOS TCC alert window from a QMP P6 PPM
 # screendump and logical window bounds, returning "X Y mode" in vmin.py's
 # 1920x1080 coordinate space (matching vmin.py's 1919x1079 abs scaling).
@@ -701,6 +731,30 @@ EOF
         echo "  [PASS] parse_tcc_prompt_window ($parsed_win)"; pass=$((pass + 1))
     else
         echo "  [FAIL] parse_tcc_prompt_window got: $parsed_win"; fail=$((fail + 1))
+    fi
+
+    # 10b. filter_vfs_failure_logs drops unrelated Calendar/AddressBook TCC chatter and keeps probe/NetworkVolumes context
+    local filtered_logs
+    filtered_logs=$(filter_vfs_failure_logs <<'EOF'
+2026-12-27 06:15:48.100 Df tccd[443] AUTHREQ_CTX: msgID=164.10, service=kTCCServiceSystemPolicyNetworkVolumes
+2026-12-27 06:15:48.101 Df tccd[443] AUTHREQ_ATTRIBUTION: responsible=com.corona.trackb-vfs-probe TrackBVFSProbe
+2026-12-27 06:15:48.105 Df tccd[443] AUTHREQ_RESULT: msgID=164.10, authValue=0, authReason=2
+2026-12-27 06:15:48.106 E  kernel[0] System Policy: TrackBVFSProbe(823) deny(1) file-read-data /private/tmp/trackb-vfs-mnt
+2026-12-27 06:15:51.000 Df tccd[168] CalendarWidgetExtension kTCCServiceListenEvent
+2026-12-27 06:15:51.100 Df tccd[443] CallHistorySyncHelper kTCCServiceAddressBook
+2026-12-27 06:15:51.200 Df tccd[443] remindd kTCCServiceAddressBook
+2026-12-27 06:15:51.300 Df tccd[443] imagent kTCCServiceAddressBook
+2026-12-27 06:15:51.400 Df tccd[443] callservicesd kTCCServiceAddressBook
+2026-12-27 06:15:51.500 Df tccd[443] dasd kTCCServiceSystemPolicyAllFiles
+2026-12-27 06:15:51.600 Df tccd[443] CalendarWidgetExtension NOISE_TAIL_LINE
+EOF
+    )
+    if printf '%s\n' "$filtered_logs" | grep -q 'AUTHREQ_RESULT: msgID=164.10' \
+        && printf '%s\n' "$filtered_logs" | grep -q 'SystemPolicyNetworkVolumes' \
+        && ! printf '%s\n' "$filtered_logs" | grep -q 'NOISE_TAIL_LINE'; then
+        echo "  [PASS] filter_vfs_failure_logs isolates probe TCC context"; pass=$((pass + 1))
+    else
+        echo "  [FAIL] filter_vfs_failure_logs"; printf '%s\n' "$filtered_logs"; fail=$((fail + 1))
     fi
 
     python3 - "$tmp" <<'PY'
@@ -1173,20 +1227,22 @@ GUEST_INSTALL
         GUEST_HOME=${guest_env#* }
         GUEST_APP="$GUEST_HOME/.corona/TrackBVFSProbe.app"
 
-        # 2. Mount virtiofs share and launch TrackBVFSProbe.app directly in Aqua (gui/<uid>)
+        # 2. Mount virtiofs share once, then run TrackBVFSProbe.app in Aqua (gui/<uid>).
+        #    If attempt 1 hits immediate EPERM without showing a TCC prompt (e.g. a
+        #    stale denied entry persisted from an earlier cancelled prompt), reset
+        #    SystemPolicyNetworkVolumes for com.corona.trackb-vfs-probe via built-in
+        #    SIP-safe tccutil and retry once with the QMP Allow clicker loop.
         if [ "$vfs_ok" = 1 ] && [ -n "$GUEST_UID" ] && [ -n "$GUEST_HOME" ]; then
             direct_plist_b64=$(emit_guest_vfs_probe_plist "$PROBE_LABEL" "$GUEST_LAUNCH_LOG" \
                 "$GUEST_APP/Contents/MacOS/TrackBVFSProbe" "$GUEST_CFG" \
                 | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
 
-            mount_launch_out=$(gssh /bin/sh -s -- "$SHARE_TAG" "$GUEST_MNT" "$PROBE_LABEL" "$GUEST_UID" "$probe_cfg_b64" "$direct_plist_b64" <<'GUEST_MOUNT_LAUNCH' 2>&1
+            mount_out=$(gssh /bin/sh -s -- "$SHARE_TAG" "$GUEST_MNT" "$PROBE_LABEL" "$GUEST_UID" <<'GUEST_MOUNT' 2>&1
 set +e
 SHARE_TAG="$1"
 MNT="$2"
 LABEL="$3"
 UID_NUM="$4"
-CFG_B64="$5"
-PLIST_B64="$6"
 DOMAIN="gui/$UID_NUM"
 
 /bin/launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
@@ -1195,7 +1251,7 @@ DOMAIN="gui/$UID_NUM"
 
 /bin/mkdir -p "$MNT"
 if /sbin/mount | /usr/bin/grep -q "$MNT"; then
-    /sbin/umount "$MNT" >/dev/null 2>&1 || /sbin/umount -f "$MNT" >/dev/null 2>&1 || true
+    /sbin/umount "$MNT" >/dev/null 2>&1 || /usr/sbin/diskutil unmount force "$MNT" >/dev/null 2>&1 || true
 fi
 
 /sbin/mount_virtiofs "$SHARE_TAG" "$MNT"
@@ -1211,13 +1267,38 @@ echo "--- guest virtiofs mount diagnostics ---"
 /usr/bin/stat "$MNT" || true
 /usr/bin/stat "$MNT/host-to-guest.txt" || true
 echo "--- end mount diagnostics ---"
+exit 0
+GUEST_MOUNT
+            ) || vfs_ok=0
+            printf '%s\n' "$mount_out" >> "$guest_vfs_log"
+
+            run_vfs_probe_attempt() {
+                local attempt=$1
+                probe_done=0
+                probe_rc=""
+                tcc_clicks=0
+                attempt_out=""
+
+                local launch_out
+                launch_out=$(gssh /bin/sh -s -- "$PROBE_LABEL" "$GUEST_UID" "$probe_cfg_b64" "$direct_plist_b64" "$attempt" <<'GUEST_LAUNCH' 2>&1
+set +e
+LABEL="$1"
+UID_NUM="$2"
+CFG_B64="$3"
+PLIST_B64="$4"
+ATTEMPT="$5"
+DOMAIN="gui/$UID_NUM"
+
+/bin/launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+/usr/bin/pkill -9 -f 'TrackBVFSProbe' >/dev/null 2>&1 || true
+/bin/rm -f /tmp/trackb-vfs-probe.cfg /tmp/trackb-vfs-probe.out /tmp/trackb-vfs-probe.rc /tmp/trackb-vfs-probe.rc.tmp /tmp/trackb-vfs-probe.launch.log /tmp/com.corona.trackb-vfs-probe.plist
 
 printf '%s' "$CFG_B64" | /usr/bin/base64 -D > /tmp/trackb-vfs-probe.cfg
 /bin/chmod 644 /tmp/trackb-vfs-probe.cfg
 printf '%s' "$PLIST_B64" | /usr/bin/base64 -D > /tmp/com.corona.trackb-vfs-probe.plist
 /bin/chmod 644 /tmp/com.corona.trackb-vfs-probe.plist
 
-echo "--- bootstrapping Aqua LaunchAgent $DOMAIN/$LABEL (TrackBVFSProbe.app) ---"
+echo "--- bootstrapping Aqua LaunchAgent $DOMAIN/$LABEL (TrackBVFSProbe.app, attempt $ATTEMPT) ---"
 /bin/launchctl bootstrap "$DOMAIN" /tmp/com.corona.trackb-vfs-probe.plist 2>&1
 brc=$?
 if [ "$brc" -ne 0 ]; then
@@ -1225,17 +1306,13 @@ if [ "$brc" -ne 0 ]; then
     exit "$brc"
 fi
 exit 0
-GUEST_MOUNT_LAUNCH
-            ) || vfs_ok=0
-            printf '%s\n' "$mount_launch_out" >> "$guest_vfs_log"
+GUEST_LAUNCH
+                ) || { printf '%s\n' "$launch_out" >> "$guest_vfs_log"; return 1; }
+                printf '%s\n' "$launch_out" >> "$guest_vfs_log"
 
-            # 3. Host-bounded poll loop (max 25s): waits for atomic PROBE_RC and
-            #    handles the one-time Network Volumes TCC dialog via QMP using
-            #    CoreGraphics window bounds from TrackBVFSProbe --windows.
-            probe_done=0
-            probe_rc=""
-            tcc_clicks=0
-            if [ "$vfs_ok" = 1 ]; then
+                # Host-bounded poll loop (max 25s): waits for atomic PROBE_RC and
+                # handles the one-time Network Volumes TCC dialog via QMP using
+                # CoreGraphics window bounds from TrackBVFSProbe --windows.
                 for step in $(seq 1 50); do
                     state=$(gssh 'if [ -f /tmp/trackb-vfs-probe.rc ]; then echo "DONE $(/bin/cat /tmp/trackb-vfs-probe.rc)"; elif [ -f /tmp/trackb-vfs-probe.out ]; then echo "RUNNING"; else echo "PENDING"; fi' 2>/dev/null | tail -n 1 || echo "PENDING")
                     case "$state" in
@@ -1252,16 +1329,16 @@ GUEST_MOUNT_LAUNCH
                                 if [ -n "$win_info" ]; then
                                     tcc_clicks=$((tcc_clicks + 1))
                                     read -r sw sh wx wy ww wh owner <<< "$win_info"
-                                    tcc_ppm="$OUT/tcc-prompt-${tcc_clicks}.ppm"
+                                    tcc_ppm="$OUT/tcc-prompt-a${attempt}-${tcc_clicks}.ppm"
                                     qmp_cmd "$QMP_SOCK" screendump "{\"filename\":\"$tcc_ppm\"}" >/dev/null 2>&1 || true
                                     sleep 0.3
                                     if [ -s "$tcc_ppm" ]; then
                                         btn=$(find_tcc_allow_button "$tcc_ppm" "$sw" "$sh" "$wx" "$wy" "$ww" "$wh" 2>/dev/null || true)
                                         if [ -n "$btn" ]; then
                                             read -r cx cy mode <<< "$btn"
-                                            say "detected macOS TCC prompt ($owner ${ww}x${wh}+${wx}+${wy} on ${sw}x${sh}); clicking Allow at ${cx},${cy} (${mode})"
-                                            printf 'TCC_PROMPT_CLICK=%d owner=%s bounds=%sx%s+%s+%s screen=%sx%s click=%s,%s mode=%s\n' \
-                                                "$tcc_clicks" "$owner" "$ww" "$wh" "$wx" "$wy" "$sw" "$sh" "$cx" "$cy" "$mode" >> "$guest_vfs_log"
+                                            say "detected macOS TCC prompt (attempt $attempt, $owner ${ww}x${wh}+${wx}+${wy} on ${sw}x${sh}); clicking Allow at ${cx},${cy} (${mode})"
+                                            printf 'TCC_PROMPT_CLICK=%d attempt=%d owner=%s bounds=%sx%s+%s+%s screen=%sx%s click=%s,%s mode=%s\n' \
+                                                "$tcc_clicks" "$attempt" "$owner" "$ww" "$wh" "$wx" "$wy" "$sw" "$sh" "$cx" "$cy" "$mode" >> "$guest_vfs_log"
                                             python3 -I "$VMIN_PY" "$QMP_SOCK" click "$cx" "$cy" >/dev/null 2>&1 || true
                                             sleep 1.5
                                             continue
@@ -1273,15 +1350,12 @@ GUEST_MOUNT_LAUNCH
                     esac
                     sleep 0.5
                 done
-            fi
 
-            # 4. Always collect probe output, stop probe, unmount share, and clean temp files
-            collect_out=$(gssh /bin/sh -s -- "$GUEST_MNT" "$PROBE_LABEL" "$GUEST_UID" "$probe_done" <<'GUEST_COLLECT_CLEANUP' 2>&1
+                attempt_out=$(gssh /bin/sh -s -- "$PROBE_LABEL" "$GUEST_UID" "$probe_done" <<'GUEST_COLLECT_ATTEMPT' 2>&1
 set +e
-MNT="$1"
-LABEL="$2"
-UID_NUM="$3"
-PROBE_DONE="$4"
+LABEL="$1"
+UID_NUM="$2"
+PROBE_DONE="$3"
 DOMAIN="gui/$UID_NUM"
 
 if [ -f /tmp/trackb-vfs-probe.out ]; then
@@ -1297,37 +1371,86 @@ if [ "$PROBE_DONE" != 1 ]; then
     echo "PROBE_TIMEOUT=1"
     /bin/launchctl print "$DOMAIN/$LABEL" 2>&1 | /usr/bin/head -n 30 || true
 fi
+/bin/launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+/usr/bin/pkill -9 -f 'TrackBVFSProbe' >/dev/null 2>&1 || true
+GUEST_COLLECT_ATTEMPT
+                )
+                printf '%s\n' "$attempt_out" >> "$guest_vfs_log"
+                return 0
+            }
+
+            probe_done=0
+            probe_rc=""
+            tcc_clicks=0
+            attempt_out=""
+            if [ "$vfs_ok" = 1 ]; then
+                run_vfs_probe_attempt 1 || vfs_ok=0
+                if [ "$vfs_ok" = 1 ] && [ "$probe_done" = 1 ] && [ "${probe_rc:-1}" != "0" ] && [ "$tcc_clicks" -eq 0 ] \
+                    && printf '%s\n' "$attempt_out" | grep -q 'Operation not permitted'; then
+                    say "Check (a) attempt 1 hit immediate EPERM without TCC prompt; resetting stale SystemPolicyNetworkVolumes entry via tccutil and retrying"
+                    reset_out=$(gssh "/usr/bin/tccutil reset SystemPolicyNetworkVolumes '$PROBE_BUNDLE_ID'" 2>&1 || true)
+                    printf 'TCCUTIL_RESET=%s\n' "$reset_out" >> "$guest_vfs_log"
+                    sleep 1
+                    run_vfs_probe_attempt 2 || vfs_ok=0
+                fi
+            fi
+
+            # 4. Always unmount share (with retries + diskutil fallback) and clean temp files
+            umount_out=$(gssh /bin/sh -s -- "$GUEST_MNT" "$PROBE_LABEL" "$GUEST_UID" <<'GUEST_UMOUNT_CLEANUP' 2>&1
+set +e
+MNT="$1"
+LABEL="$2"
+UID_NUM="$3"
+DOMAIN="gui/$UID_NUM"
 
 /bin/launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
 /usr/bin/pkill -9 -f 'TrackBVFSProbe' >/dev/null 2>&1 || true
 /bin/sleep 0.5
+
 if /sbin/mount | /usr/bin/grep -q "$MNT"; then
-    /sbin/umount "$MNT" >/dev/null 2>&1 || /sbin/umount -f "$MNT" >/dev/null 2>&1
-    urc=$?
-    [ "$urc" -eq 0 ] || echo "UMOUNT_RC=$urc"
+    umount_ok=0
+    last_err=""
+    for _ in 1 2 3 4 5; do
+        last_err=$(/sbin/umount "$MNT" 2>&1)
+        if [ $? -eq 0 ] || ! /sbin/mount | /usr/bin/grep -q "$MNT"; then
+            umount_ok=1
+            break
+        fi
+        /bin/sleep 0.5
+    done
+    if [ "$umount_ok" != 1 ]; then
+        du_out=$(/usr/sbin/diskutil unmount force "$MNT" 2>&1)
+        if [ $? -eq 0 ] || ! /sbin/mount | /usr/bin/grep -q "$MNT"; then
+            echo "UMOUNT_VIA_DISKUTIL=ok ($du_out)"
+            umount_ok=1
+        else
+            echo "UMOUNT_RC=1 umount_err='$last_err' diskutil_err='$du_out'"
+            /usr/sbin/lsof 2>/dev/null | /usr/bin/grep -F "$MNT" | /usr/bin/head -n 20 || true
+        fi
+    fi
 fi
 /bin/rm -f /tmp/trackb-vfs-probe.cfg /tmp/trackb-vfs-probe.out /tmp/trackb-vfs-probe.rc /tmp/trackb-vfs-probe.rc.tmp /tmp/trackb-vfs-probe.launch.log /tmp/com.corona.trackb-vfs-probe.plist
-GUEST_COLLECT_CLEANUP
+GUEST_UMOUNT_CLEANUP
             )
-            printf '%s\n' "$collect_out" >> "$guest_vfs_log"
+            [ -n "$umount_out" ] && printf '%s\n' "$umount_out" >> "$guest_vfs_log"
 
             if [ "$probe_done" != 1 ] || [ "${probe_rc:-1}" != "0" ]; then
                 printf 'PROBE_RC=%s\n' "${probe_rc:-timeout}" >> "$guest_vfs_log"
                 vfs_ok=0
                 # Failure-only diagnostics AFTER probe exit & unmount: capture
                 # window list via vfsprobe --windows and run /usr/bin/log show
-                # under a pure POSIX /bin/sh 12s timeout (guest has no CLT python3).
+                # under a pure POSIX /bin/sh 12s timeout (guest has no CLT python3),
+                # filtered to probe/NetworkVolumes/virtiofs context lines.
                 if [ "$probe_done" != 1 ]; then
                     qmp_cmd "$QMP_SOCK" screendump "{\"filename\":\"$OUT/tcc-timeout.ppm\"}" >/dev/null 2>&1 || true
                     win_dump=$(gssh "\"$GUEST_APP/Contents/MacOS/TrackBVFSProbe\" --windows" 2>&1 || true)
                     printf -- '--- on-screen windows at timeout ---\n%s\n' "$win_dump" >> "$guest_vfs_log"
                 fi
-                fail_logs=$(gssh /bin/sh <<'GUEST_FAIL_LOGS' 2>&1 || true
+                raw_fail_logs=$(gssh /bin/sh <<'GUEST_FAIL_LOGS' 2>&1 || true
 set +e
 TMP_LOG="/tmp/trackb-vfs-fail.log"
 /bin/rm -f "$TMP_LOG"
-echo "--- bounded failure unified log (last 45s, timeout 12s) ---"
-/usr/bin/log show --last 45s --style compact --predicate 'subsystem == "com.apple.TCC" OR eventMessage CONTAINS[c] "virtiofs" OR eventMessage CONTAINS[c] "trackb-vfs" OR eventMessage CONTAINS[c] "TrackBVFSProbe"' > "$TMP_LOG" 2>&1 &
+/usr/bin/log show --last 60s --style compact --predicate 'subsystem == "com.apple.TCC" OR subsystem == "com.apple.sandbox.reporting" OR eventMessage CONTAINS[c] "virtiofs" OR eventMessage CONTAINS[c] "trackb-vfs" OR eventMessage CONTAINS[c] "TrackBVFSProbe"' > "$TMP_LOG" 2>&1 &
 lpid=$!
 waited=0
 while /bin/kill -0 "$lpid" 2>/dev/null && [ "$waited" -lt 24 ]; do
@@ -1341,11 +1464,14 @@ if /bin/kill -0 "$lpid" 2>/dev/null; then
     echo "UNIFIED_LOG_TIMEOUT=12s"
 fi
 wait "$lpid" 2>/dev/null || true
-[ -f "$TMP_LOG" ] && /usr/bin/tail -n 60 "$TMP_LOG"
+[ -f "$TMP_LOG" ] && /bin/cat "$TMP_LOG"
 /bin/rm -f "$TMP_LOG"
 GUEST_FAIL_LOGS
                 )
-                printf '%s\n' "$fail_logs" >> "$guest_vfs_log"
+                {
+                    echo "--- bounded failure unified log (last 60s, timeout 12s, filtered to probe/NetworkVolumes/virtiofs) ---"
+                    printf '%s\n' "$raw_fail_logs" | filter_vfs_failure_logs
+                } >> "$guest_vfs_log"
             else
                 printf 'PROBE_RC=0\n' >> "$guest_vfs_log"
             fi
