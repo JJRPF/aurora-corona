@@ -67,21 +67,125 @@ static struct cw_rect clip(struct fw *w, int x, int y, int bw, int bh) {
 	int x1 = x + bw, y1 = y + bh; if (x < 0) x = 0; if (y < 0) y = 0; if (x1 > w->w) x1 = w->w; if (y1 > w->h) y1 = w->h;
 	return (struct cw_rect){ x, y, x1 > x ? x1 - x : 0, y1 > y ? y1 - y : 0 };
 }
+static int g_scale = 1;
 static void send_add(struct fw *w, int px, int py) {
 	const char *app = "corona.fake"; char title[64]; snprintf(title, sizeof title, w->kind == CW_KIND_POPUP ? "popup" : (w->id == 1 ? "Fake window one" : "Fake window two (min 400x300)"));
-	struct cw_win_add a = { w->id, w->kind, w->parent, w->w, w->h, 1000, w->minw, w->minh, 0, 0, px, py, (uint16_t)strlen(app), (uint16_t)strlen(title) };
+	struct cw_win_add a = { w->id, w->kind, w->parent, w->w, w->h, (uint32_t)(g_scale * 1000), w->minw, w->minh, 0, 0, px, py, (uint16_t)strlen(app), (uint16_t)strlen(title) };
 	char x[256]; memcpy(x, app, a.applen); memcpy(x + a.applen, title, a.titlelen); sendm(CW_WIN_ADD, &a, sizeof a, x, a.applen + a.titlelen);
+}
+static void send_nc_rect(struct fw *w, int x, int y, int dw, int dh) {
+	int rw = w->w * g_scale, rh = w->h * g_scale;
+	if (x + rw > dw) rw = dw - x;
+	if (y + rh > dh) rh = dh - y;
+	if (rw < 1) rw = 1;
+	if (rh < 1) rh = 1;
+	struct cw_nc_rect r = { w->id, x, y, rw, rh, 1, dw, dh };
+	sendm(CW_NC_RECT, &r, sizeof r, NULL, 0);
 }
 static void send_title(struct fw *w, const char *t) {
 	struct cw_win_title m = { w->id, (uint16_t)strlen(t), 0 }; sendm(CW_WIN_TITLE, &m, sizeof m, t, m.titlelen);
 }
+
+/* Optional made-up menu tree for testing GH-14 host menus (menus=host | menus=old). */
+static int spell_ticked = 1;
+struct mbuild { struct cw_menu_item it[CW_MENU_MAX_ITEMS]; uint32_t n; char str[CW_MENU_MAX_STR]; uint32_t sl; };
+static int mb_add(struct mbuild *mb, int32_t parent, uint32_t ax_idx, uint32_t flags, const char *title, const char *key) {
+	if (mb->n >= CW_MENU_MAX_ITEMS) return -1;
+	size_t tl = title ? strlen(title) : 0, kl = key ? strlen(key) : 0;
+	if (mb->sl + tl + kl > CW_MENU_MAX_STR) return -1;
+	int idx = (int)mb->n++;
+	mb->it[idx] = (struct cw_menu_item){ parent, ax_idx, flags, (uint16_t)mb->sl, (uint16_t)tl, (uint16_t)(mb->sl + tl), (uint16_t)kl };
+	if (tl) { memcpy(mb->str + mb->sl, title, tl); mb->sl += (uint32_t)tl; }
+	if (kl) { memcpy(mb->str + mb->sl, key, kl); mb->sl += (uint32_t)kl; }
+	return idx;
+}
+static void build_fake_menu(uint32_t menu_idx, struct mbuild *mb) {
+	memset(mb, 0, sizeof *mb);
+	if (menu_idx == 1) {
+		mb_add(mb, -1, 0, CW_MI_ENABLED, "About FakeApp", "");
+		mb_add(mb, -1, 1, CW_MI_SEP, "", "");
+		mb_add(mb, -1, 2, CW_MI_ENABLED, "Settings\xe2\x80\xa6", "\xe2\x8c\x98" ",");
+		mb_add(mb, -1, 3, 0, "Disabled Item", "\xe2\x87\xa7\xe2\x8c\x98" "D");
+		mb_add(mb, -1, 4, CW_MI_SEP, "", "");
+		mb_add(mb, -1, 5, CW_MI_ENABLED, "Quit FakeApp", "\xe2\x8c\x98" "Q");
+	} else if (menu_idx == 2) {
+		mb_add(mb, -1, 0, CW_MI_ENABLED, "New Window", "\xe2\x8c\x98" "N");
+		mb_add(mb, -1, 1, CW_MI_ENABLED, "New Tab", "\xe2\x8c\x98" "T");
+		int r = mb_add(mb, -1, 2, CW_MI_ENABLED | CW_MI_SUBMENU, "Open Recent", "");
+		mb_add(mb, r, 0, CW_MI_ENABLED, "README.md", "");
+		mb_add(mb, r, 1, CW_MI_ENABLED | CW_MI_TICKED, "DESIGN.md", "");
+		int r2 = mb_add(mb, r, 2, CW_MI_ENABLED | CW_MI_SUBMENU, "More Files", "");
+		mb_add(mb, r2, 0, CW_MI_ENABLED, "deep-file-1.c", "");
+		mb_add(mb, r2, 1, CW_MI_ENABLED, "deep-file-2.c", "");
+		mb_add(mb, r, 3, CW_MI_SEP, "", "");
+		mb_add(mb, r, 4, 0, "Clear Menu", "");
+		mb_add(mb, -1, 3, CW_MI_SEP, "", "");
+		mb_add(mb, -1, 4, CW_MI_ENABLED, "Save", "\xe2\x8c\x98" "S");
+		mb_add(mb, -1, 5, CW_MI_ENABLED, "Export <b>Markup</b> & Test", "\xe2\x87\xa7\xe2\x8c\x98" "E");
+		mb_add(mb, -1, 6, 0, "Locked Action", "");
+	} else if (menu_idx == 3) {
+		mb_add(mb, -1, 0, 0, "Undo", "\xe2\x8c\x98" "Z");
+		mb_add(mb, -1, 1, CW_MI_ENABLED, "Cut", "\xe2\x8c\x98" "X");
+		mb_add(mb, -1, 2, CW_MI_ENABLED, "Copy", "\xe2\x8c\x98" "C");
+		mb_add(mb, -1, 3, CW_MI_ENABLED, "Paste", "\xe2\x8c\x98" "V");
+		mb_add(mb, -1, 4, CW_MI_SEP, "", "");
+		mb_add(mb, -1, 5, CW_MI_ENABLED | (spell_ticked ? CW_MI_TICKED : 0), "Spell Check", "");
+		mb_add(mb, -1, 6, CW_MI_ENABLED | CW_MI_MIXED, "Smart Quotes", "");
+	} else if (menu_idx == 4) {
+		mb_add(mb, -1, 0, CW_MI_ENABLED | CW_MI_TICKED, "Show Toolbar", "\xe2\x8c\xa5\xe2\x8c\x98" "T");
+		mb_add(mb, -1, 1, CW_MI_ENABLED, "Show Sidebar", "\xe2\x87\xa7\xe2\x8c\x98" "L");
+		int z = mb_add(mb, -1, 2, CW_MI_ENABLED | CW_MI_SUBMENU, "Zoom", "");
+		mb_add(mb, z, 0, CW_MI_ENABLED, "Zoom In", "\xe2\x8c\x98" "+");
+		mb_add(mb, z, 1, CW_MI_ENABLED, "Zoom Out", "\xe2\x8c\x98" "-");
+		mb_add(mb, z, 2, CW_MI_ENABLED, "Actual Size", "\xe2\x8c\x98" "0");
+	} else if (menu_idx == 5) {
+		uint32_t ax = 0;
+		for (int k = 1; k <= 55; k++) {
+			char lb[48]; snprintf(lb, sizeof lb, "Tall Item %02d", k);
+			mb_add(mb, -1, ax++, CW_MI_ENABLED | (k == 25 ? CW_MI_TICKED : 0), lb, k == 1 ? "\xe2\x8c\x98" "1" : k == 55 ? "\xe2\x8c\x98" "9" : "");
+			if (k % 10 == 0 && k < 55) mb_add(mb, -1, ax++, CW_MI_SEP, "", "");
+		}
+	}
+}
+static void send_fake_menu_tree(uint32_t id, uint32_t idx, uint32_t seq) {
+	struct mbuild mb; build_fake_menu(idx, &mb);
+	struct cw_menu_tree hdr = { id, idx, seq, mb.n == 0 ? CW_MT_FALLBACK : 0, mb.n, mb.sl };
+	size_t ib = (size_t)mb.n * sizeof(struct cw_menu_item), tot = sizeof hdr + ib + mb.sl;
+	struct cw_hdr h = { (uint32_t)tot, CW_MENU_TREE };
+	writeall(&h, sizeof h); writeall(&hdr, sizeof hdr);
+	if (ib) writeall(mb.it, ib);
+	if (mb.sl) writeall(mb.str, mb.sl);
+	fprintf(stderr, "fake-guest: sent menu tree id=%u idx=%u seq=%u count=%u flags=0x%x\n", id, idx, seq, mb.n, hdr.flags);
+}
+static void handle_fake_menu_act(const uint8_t *b, size_t n) {
+	struct cw_menu_act act; if (n < sizeof act) return; memcpy(&act, b, sizeof act);
+	if (act.depth < 1 || act.depth > CW_MENU_MAX_DEPTH || n < sizeof act + act.title_len) return;
+	struct mbuild mb; build_fake_menu(act.menu_index, &mb);
+	int cur = -1;
+	for (uint32_t d = 0; d < act.depth; d++) {
+		int found = -1;
+		for (uint32_t i = 0; i < mb.n; i++) if (mb.it[i].parent == cur && mb.it[i].ax_index == act.path[d]) { found = (int)i; break; }
+		if (found < 0) { fprintf(stderr, "fake-guest: menu act path not found\n"); return; }
+		cur = found;
+	}
+	int match = (mb.it[cur].title_len == act.title_len && !memcmp(mb.str + mb.it[cur].title_off, b + sizeof act, act.title_len));
+	char tbuf[128]; size_t tl = act.title_len < sizeof tbuf - 1 ? act.title_len : sizeof tbuf - 1;
+	memcpy(tbuf, b + sizeof act, tl); tbuf[tl] = 0;
+	fprintf(stderr, "fake-guest: menu act id=%u menu=%u depth=%u \"%s\" match=%d\n", act.id, act.menu_index, act.depth, tbuf, match);
+	if (match && act.menu_index == 3 && !strcmp(tbuf, "Spell Check")) spell_ticked = !spell_ticked;
+}
 int main(int argc, char **argv) {
-	int port = 7077, n = 2, fps = 60, W = 640, H = 400; double secs = 10; int die = 0;
+	int port = 7077, n = 2, fps = 60, W = 640, H = 400, menu_mode = 0; double secs = 10; int die = 0;
+	int nc_mode = 0, nc_x = 0, nc_y = 0, disp_w = 3024, disp_h = 1964;
 	for (int i = 1; i < argc; i++) {
 		if (!strchr(argv[i], '=')) { if (i == 1) port = atoi(argv[i]); else if (i == 2) secs = atof(argv[i]); else if (i == 3) n = atoi(argv[i]); continue; }
 		if (!strncmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5); else if (!strncmp(argv[i], "secs=", 5)) secs = atof(argv[i] + 5);
 		else if (!strncmp(argv[i], "n=", 2)) n = atoi(argv[i] + 2); else if (!strncmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4);
-		else if (!strcmp(argv[i], "mode=die")) die = 1; else if (!strncmp(argv[i], "clockoff=", 9)) clock_off = (int64_t)(atof(argv[i] + 9) * 1e9); else if (!strncmp(argv[i], "size=", 5)) sscanf(argv[i] + 5, "%dx%d", &W, &H);
+		else if (!strcmp(argv[i], "mode=die")) die = 1; else if (!strcmp(argv[i], "menus=host")) menu_mode = 1; else if (!strcmp(argv[i], "menus=old")) menu_mode = 2;
+		else if (!strncmp(argv[i], "clockoff=", 9)) clock_off = (int64_t)(atof(argv[i] + 9) * 1e9); else if (!strncmp(argv[i], "size=", 5)) sscanf(argv[i] + 5, "%dx%d", &W, &H);
+		else if (!strncmp(argv[i], "scale=", 6)) { g_scale = atoi(argv[i] + 6); if (g_scale < 1) g_scale = 1; }
+		else if (!strncmp(argv[i], "ncrect=", 7)) { if (sscanf(argv[i] + 7, "%d,%d", &nc_x, &nc_y) == 2) nc_mode = 1; }
+		else if (!strncmp(argv[i], "disp=", 5)) sscanf(argv[i] + 5, "%dx%d", &disp_w, &disp_h);
 	}
 	if (n < 1 || n > 6) n = 2;
 	if (fps < 1) fps = 60;
@@ -89,11 +193,18 @@ int main(int argc, char **argv) {
 	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
 	if (connect(fd, (void *)&sa, sizeof sa) < 0) { perror("fake-guest: connect"); return 1; }
 	struct cw_hello hello = { CW_VERSION, "fake" }; sendm(CW_HELLO, &hello, sizeof hello, NULL, 0);
+	if (menu_mode == 1) { struct cw_caps caps = { CW_CAP_MENU_TREE }; sendm(CW_CAPS, &caps, sizeof caps, NULL, 0); }
 	struct fw ws[10]; memset(ws, 0, sizeof ws); int nw = n;     /* index n is the popup slot */
 	for (int i = 0; i < n; i++) {
 		ws[i] = (struct fw){ .id = (uint32_t)i + 1, .w = W, .h = H, .live = 1, .sqx = -100, .sqy = -100 }; if (i == 1) { ws[i].minw = 400; ws[i].minh = 300; }
 		background(&ws[i]); send_add(&ws[i], 0, 0);
 		struct cw_rect all = { 0, 0, ws[i].w, ws[i].h }; send_frame(&ws[i], &all, 1);
+		if (nc_mode) send_nc_rect(&ws[i], nc_x, nc_y, disp_w, disp_h);
+		if (menu_mode > 0) {
+			const char *ms = "FakeApp\nFile\nEdit\nView\nTall\nEmpty\n";
+			struct cw_menus mm = { ws[i].id, 6, (uint32_t)strlen(ms) };
+			sendm(CW_MENUS, &mm, sizeof mm, ms, mm.len);
+		}
 	}
 	struct fw *pop = &ws[n]; double t0 = now(), last = 0, last_title = 0; int removed = 0, focus_sent = 0, ticks = 0; uint8_t rb[1 << 16]; size_t rl = 0;
 	for (;;) {
@@ -125,14 +236,27 @@ int main(int argc, char **argv) {
 						w->input_ns = m.ts_ns; if (m.type == CW_PTR_MOTION) { send_frame(w, rs, 2); }
 					} else if (m.type == CW_PTR_BUTTON && m.state == 1) {
 						fprintf(stderr, "fake-guest: click id=%u at %d,%d button %u\n", m.id, w->sqx + 8, w->sqy + 8, m.button);
-						if (w->id == 1 && !pop->live) {
+						if (w->id == 1 && !pop->live && menu_mode == 0) {
 							*pop = (struct fw){ .id = 10, .kind = CW_KIND_POPUP, .parent = 1, .w = 160, .h = 120, .live = 1, .born = t }; background(pop);
 							send_add(pop, w->sqx + 8, w->sqy + 8); struct cw_rect all = { 0, 0, 160, 120 }; send_frame(pop, &all, 1); nw = n + 1;
 						}
 					} else if (m.type == CW_PTR_AXIS) fprintf(stderr, "fake-guest: scroll id=%u %d,%d\n", m.id, m.dx256, m.dy256);
 				}
+			} else if (h.type == CW_MENU_GET && h.len >= sizeof(struct cw_menu_get)) {
+				struct cw_menu_get mg; memcpy(&mg, b, sizeof mg);
+				send_fake_menu_tree(mg.id, mg.index, mg.seq);
+			} else if (h.type == CW_MENU_ACT) {
+				handle_fake_menu_act(b, h.len);
+			} else if (h.type == CW_MENU && h.len >= sizeof(struct cw_menu)) {
+				struct cw_menu mm; memcpy(&mm, b, sizeof mm);
+				fprintf(stderr, "fake-guest: fallback CW_MENU id=%u index=%u\n", mm.id, mm.index);
+				if (!pop->live) {
+					*pop = (struct fw){ .id = 10, .kind = CW_KIND_POPUP, .parent = mm.id, .w = 180, .h = 120, .live = 1, .born = t }; background(pop);
+					send_add(pop, 20, 30); struct cw_rect all = { 0, 0, 180, 120 }; send_frame(pop, &all, 1); nw = n + 1;
+				}
 			} else if (h.type == CW_KEY && h.len >= sizeof(struct cw_key)) {
 				struct cw_key k; memcpy(&k, b, sizeof k); fprintf(stderr, "fake-guest: key id=%u code=%u %s mods=%u\n", k.id, k.code, k.state ? "down" : "up", k.mods);
+				if (k.code == 1 && k.state && pop->live) { pop->live = 0; struct cw_win_remove r = { pop->id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); fprintf(stderr, "fake-guest: popup closed on Esc\n"); }
 				for (int i = 0; i < n; i++) if (ws[i].live && ws[i].id == k.id && k.state) {
 					struct fw *w = &ws[i]; box(w, 20 + 18 * (w->keys++ % 20), 20, 16, 16, (uint8_t)(k.code * 7), (uint8_t)(k.code * 13), 255);
 					struct cw_rect r = clip(w, 20 + 18 * ((w->keys - 1) % 20), 20, 16, 16); w->input_ns = k.ts_ns; send_frame(w, &r, 1);
@@ -143,10 +267,12 @@ int main(int argc, char **argv) {
 		for (int i = 0; i < n; i++) if (ws[i].live && ws[i].want_w && now() >= ws[i].apply_at) {   /* the app "redraws" a little later */
 			struct fw *w = &ws[i]; int nw2 = w->want_w < w->minw ? w->minw : w->want_w, nh = w->want_h < w->minh ? w->minh : w->want_h;
 			w->w = nw2; w->h = nh; w->want_w = w->want_h = 0; background(w); w->barx = 0; w->sqx = w->sqy = -100;
-			struct cw_win_geom g = { w->id, nw2, nh, 1000 }; sendm(CW_WIN_GEOM, &g, sizeof g, NULL, 0);
-			struct cw_rect all = { 0, 0, nw2, nh }; send_frame(w, &all, 1); fprintf(stderr, "fake-guest: id=%u now %dx%d\n", w->id, nw2, nh);
+			struct cw_win_geom g = { w->id, nw2, nh, (uint32_t)(g_scale * 1000) }; sendm(CW_WIN_GEOM, &g, sizeof g, NULL, 0);
+			if (nc_mode) send_nc_rect(w, nc_x, nc_y, disp_w, disp_h);
+			else { struct cw_rect all = { 0, 0, nw2, nh }; send_frame(w, &all, 1); }
+			fprintf(stderr, "fake-guest: id=%u now %dx%d\n", w->id, nw2, nh);
 		}
-		if (t - last >= 1.0 / fps) {
+		if (!nc_mode && t - last >= 1.0 / fps) {
 			last = t;
 			for (int i = 0; i < n; i++) if (ws[i].live) {
 				struct fw *w = &ws[i]; int by = w->h / 2 - 10; struct cw_rect old = clip(w, w->barx, by, 40, 20); restore(w, w->barx, by, 40, 20);
@@ -163,7 +289,7 @@ int main(int argc, char **argv) {
 			writeall(&h, sizeof h); writeall(&f, sizeof f); writeall(&all, sizeof all); writeall(w->px, (size_t)w->w * w->h * 2);
 			fprintf(stderr, "fake-guest: dying mid-frame now\n"); _exit(0);
 		}
-		if (!removed && n > 1 && t > secs / 2 && ws[n - 1].live) { removed = 1; ws[n - 1].live = 0; struct cw_win_remove r = { ws[n - 1].id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); fprintf(stderr, "fake-guest: removed id=%u\n", r.id); }
+		if (!removed && menu_mode == 0 && n > 1 && t > secs / 2 && ws[n - 1].live) { removed = 1; ws[n - 1].live = 0; struct cw_win_remove r = { ws[n - 1].id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); fprintf(stderr, "fake-guest: removed id=%u\n", r.id); }
 	}
 	(void)nw; for (int i = 0; i < n; i++) if (ws[i].live) { struct cw_win_remove r = { ws[i].id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); }
 	return 0;

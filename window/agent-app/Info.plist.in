@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later -->
+<!--
+  CoronaAgent.app Info.plist template.
+  Template placeholders (@CORONA_*@) may be substituted at bundle assembly time;
+  the file is valid XML and plist as checked in.
+  Contains no proprietary Apple code.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>CoronaAgent</string>
+	<key>CFBundleExecutable</key>
+	<string>CoronaAgent</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.aurora-silicon.corona.agent</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>CoronaAgent</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@CORONA_SHORT_VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@CORONA_BUILD_VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>CoronaAgent forwards URLs and file open requests between macOS apps and the Aurora Linux host.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>CoronaAgent reads window geometry and fallback frames to present macOS windows on the Aurora Linux desktop.</string>
+	<key>CoronaHandoffConfig</key>
+	<dict>
+		<key>DefaultHost</key>
+		<string>127.0.0.1</string>
+		<key>DefaultPort</key>
+		<integer>7077</integer>
+		<key>LinuxAppsMountPath</key>
+		<string>/Volumes/CoronaLinuxApps</string>
+		<key>SharedFilesMountPath</key>
+		<string>/Volumes/CoronaHost</string>
+		<key>EnableDocumentHandoff</key>
+		<true/>
+		<key>EnableRichClipboard</key>
+		<true/>
+	</dict>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>org.aurora-silicon.corona.url.web</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>http</string>
+				<string>https</string>
+			</array>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>org.aurora-silicon.corona.url.mailto</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>mailto</string>
+			</array>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+	</array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Corona Linux Handoff Document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.item</string>
+				<string>public.data</string>
+				<string>public.content</string>
+				<string>public.plain-text</string>
+				<string>com.adobe.pdf</string>
+				<string>public.image</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

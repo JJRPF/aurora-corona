@@ -5,8 +5,9 @@
  * since the previous capture). Own declarations only; every framework call is found with dlsym.
  * usage: winstream OWNER|#ID... [fps=5] [host=10.0.2.2] [port=7077] [secs=60]
  * Needs the Screen Recording permission for other apps' windows (the program asks once). */
-typedef unsigned long size_t; typedef long ssize_t; typedef long CFIndex; typedef const void *CFTypeRef; typedef unsigned char Boolean;
+typedef long ssize_t; typedef long CFIndex; typedef const void *CFTypeRef; typedef unsigned char Boolean;
 #include "../proto.h"
+#include "relayout_pack.h"
 extern int printf(const char *, ...); extern int strcmp(const char *, const char *); extern size_t strlen(const char *);
 extern void *memcpy(void *, const void *, size_t); extern int memcmp(const void *, const void *, size_t); extern void *memset(void *, int, size_t); extern char *strncpy(char *, const char *, size_t); extern int fflush(void *);
 #define printf(...) (printf(__VA_ARGS__), fflush(0))
@@ -37,6 +38,16 @@ static unsigned (*CGImageGetBitmapInfo)(CFTypeRef); static CFTypeRef (*CGImageGe
 static const unsigned char *(*CFDataGetBytePtr)(CFTypeRef); static CFIndex (*CFDataGetLength)(CFTypeRef);
 static unsigned char (*CGPreflightScreenCaptureAccess)(void), (*CGRequestScreenCaptureAccess)(void);
 #define LOAD(h, n) (*(void **)&n = dlsym(h, #n))
+static CFTypeRef cfstr_once(CFTypeRef *slot, const char *s) {
+	CFTypeRef v = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+	if (v) return v;
+	CFTypeRef n = CFStringCreateWithCString(0, s, 0x08000100);
+	if (!n) return 0;
+	CFTypeRef exp = 0;
+	if (!__atomic_compare_exchange_n(slot, &exp, n, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { CFRelease(n); return exp; }
+	return n;
+}
+static CFTypeRef cs_X, cs_Y, cs_W, cs_H, cs_Role, cs_Subrole, cs_Windows, cs_Pos, cs_Size, cs_Frontmost, cs_Raise, cs_FullScreen, cs_Parent, cs_MenuBar, cs_Children, cs_Press, cs_CloseBtn, cs_Title, cs_Desc, cs_Utf8;
 static CFTypeRef key(const char *name) { CFTypeRef *p = dlsym(cg, name); return p ? *p : 0; }
 static int num(CFTypeRef d, CFTypeRef k, double *out) { CFTypeRef v = CFDictionaryGetValue(d, k); return v ? CFNumberGetValue(v, 6, out) : 0; }
 static void str(CFTypeRef d, CFTypeRef k, char *out, int n) { out[0] = 0; CFTypeRef v = CFDictionaryGetValue(d, k); if (v) CFStringGetCString(v, out, n, 0x08000100); }
@@ -64,14 +75,14 @@ static int find_min = 100;      /* smallest window (points) that counts for an a
 static int find_window(const char *want, struct target *t) {
 	CFTypeRef kNum = key("kCGWindowNumber"), kOwner = key("kCGWindowOwnerName"), kName = key("kCGWindowName"), kPid = key("kCGWindowOwnerPID"), kLayer = key("kCGWindowLayer"), kBounds = key("kCGWindowBounds");
 	CFTypeRef list = CGWindowListCopyWindowInfo(1 | 16, 0); if (!list) return 0; CFIndex n = CFArrayGetCount(list);
-	CFTypeRef kx = CFStringCreateWithCString(0, "X", 0x08000100), ky = CFStringCreateWithCString(0, "Y", 0x08000100), kw = CFStringCreateWithCString(0, "Width", 0x08000100), kh = CFStringCreateWithCString(0, "Height", 0x08000100);
+	CFTypeRef kx = cfstr_once(&cs_X, "X"), ky = cfstr_once(&cs_Y, "Y"), kw = cfstr_once(&cs_W, "Width"), kh = cfstr_once(&cs_H, "Height");
 	int found = 0;
 	for (CFIndex i = 0; i < n && !found; i++) {
 		CFTypeRef d = CFArrayGetValueAtIndex(list, i); double id = 0, pid = 0, layer = 0, x = 0, y = 0, w = 0, h = 0; char owner[96], name[160];
 		num(d, kNum, &id); num(d, kPid, &pid); num(d, kLayer, &layer); str(d, kOwner, owner, sizeof owner); str(d, kName, name, sizeof name);
 		CFTypeRef b = CFDictionaryGetValue(d, kBounds); if (b) { num(b, kx, &x); num(b, ky, &y); num(b, kw, &w); num(b, kh, &h); }
 		int ok = want[0] == '#' ? (int)id == atoi(want + 1) : (layer == 0 && !strcmp(owner, want) && w > find_min && h > find_min);
-		if (ok && ax_check && want[0] != '#') { struct target tt = { (int)id, (int)pid, x, y, w, h }; char r1[64], r2[64]; if (!ax_window_kind(find_ax_window((int)pid, &tt, 1), r1, r2, sizeof r1)) ok = 0; }      /* not a tab preview, a suggestion list or a tooltip left over from before */
+		if (ok && ax_check && want[0] != '#') { struct target tt = { (int)id, (int)pid, x, y, w, h }; char r1[64], r2[64]; AXRef aw = find_ax_window((int)pid, &tt, 1); if (!ax_window_kind(aw, r1, r2, sizeof r1)) ok = 0; if (aw) CFRelease(aw); }      /* not a tab preview, a suggestion list or a tooltip left over from before */
 		if (ok) { t->id = (int)id; t->pid = (int)pid; t->x = x; t->y = y; t->w = w; t->h = h; memcpy(t->owner, owner, sizeof owner); memcpy(t->name, name, sizeof name); found = 1; }
 	}
 	CFRelease(list); return found;
@@ -81,33 +92,44 @@ static int find_window(const char *want, struct target *t) {
  * floating panel (AXSubrole). Everything else (Safari's tab preview, the address bar's suggestions, a tooltip, a page's drop-down list) is a helper
  * window: it is already part of the tile's picture, or, if it reaches outside the tile, a popup. */
 static int ax_window_kind(AXRef w, char *role, char *sub, int n) {
-	role[0] = sub[0] = 0; if (!w) return 0; CFTypeRef kr = CFStringCreateWithCString(0, "AXRole", 0x08000100), ks = CFStringCreateWithCString(0, "AXSubrole", 0x08000100), v = 0;
-	if (AXUIElementCopyAttributeValue(w, kr, &v) == 0 && v) CFStringGetCString(v, role, n, 0x08000100); v = 0;
-	if (AXUIElementCopyAttributeValue(w, ks, &v) == 0 && v) CFStringGetCString(v, sub, n, 0x08000100);
+	role[0] = sub[0] = 0; if (!w) return 0; CFTypeRef kr = cfstr_once(&cs_Role, "AXRole"), ks = cfstr_once(&cs_Subrole, "AXSubrole"), v = 0;
+	if (AXUIElementCopyAttributeValue(w, kr, &v) == 0 && v) { CFStringGetCString(v, role, n, 0x08000100); CFRelease(v); }
+	v = 0;
+	if (AXUIElementCopyAttributeValue(w, ks, &v) == 0 && v) { CFStringGetCString(v, sub, n, 0x08000100); CFRelease(v); }
 	return !strcmp(sub, "AXStandardWindow") || !strcmp(sub, "AXDialog") || !strcmp(sub, "AXSystemDialog") || !strcmp(sub, "AXFloatingWindow");
 }
 static AXRef find_ax_window(int pid, const struct target *t, int strict) {
 	AXRef app = AXUIElementCreateApplication(pid); if (!app) return 0;
-	CFTypeRef kw = CFStringCreateWithCString(0, "AXWindows", 0x08000100), kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100), ks = CFStringCreateWithCString(0, "AXSize", 0x08000100);
-	CFTypeRef arr = 0; if (AXUIElementCopyAttributeValue(app, kw, &arr) != 0 || !arr) return 0;
+	CFTypeRef kw = cfstr_once(&cs_Windows, "AXWindows"), kp = cfstr_once(&cs_Pos, "AXPosition"), ks = cfstr_once(&cs_Size, "AXSize");
+	CFTypeRef arr = 0; if (AXUIElementCopyAttributeValue(app, kw, &arr) != 0 || !arr) { CFRelease(app); return 0; }
 	CFIndex n = CFArrayGetCount(arr); AXRef best = 0;
 	for (CFIndex i = 0; i < n; i++) {                       /* the AX window whose position and size equal the CG window's bounds */
 		AXRef w = CFArrayGetValueAtIndex(arr, i); CFTypeRef pv = 0, sv = 0; struct pt p = { -1, -1 }, sz = { -1, -1 };
-		if (AXUIElementCopyAttributeValue(w, kp, &pv) == 0 && pv) AXValueGetValue(pv, 1, &p);
-		if (AXUIElementCopyAttributeValue(w, ks, &sv) == 0 && sv) AXValueGetValue(sv, 2, &sz);
+		if (AXUIElementCopyAttributeValue(w, kp, &pv) == 0 && pv) { AXValueGetValue(pv, 1, &p); CFRelease(pv); }
+		if (AXUIElementCopyAttributeValue(w, ks, &sv) == 0 && sv) { AXValueGetValue(sv, 2, &sz); CFRelease(sv); }
 		double dx = p.x - t->x, dy = p.y - t->y, dw = sz.x - t->w, dh = sz.y - t->h;
 		if (dx < 3 && dx > -3 && dy < 3 && dy > -3 && dw < 3 && dw > -3 && dh < 3 && dh > -3) { best = w; break; }
 		if (!best && !strict) best = w;
 	}
+	if (best) CFRetain(best);
+	CFRelease(arr); CFRelease(app);
 	return best;
 }
 /* set the window to w x h points (position kept near the top left so it fits), return what the app really has */
 static int ax_resize(AXRef win, int lx, int ly, int w, int h, int *rw, int *rh) {
-	CFTypeRef kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100), ks = CFStringCreateWithCString(0, "AXSize", 0x08000100);
+	CFTypeRef kp = cfstr_once(&cs_Pos, "AXPosition"), ks = cfstr_once(&cs_Size, "AXSize");
 	struct pt pos = { (double)lx, (double)ly }  /* windows are laid out side by side (relayout): the capture of a window needs it unoccluded */, sz = { (double)w, (double)h };
-	int e1 = AXUIElementSetAttributeValue(win, kp, AXValueCreate(1, &pos)); int e2 = AXUIElementSetAttributeValue(win, ks, AXValueCreate(2, &sz));
-	usleep(80000); CFTypeRef sv = 0; struct pt got = { (double)w, (double)h };
-	if (AXUIElementCopyAttributeValue(win, ks, &sv) == 0 && sv) AXValueGetValue(sv, 2, &got);
+	CFTypeRef vp = AXValueCreate(1, &pos), vs = AXValueCreate(2, &sz);
+	int e1 = vp ? AXUIElementSetAttributeValue(win, kp, vp) : -1;
+	int e2 = vs ? AXUIElementSetAttributeValue(win, ks, vs) : -1;
+	if (vp) CFRelease(vp);
+	if (vs) CFRelease(vs);
+	struct pt got = { (double)w, (double)h };
+	for (int i = 0; i < 8; i++) {
+		usleep(10000); CFTypeRef sv = 0;
+		if (AXUIElementCopyAttributeValue(win, ks, &sv) == 0 && sv) { AXValueGetValue(sv, 2, &got); CFRelease(sv); }
+		if ((int)got.x == w && (int)got.y == h) break;
+	}
 	*rw = (int)got.x; *rh = (int)got.y; return e1 | e2;
 }
 
@@ -116,11 +138,19 @@ static int ax_resize(AXRef win, int lx, int ly, int w, int h, int *rw, int *rh) 
 #define MAXW 16
 static int corner_r = 16; static int sc = 1;   /* backing scale of the guest display: frame pixels per point (2 on a HiDPI desktop) */
 #define MAXTOP 8
-static unsigned long long total_sent; static int nosend_px;   /* nosend=1: measuring only, pixels are not sent */
-struct gw { char menus[1024]; unsigned long long menus_ns; int nc_en, nc_x, nc_y, nc_w, nc_h; unsigned long long nc_block, nc_back, nc_last_off, nc_stab_ns; int nc_sx, nc_sy, nc_sw, nc_sh; int want_w, want_h, cfg_retry, no_space; unsigned long long cfg_retry_ns; int fs_sent, drag_cand, drag_ignore, green_swallow; unsigned long long fs_ns, fix_ns; int rw, rh, lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
+static unsigned long long total_sent; static int ever_added, nosend_px;   /* nosend=1: measuring only, pixels are not sent */
+struct gw { char menus[1024]; unsigned long long menus_ns; int nc_en, nc_fast, nc_x, nc_y, nc_w, nc_h; unsigned long long nc_block, nc_back, nc_last_off, nc_stab_ns; int nc_sx, nc_sy, nc_sw, nc_sh; int want_w, want_h, cfg_retry, no_space; unsigned long long cfg_retry_ns; int fs_sent, drag_cand, drag_ignore, green_swallow; unsigned long long fs_ns, fix_ns; int rw, rh, lx, ly, ix, iy, trimmed; int is_popup, parent, parent_slot, px, py; int cw, ch, added_ok; void *stream, *sconf; volatile int slock, sfresh; unsigned long long seq, pub; int sw, sh, mw, mh; unsigned char *sbuf, *mbuf; size_t scap, mcap; struct target t; int fixw, fixh; AXRef ax; int slot, ox, oy, pid_front, added, dead; unsigned long long input_ns, pos_ns; uint8_t *prev, *cur; int pw, ph; unsigned long long frames, bytes, skipped; };
 static unsigned long long acc_cap, acc_copy, acc_send, acc_caps, acc_sent;   /* ns spent per stage, for the perf line */
 static struct gw gws[MAXW]; static int ngw;
 static struct CGRect nullrect = { __builtin_inf(), __builtin_inf(), 0, 0 };
+
+static void send_win_add(struct gw *g, int w_pts, int h_pts) {
+	struct target *t = &g->t;
+	struct cw_win_add a = { (unsigned)t->id, g->is_popup ? CW_KIND_POPUP : CW_KIND_TOPLEVEL, (unsigned)g->parent, w_pts, h_pts, (unsigned)sc * 1000, g->fixw, g->fixh, g->fixw, g->fixh, g->px, g->py, (uint16_t)strlen(t->owner), (uint16_t)strlen(t->name) };
+	char x[256]; memcpy(x, t->owner, a.applen); memcpy(x + a.applen, t->name, a.titlelen);
+	send_msg(CW_WIN_ADD, &a, sizeof a, x, a.applen + a.titlelen);
+	g->added = 1; ever_added = 1;
+}
 
 /* capture one window and send what changed; returns 0 if the host is gone */
 /* take a BGRA frame (w x h, rows bpr bytes apart), find what changed since the last one and send that */
@@ -135,10 +165,7 @@ static int emit(struct gw *g, const unsigned char *src, int w, int h, int bpr, u
 				float dx = R - cx - 0.5f, dy = R - cy - 0.5f, d = __builtin_sqrtf(dx * dx + dy * dy), a = (float)R - d + 0.5f; if (a >= 1.0f) continue; if (a < 0) a = 0;
 				int xs[2] = { cx, w - 1 - cx }, ys[2] = { cy, h - 1 - cy };
 				for (int q = 0; q < 4; q++) { uint8_t *p = cur + ((size_t)ys[q >> 1] * w + xs[q & 1]) * 4; for (int c = 0; c < 4; c++) p[c] = (uint8_t)(p[c] * a); } } }
-		if (!g->added) {
-			struct cw_win_add a = { (unsigned)t->id, g->is_popup ? CW_KIND_POPUP : CW_KIND_TOPLEVEL, (unsigned)g->parent, w / sc, h / sc, (unsigned)sc * 1000, g->fixw, g->fixh, g->fixw, g->fixh, g->px, g->py, (uint16_t)strlen(t->owner), (uint16_t)strlen(t->name) };
-			char x[256]; memcpy(x, t->owner, a.applen); memcpy(x + a.applen, t->name, a.titlelen); send_msg(CW_WIN_ADD, &a, sizeof a, x, a.applen + a.titlelen); g->added = 1;
-		}
+		if (!g->added) send_win_add(g, w / sc, h / sc);
 		struct cw_rect r = { 0, 0, w, h }; int send = 1;
 		if (prev) { int x0 = w, y0 = h, x1 = -1, y1 = -1;                  /* box of changed pixels since the last capture */
 			for (int y = 0; y < h; y++) if (memcmp(cur + (size_t)y * w * 4, prev + (size_t)y * w * 4, (size_t)w * 4)) {
@@ -188,58 +215,65 @@ static int buttons_down;                /* bit 0 left, 1 right, 2 other */
 static int last_x, last_y, clicks; static unsigned long long last_click_ns; static int last_click_x, last_click_y, last_click_btn;
 static void post(CFTypeRef ev) { if (ev) { CGEventPost(0 /* HID event tap */, ev); CFRelease(ev); } }
 static void refresh_origin(struct gw *g) {      /* where the window really is: its own content (0,0) */
-	if (!g->ax) return; CFTypeRef kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100), pv = 0; struct pt p = { (double)g->lx, (double)g->ly };
-	if (AXUIElementCopyAttributeValue(g->ax, kp, &pv) == 0 && pv) AXValueGetValue(pv, 1, &p); g->ox = (int)p.x; g->oy = (int)p.y; g->pos_ns = now_ns();
+	if (!g->ax) return; CFTypeRef kp = cfstr_once(&cs_Pos, "AXPosition"), pv = 0; struct pt p = { (double)g->lx, (double)g->ly };
+	if (AXUIElementCopyAttributeValue(g->ax, kp, &pv) == 0 && pv) { AXValueGetValue(pv, 1, &p); CFRelease(pv); }
+	g->ox = (int)p.x; g->oy = (int)p.y; g->pos_ns = now_ns();
 }
 static void raise_window(struct gw *g) {
-	if (!g->ax) return; CFTypeRef kf = CFStringCreateWithCString(0, "AXFrontmost", 0x08000100), kr = CFStringCreateWithCString(0, "AXRaise", 0x08000100);
-	AXRef app = AXUIElementCreateApplication(g->t.pid); if (app && kTrue) AXUIElementSetAttributeValue(app, kf, kTrue); AXUIElementPerformAction(g->ax, kr); refresh_origin(g);
+	if (!g->ax) return; CFTypeRef kf = cfstr_once(&cs_Frontmost, "AXFrontmost"), kr = cfstr_once(&cs_Raise, "AXRaise");
+	AXRef app = AXUIElementCreateApplication(g->t.pid); if (app) { if (kTrue) AXUIElementSetAttributeValue(app, kf, kTrue); CFRelease(app); }
+	AXUIElementPerformAction(g->ax, kr); refresh_origin(g);
 }
 /* Full screen. The green button and Ctrl+Cmd+F put a macOS window in a Space of its own, which the host cannot see or leave. The window is put back at once
  * (AXFullScreen = false, public accessibility API) and the host is told, which shows the TILE full screen (xdg_toplevel_set_fullscreen), the way every
- * Wayland client does it; the compositor then owns leaving it. Checked often for a moment after a click near the title or a Ctrl+Cmd key, else every 300 ms. */
-static unsigned long long fs_watch_until, fs_last; static CFTypeRef kfs;
-static void check_fullscreen(struct gw *g) {
-	if (!g->ax || g->is_popup || !kTrue || !kFalse || !g->added) return; if (!kfs) kfs = CFStringCreateWithCString(0, "AXFullScreen", 0x08000100);
-	CFTypeRef v = 0; if (AXUIElementCopyAttributeValue(g->ax, kfs, &v) != 0 || !v) return;
+ * Wayland client does it; the compositor then owns leaving it. Periodic polling runs on the background AX worker thread so busy apps never stall input. */
+static void watch_fullscreen(void);
+static void check_fullscreen_now(struct gw *g) {
+	if (!g->ax || g->is_popup || !kTrue || !kFalse || !g->added) return;
+	CFTypeRef kfs = cfstr_once(&cs_FullScreen, "AXFullScreen"), v = 0;
+	if (!kfs || AXUIElementCopyAttributeValue(g->ax, kfs, &v) != 0 || !v) return;
 	if (v == kTrue) { g->fs_ns = now_ns(); AXUIElementSetAttributeValue(g->ax, kfs, kFalse);
 		if (!g->fs_sent) { g->fs_sent = 1; struct cw_fullscreen f = { (unsigned)g->t.id, 1 }; send_msg(CW_FULLSCREEN, &f, sizeof f, 0, 0); printf("window %d: the app went full screen; put back, the host shows the tile full screen\n", g->t.id); } }
 	else if (g->fs_sent && now_ns() - g->fs_ns > 1500000000ull) g->fs_sent = 0;
-}
-static void watch_fullscreen(void) { if (now_ns() + 2000000000ull > fs_watch_until) fs_watch_until = now_ns() + 2000000000ull; }
-static void fs_poll(void) {
-	unsigned long long t = now_ns(); if (t - fs_last < (t < fs_watch_until ? 40000000ull : 300000000ull)) return; fs_last = t;
-	for (int i = 0; i < MAXTOP; i++) if (!gws[i].dead && !gws[i].is_popup) check_fullscreen(&gws[i]);
+	CFRelease(v);
 }
 /* Dragging the window by its title or tab bar: the pointer events of the host are relative to the tile, so a window that moves under the pointer shows
  * the wrong pixels and takes wrong clicks. The moment it moves, end the drag in the guest, put the window back in its slot and tell the host to start
  * its own move of the tile (xdg_toplevel_move). */
 static void drag_away(struct gw *g, int cx, int cy) {
 	struct pt at = { cx, cy }; post(CGEventCreateMouseEvent(0, 2 /* left up */, at, 0)); buttons_down &= ~1; g->drag_cand = 0; g->drag_ignore = 1;
-	if (g->ax) { CFTypeRef kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100); struct pt pos = { (double)g->lx, (double)g->ly }; AXUIElementSetAttributeValue(g->ax, kp, AXValueCreate(1, &pos)); usleep(30000); refresh_origin(g); }
+	if (g->ax) { CFTypeRef kp = cfstr_once(&cs_Pos, "AXPosition"); struct pt pos = { (double)g->lx, (double)g->ly }; CFTypeRef vp = AXValueCreate(1, &pos); if (vp) { AXUIElementSetAttributeValue(g->ax, kp, vp); CFRelease(vp); } usleep(30000); refresh_origin(g); }
 	struct cw_move m = { (unsigned)g->t.id }; send_msg(CW_MOVE, &m, sizeof m, 0, 0); printf("window %d: dragged by its title: put back in its slot, the host moves the tile\n", g->t.id);
 }
 /* Is the pointer on the window's green button (full screen / zoom)? A click there would send the app into its own full-screen space, which hides its
  * other windows and breaks the tiles: the click is never given to the app, the host is asked to toggle the tile's full screen instead. */
 static int ax_is_green(double x, double y) {
 	if (!AXUIElementCreateSystemWide || !AXUIElementCopyElementAtPosition) return 0;
-	AXRef sys = AXUIElementCreateSystemWide(), el = 0; if (!sys || AXUIElementCopyElementAtPosition(sys, (float)x, (float)y, &el) != 0 || !el) return 0;
-	CFTypeRef ksub = CFStringCreateWithCString(0, "AXSubrole", 0x08000100), v = 0; char sb[64] = "";
-	if (AXUIElementCopyAttributeValue(el, ksub, &v) == 0 && v) CFStringGetCString(v, sb, sizeof sb, 0x08000100);
+	AXRef sys = AXUIElementCreateSystemWide(), el = 0; if (!sys) return 0;
+	if (AXUIElementCopyElementAtPosition(sys, (float)x, (float)y, &el) != 0 || !el) { CFRelease(sys); return 0; }
+	CFRelease(sys);
+	CFTypeRef ksub = cfstr_once(&cs_Subrole, "AXSubrole"), v = 0; char sb[64] = "";
+	if (ksub && AXUIElementCopyAttributeValue(el, ksub, &v) == 0 && v) { CFStringGetCString(v, sb, sizeof sb, 0x08000100); CFRelease(v); }
+	CFRelease(el);
 	return !strcmp(sb, "AXFullScreenButton") || !strcmp(sb, "AXZoomButton");
 }
 static void do_pointer(struct gw *g, const struct cw_pointer *m) {
-	if ((!g->ax && !g->is_popup) || !CGEventCreateMouseEvent) return; if (now_ns() - g->pos_ns > 1000000000ull) refresh_origin(g);
+	if ((!g->ax && !g->is_popup) || !CGEventCreateMouseEvent) return;
 	struct pt at = { g->ox + last_x, g->oy + last_y }; g->input_ns = m->ts_ns;
 	if (g->drag_ignore) { if (m->type == CW_PTR_BUTTON && m->state == 0) g->drag_ignore = 0; return; }      /* the host is moving the tile: nothing more for the guest until the button is up */
 	if (m->type == CW_PTR_ENTER || m->type == CW_PTR_MOTION) {
 		last_x = m->x; last_y = m->y; at.x = g->ox + last_x; at.y = g->oy + last_y;
-		if (g->drag_cand && (buttons_down & 1) && !g->is_popup) { refresh_origin(g); int dx = g->ox - g->lx, dy = g->oy - g->ly; if (dx > 6 || dx < -6 || dy > 6 || dy < -6) { drag_away(g, (int)at.x, (int)at.y); return; } at.x = g->ox + last_x; at.y = g->oy + last_y; }
+		if (g->drag_cand && (buttons_down & 1) && !g->is_popup) {
+			if (now_ns() - g->pos_ns >= 100000000ull) refresh_origin(g);
+			int dx = g->ox - g->lx, dy = g->oy - g->ly;
+			if (dx > 6 || dx < -6 || dy > 6 || dy < -6) { drag_away(g, (int)at.x, (int)at.y); return; }
+			at.x = g->ox + last_x; at.y = g->oy + last_y;
+		}
 		post(CGEventCreateMouseEvent(0, buttons_down & 1 ? 6 : buttons_down & 2 ? 7 : buttons_down & 4 ? 27 : 5, at, buttons_down & 2 ? 1 : buttons_down & 4 ? 2 : 0));
 	} else if (m->type == CW_PTR_BUTTON) {      /* evdev: BTN_LEFT 0x110, BTN_RIGHT 0x111, BTN_MIDDLE 0x112 */
 		int b = m->button == 0x110 ? 0 : m->button == 0x111 ? 1 : 2, down = m->state != 0; unsigned long long n = now_ns();
 		if (b == 0 && !g->is_popup) {
-			if (down && last_y < 90 && ax_is_green(at.x, at.y)) { g->green_swallow = 1; struct cw_fullscreen f = { (unsigned)g->t.id, 1 }; send_msg(CW_FULLSCREEN, &f, sizeof f, 0, 0);
+			if (down && last_x >= 0 && last_x < 90 && last_y >= 0 && last_y < 38 && ax_is_green(at.x, at.y)) { g->green_swallow = 1; struct cw_fullscreen f = { (unsigned)g->t.id, 1 }; send_msg(CW_FULLSCREEN, &f, sizeof f, 0, 0);
 				printf("window %d: green button clicked: not given to the app, the host toggles the tile's full screen\n", g->t.id);
 				post(CGEventCreateMouseEvent(0, 5, (struct pt){ at.x + 120, at.y + 60 }, 0));      /* off the button: no hover menu */
 				return; }
@@ -456,31 +490,51 @@ static int stream_sck(struct gw *g) {
 
 
 /* Where each window sits on the guest screen. A window's capture needs it unoccluded and on the screen, so the windows are packed
- * side by side (first fit, biggest first, free space split in two): the host's tiles together cover at most the output, which is as
- * big as the guest screen, so tiles normally fit. If they do not, a window overlaps another and its capture is partly wrong. */
-struct fr { int x, y, w, h; };
+ * side by side using MaxRects Best-Short-Side-Fit (packer.c) into [0, disp_w] x [menu_y, disp_h]: the host's tiles together cover
+ * at most the output, which is as big as the guest screen, so tiles normally fit. If they do not, a window overlaps another and
+ * its capture is partly wrong. */
 static int menu_y = 30;
 static void relayout(void) {
-	struct fr f[40]; int nf = 1; f[0] = (struct fr){ 0, menu_y, disp_w, disp_h - menu_y };
-	int order[MAXTOP], n = 0; for (int i = 0; i < MAXTOP; i++) if (!gws[i].dead && !gws[i].is_popup && gws[i].cw > 0) order[n++] = i;
-	for (int a = 1; a < n; a++) for (int b = a; b > 0 && gws[order[b]].cw * gws[order[b]].ch > gws[order[b - 1]].cw * gws[order[b - 1]].ch; b--) { int t = order[b]; order[b] = order[b - 1]; order[b - 1] = t; }
-	for (int k = 0; k < n; k++) {
-		struct gw *g = &gws[order[k]]; int best = -1, x = 0, y = menu_y, prev_ns = g->no_space;
-		for (int j = 0; j < nf; j++) if (f[j].w >= g->cw && f[j].h >= g->ch && (best < 0 || f[j].w * f[j].h < f[best].w * f[best].h)) best = j;
-		g->no_space = best < 0;
-		if (best < 0) { if (!prev_ns) printf("window %d (%dx%d): no free space on the guest screen, it overlaps another window\n", g->t.id, g->cw, g->ch); }
-		else { x = f[best].x; y = f[best].y; struct fr r = { x + g->cw, y, f[best].w - g->cw, g->ch }, b = { x, y + g->ch, f[best].w, f[best].h - g->ch };
-			if (b.h > 0) f[best] = b; else f[best] = f[--nf]; if (r.w > 0 && nf < 40) f[nf++] = r; }
-		g->lx = x; g->ly = y;
-		if (g->ax && (g->ox != x || g->oy != y)) {
-			CFTypeRef kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100); struct pt pos = { (double)x, (double)y };
-			int pe = AXUIElementSetAttributeValue(g->ax, kp, AXValueCreate(1, &pos)); usleep(40000); refresh_origin(g);
-			if (pe == 0 && y == menu_y && g->oy > menu_y && g->oy <= 48) {
-				menu_y = g->oy; g->ly = menu_y;
-				printf("display: menu bar top is %d points (adopted from window %d)\n", menu_y, g->t.id);
-			}
+	int slots[MAXTOP], n = 0;
+	struct relayout_item items[MAXTOP];
+	for (int i = 0; i < MAXTOP; i++) {
+		if (!gws[i].dead && !gws[i].is_popup && gws[i].cw > 0 && gws[i].ch > 0) {
+			slots[n] = i;
+			items[n] = (struct relayout_item){
+				.id = (uint32_t)gws[i].t.id,
+				.pid = (uint32_t)gws[i].t.pid,
+				.w = gws[i].cw,
+				.h = gws[i].ch
+			};
+			n++;
 		}
-		else if (!g->ax) { g->ox = x; g->oy = y; }
+	}
+	if (n == 0) return;
+	for (int pass = 0; pass < 2; pass++) {
+		if (relayout_pack_toplevels(disp_w, disp_h, menu_y, items, (size_t)n) < 0) return;
+		int re_pack = 0;
+		for (int k = 0; k < n; k++) {
+			struct gw *g = &gws[slots[k]];
+			int x = items[k].lx, y = items[k].ly, prev_ns = g->no_space;
+			g->no_space = items[k].no_space;
+			if (g->no_space && !prev_ns)
+				printf("window %d (%dx%d): no free space on the guest screen, it overlaps another window\n", g->t.id, g->cw, g->ch);
+			g->lx = x; g->ly = y;
+			if (g->ax && (g->ox != x || g->oy != y)) {
+				CFTypeRef kp = cfstr_once(&cs_Pos, "AXPosition"); struct pt pos = { (double)x, (double)y };
+				CFTypeRef vp = AXValueCreate(1, &pos);
+				int pe = vp ? AXUIElementSetAttributeValue(g->ax, kp, vp) : -1;
+				if (vp) CFRelease(vp);
+				usleep(40000); refresh_origin(g);
+				if (pe == 0 && y == menu_y && g->oy > menu_y && g->oy <= 48) {
+					menu_y = g->oy; g->ly = menu_y;
+					printf("display: menu bar top is %d points (adopted from window %d)\n", menu_y, g->t.id);
+					if (pass == 0 && n > 1) { re_pack = 1; break; }
+				}
+			}
+			else if (!g->ax) { g->ox = x; g->oy = y; }
+		}
+		if (!re_pack) break;
 	}
 }
 static void cfg_poll(void) {
@@ -503,11 +557,20 @@ static void cfg_poll(void) {
 /* is the window whose centre is (cx,cy) a sheet (a save panel, an alert) hanging off another window? Then it is drawn inside that window. */
 static int ax_is_sheet(double cx, double cy) {
 	if (!AXUIElementCreateSystemWide || !AXUIElementCopyElementAtPosition) return 0;
-	AXRef sys = AXUIElementCreateSystemWide(), el = 0; if (!sys || AXUIElementCopyElementAtPosition(sys, (float)cx, (float)cy, &el) != 0 || !el) return 0;
-	CFTypeRef krole = CFStringCreateWithCString(0, "AXRole", 0x08000100), kpar = CFStringCreateWithCString(0, "AXParent", 0x08000100);
-	for (int depth = 0; depth < 10 && el; depth++) { CFTypeRef role = 0; char rs[64] = ""; if (AXUIElementCopyAttributeValue(el, krole, &role) == 0 && role) CFStringGetCString(role, rs, sizeof rs, 0x08000100);
-		if (!strcmp(rs, "AXSheet")) return 1; CFTypeRef par = 0; if (AXUIElementCopyAttributeValue(el, kpar, &par) != 0) break; el = par; }
-	return 0;
+	AXRef sys = AXUIElementCreateSystemWide(), el = 0; if (!sys) return 0;
+	if (AXUIElementCopyElementAtPosition(sys, (float)cx, (float)cy, &el) != 0 || !el) { CFRelease(sys); return 0; }
+	CFRelease(sys);
+	CFTypeRef krole = cfstr_once(&cs_Role, "AXRole"), kpar = cfstr_once(&cs_Parent, "AXParent");
+	int is_sh = 0;
+	for (int depth = 0; depth < 10 && el; depth++) {
+		CFTypeRef role = 0; char rs[64] = "";
+		if (AXUIElementCopyAttributeValue(el, krole, &role) == 0 && role) { CFStringGetCString(role, rs, sizeof rs, 0x08000100); CFRelease(role); }
+		if (!strcmp(rs, "AXSheet")) { is_sh = 1; break; }
+		CFTypeRef par = 0; if (AXUIElementCopyAttributeValue(el, kpar, &par) != 0) break;
+		CFRelease(el); el = par;
+	}
+	if (el) CFRelease(el);
+	return is_sh;
 }
 /* Is the window fixed in size (Calculator)? Try to make it bigger; if it stays, the host is told min = max in the add message, so the
  * compositor floats the tile at that size instead of tiling a mostly black rectangle. The size is put back if it did change. */
@@ -522,12 +585,14 @@ static void probe_fixed(struct gw *g) {
 	ax_resize(g->ax, x, y, w, h, &r2, &r3);
 }
 static int add_toplevel(int id, int pid, const char *owner, const char *name, double x, double y, double w, double h) {
-	for (int i = 0; i < MAXTOP; i++) if (gws[i].dead && !gws[i].is_popup) { struct gw *g = &gws[i]; free(g->cur); free(g->prev); free(g->sbuf); free(g->mbuf); memset(g, 0, sizeof *g);
+	for (int i = 0; i < MAXTOP; i++) if (gws[i].dead && !gws[i].is_popup) { struct gw *g = &gws[i]; if (g->ax) CFRelease(g->ax); free(g->cur); free(g->prev); free(g->sbuf); free(g->mbuf); memset(g, 0, sizeof *g);
 		g->t.id = id; g->t.pid = pid; g->t.x = x; g->t.y = y; g->t.w = w; g->t.h = h; strncpy(g->t.owner, owner, sizeof g->t.owner - 1); strncpy(g->t.name, name, sizeof g->t.name - 1);
 		g->ax = find_ax_window(pid, &g->t, 1); if (!g->ax) { g->dead = 1; return 0; }
 		probe_fixed(g);
 		g->slot = i; g->cw = (int)w; g->ch = (int)h; g->ox = (int)x; g->oy = (int)y; g->added_ok = 1;
-		printf("window %d appeared: %s %dx%d, it gets its own tile\n", id, owner, (int)w, (int)h); relayout(); return 1; }
+		printf("window %d appeared: %s %dx%d, it gets its own tile\n", id, owner, (int)w, (int)h); relayout();
+		if (fd >= 0 && nocopy_on && g->added_ok && !g->added && g->cw > 0 && g->ch > 0) { send_win_add(g, g->cw, g->ch); g->nc_fast = 1; }
+		return 1; }
 	return 0;
 }
 
@@ -538,47 +603,47 @@ static void key_tap(int vk) { CFTypeRef d = CGEventCreateKeyboardEvent(0, (unsig
  * the app exposes; use its frame so the popup surface is just the menu. Returns 0 if the app shows none inside these bounds. */
 static int ax_menu_frame(int pid, double bx, double by, double bw, double bh, double *mx, double *my, double *mw, double *mh) {
 	(void)pid; if (!AXUIElementCreateSystemWide || !AXUIElementCopyElementAtPosition) return 0;
-	AXRef sys = AXUIElementCreateSystemWide(), el = 0; if (!sys || AXUIElementCopyElementAtPosition(sys, (float)(bx + bw / 2), (float)(by + bh / 2), &el) != 0 || !el) return 0;
-	CFTypeRef krole = CFStringCreateWithCString(0, "AXRole", 0x08000100), kpar = CFStringCreateWithCString(0, "AXParent", 0x08000100), kpos = CFStringCreateWithCString(0, "AXPosition", 0x08000100), ksz = CFStringCreateWithCString(0, "AXSize", 0x08000100);
+	AXRef sys = AXUIElementCreateSystemWide(), el = 0; if (!sys) return 0;
+	if (AXUIElementCopyElementAtPosition(sys, (float)(bx + bw / 2), (float)(by + bh / 2), &el) != 0 || !el) { CFRelease(sys); return 0; }
+	CFRelease(sys);
+	CFTypeRef krole = cfstr_once(&cs_Role, "AXRole"), kpar = cfstr_once(&cs_Parent, "AXParent"), kpos = cfstr_once(&cs_Pos, "AXPosition"), ksz = cfstr_once(&cs_Size, "AXSize");
+	int found = 0;
 	for (int depth = 0; depth < 6 && el; depth++) {         /* from the item under the window's centre up to its menu */
 		CFTypeRef role = 0, pv = 0, sv = 0; char rs[64] = ""; struct pt p = { 0, 0 }, z = { 0, 0 };
-		if (AXUIElementCopyAttributeValue(el, krole, &role) == 0 && role) CFStringGetCString(role, rs, sizeof rs, 0x08000100);
-		if (!strcmp(rs, "AXMenu") && AXUIElementCopyAttributeValue(el, kpos, &pv) == 0 && pv && AXValueGetValue(pv, 1, &p) && AXUIElementCopyAttributeValue(el, ksz, &sv) == 0 && sv && AXValueGetValue(sv, 2, &z)
-		    && p.x >= bx - 2 && p.y >= by - 2 && p.x + z.x <= bx + bw + 2 && p.y + z.y <= by + bh + 2) { *mx = p.x; *my = p.y; *mw = z.x; *mh = z.y; return 1; }
-		CFTypeRef par = 0; if (AXUIElementCopyAttributeValue(el, kpar, &par) != 0) break; el = par;
+		if (AXUIElementCopyAttributeValue(el, krole, &role) == 0 && role) { CFStringGetCString(role, rs, sizeof rs, 0x08000100); CFRelease(role); }
+		if (!strcmp(rs, "AXMenu")) {
+			int okp = AXUIElementCopyAttributeValue(el, kpos, &pv) == 0 && pv && AXValueGetValue(pv, 1, &p);
+			int oks = AXUIElementCopyAttributeValue(el, ksz, &sv) == 0 && sv && AXValueGetValue(sv, 2, &z);
+			if (pv) CFRelease(pv);
+			if (sv) CFRelease(sv);
+			if (okp && oks && p.x >= bx - 2 && p.y >= by - 2 && p.x + z.x <= bx + bw + 2 && p.y + z.y <= by + bh + 2) { *mx = p.x; *my = p.y; *mw = z.x; *mh = z.y; found = 1; break; }
+		}
+		CFTypeRef par = 0; if (AXUIElementCopyAttributeValue(el, kpar, &par) != 0) break;
+		CFRelease(el); el = par;
 	}
-	return 0;
+	if (el) CFRelease(el);
+	return found;
 }
 static void remove_win(struct gw *g, const char *why) {
 	if (g->added) { unsigned id = (unsigned)g->t.id; send_msg(CW_WIN_REMOVE, &id, sizeof id, 0, 0); }
-	printf("%s %d (%s): removed\n", g->is_popup ? "popup" : "window", g->t.id, why); g->dead = 1; g->added_ok = 0; if (!g->is_popup) relayout();
+	printf("%s %d (%s): removed\n", g->is_popup ? "popup" : "window", g->t.id, why); g->dead = 1; g->added_ok = 0; if (g->ax) { CFRelease(g->ax); g->ax = 0; } if (!g->is_popup) relayout();
 }
 /* the app's menu bar is not part of any window: press its menu bar item (public accessibility API) and the menu shows up as a popup of the app,
  * which the host already knows how to show; macOS's own keyboard handling then moves between menus with Left/Right */
 static void open_menu(struct gw *g, unsigned index) {
 	raise_window(g); AXRef app = AXUIElementCreateApplication(g->t.pid); if (!app) return;
-	CFTypeRef kb = CFStringCreateWithCString(0, "AXMenuBar", 0x08000100), kc = CFStringCreateWithCString(0, "AXChildren", 0x08000100), ka = CFStringCreateWithCString(0, "AXPress", 0x08000100), mb = 0, kids = 0;
-	if (AXUIElementCopyAttributeValue(app, kb, &mb) != 0 || !mb) { printf("menu: %s has no menu bar\n", g->t.owner); return; }
-	if (AXUIElementCopyAttributeValue(mb, kc, &kids) != 0 || !kids) return; CFIndex n = CFArrayGetCount(kids); if (n <= 0) return; if ((CFIndex)index >= n) index = (unsigned)n - 1;
-	int e = AXUIElementPerformAction(CFArrayGetValueAtIndex(kids, (CFIndex)index), ka); printf("menu: item %u of %ld pressed (error %d)\n", index, (long)n, e);
-}
-/* the names of the app's menus for the host's bar (public accessibility API): read about once a second per window, sent only when they change */
-static void send_menus(struct gw *g) {
-	if (g->is_popup || !g->added || now_ns() - g->menus_ns < 1200000000ull) return; g->menus_ns = now_ns();
-	AXRef app = AXUIElementCreateApplication(g->t.pid); if (!app) return;
-	CFTypeRef kb = CFStringCreateWithCString(0, "AXMenuBar", 0x08000100), kc = CFStringCreateWithCString(0, "AXChildren", 0x08000100), kt = CFStringCreateWithCString(0, "AXTitle", 0x08000100), mb = 0, kids = 0;
-	char buf[1024]; int len = 0, cnt = 0; buf[0] = 0;
-	if (AXUIElementCopyAttributeValue(app, kb, &mb) == 0 && mb && AXUIElementCopyAttributeValue(mb, kc, &kids) == 0 && kids) {
-		CFIndex n = CFArrayGetCount(kids);
-		for (CFIndex i = 1; i < n && cnt < 24; i++) { CFTypeRef v = 0; char t[96]; t[0] = 0; if (AXUIElementCopyAttributeValue(CFArrayGetValueAtIndex(kids, i), kt, &v) == 0 && v) CFStringGetCString(v, t, sizeof t, 0x08000100); int tl = (int)strlen(t); if (!tl || len + tl + 2 >= (int)sizeof buf) continue; memcpy(buf + len, t, (size_t)tl); len += tl; buf[len++] = '\n'; cnt++; }
-	}
-	buf[len] = 0; if (!strcmp(buf, g->menus)) return; memcpy(g->menus, buf, (size_t)len + 1);
-	struct cw_menus m = { (unsigned)g->t.id, (unsigned)cnt, (unsigned)len }; send_msg(CW_MENUS, &m, sizeof m, buf, (unsigned)len); printf("menus of window %d (%s): %d (%s)\n", g->t.id, g->t.owner, cnt, len ? buf : "none");
+	CFTypeRef kb = cfstr_once(&cs_MenuBar, "AXMenuBar"), kc = cfstr_once(&cs_Children, "AXChildren"), ka = cfstr_once(&cs_Press, "AXPress"), mb = 0, kids = 0;
+	if (AXUIElementCopyAttributeValue(app, kb, &mb) != 0 || !mb) { printf("menu: %s has no menu bar\n", g->t.owner); CFRelease(app); return; }
+	if (AXUIElementCopyAttributeValue(mb, kc, &kids) != 0 || !kids) { CFRelease(mb); CFRelease(app); return; }
+	CFIndex n = CFArrayGetCount(kids);
+	if (n > 0) { if ((CFIndex)index >= n) index = (unsigned)n - 1; int e = AXUIElementPerformAction(CFArrayGetValueAtIndex(kids, (CFIndex)index), ka); printf("menu: item %u of %ld pressed (error %d)\n", index, (long)n, e); }
+	CFRelease(kids); CFRelease(mb); CFRelease(app);
 }
 static void close_window(struct gw *g) {        /* the compositor's close button: press the window's own close button, as a click would */
 	if (!g->ax) { printf("window %d: no accessibility element, cannot close it\n", g->t.id); return; }
-	CFTypeRef kc = CFStringCreateWithCString(0, "AXCloseButton", 0x08000100), ka = CFStringCreateWithCString(0, "AXPress", 0x08000100), b = 0;
+	CFTypeRef kc = cfstr_once(&cs_CloseBtn, "AXCloseButton"), ka = cfstr_once(&cs_Press, "AXPress"), b = 0;
 	int e = AXUIElementCopyAttributeValue(g->ax, kc, &b); int e2 = b ? AXUIElementPerformAction(b, ka) : -1;
+	if (b) CFRelease(b);
 	printf("window %d: close requested by the host, close button: copy %d, press %d\n", g->t.id, e, e2);
 	if (e2 != 0) { raise_window(g); unsigned long long sf = kflags; CFTypeRef d = CGEventCreateKeyboardEvent(0, 13 /* W */, 1), u = CGEventCreateKeyboardEvent(0, 13, 0); if (d && u) { CGEventSetFlags(d, 0x100000); CGEventSetFlags(u, 0x100000); post(d); post(u); } kflags = sf; printf("window %d: no close button (full screen, or a window without one): sent Cmd+W instead\n", g->t.id); }
 }
@@ -592,34 +657,38 @@ static unsigned long long last_scan; static int ign_id[64], nign;
 static int has(const char *h, const char *n) { size_t m = strlen(n); for (; *h; h++) if (!memcmp(h, n, m)) return 1; return 0; }
 static int dumpnc;
 static int press_clear(AXRef el, int depth, int *seen_any) {
-	if (!el || depth > 9) return 0; CFTypeRef kr = CFStringCreateWithCString(0, "AXRole", 0x08000100), kt = CFStringCreateWithCString(0, "AXTitle", 0x08000100),
-		kd = CFStringCreateWithCString(0, "AXDescription", 0x08000100), kc = CFStringCreateWithCString(0, "AXChildren", 0x08000100), kp = CFStringCreateWithCString(0, "AXPress", 0x08000100);
+	if (!el || depth > 9) return 0; CFTypeRef kr = cfstr_once(&cs_Role, "AXRole"), kt = cfstr_once(&cs_Title, "AXTitle"),
+		kd = cfstr_once(&cs_Desc, "AXDescription"), kc = cfstr_once(&cs_Children, "AXChildren"), kp = cfstr_once(&cs_Press, "AXPress");
 	CFTypeRef v = 0; char role[64] = "", tt[128] = "", dd[128] = "";
-	if (AXUIElementCopyAttributeValue(el, kr, &v) == 0 && v) CFStringGetCString(v, role, sizeof role, 0x08000100);
-	v = 0; if (AXUIElementCopyAttributeValue(el, kt, &v) == 0 && v) CFStringGetCString(v, tt, sizeof tt, 0x08000100);
-	v = 0; if (AXUIElementCopyAttributeValue(el, kd, &v) == 0 && v) CFStringGetCString(v, dd, sizeof dd, 0x08000100);
+	if (AXUIElementCopyAttributeValue(el, kr, &v) == 0 && v) { CFStringGetCString(v, role, sizeof role, 0x08000100); CFRelease(v); }
+	v = 0; if (AXUIElementCopyAttributeValue(el, kt, &v) == 0 && v) { CFStringGetCString(v, tt, sizeof tt, 0x08000100); CFRelease(v); }
+	v = 0; if (AXUIElementCopyAttributeValue(el, kd, &v) == 0 && v) { CFStringGetCString(v, dd, sizeof dd, 0x08000100); CFRelease(v); }
 	if (dumpnc) printf("nc: %*s%s \"%s\" \"%s\"\n", depth * 2, "", role, tt, dd);
 	if (!strcmp(role, "AXGroup") && AXUIElementCopyActionNames) {       /* a banner offers its actions ("Close", "Clear All") by name */
 		CFTypeRef acts = 0; if (AXUIElementCopyActionNames(el, &acts) == 0 && acts) { CFIndex na = CFArrayGetCount(acts);
 			for (CFIndex k = 0; k < na; k++) { CFTypeRef a = CFArrayGetValueAtIndex(acts, k); char an[160] = ""; CFStringGetCString(a, an, sizeof an, 0x08000100);
 				if (dumpnc > 1) { for (char *c = an; *c; c++) if (*c == '\n') *c = '|'; printf("nc: %*s  action %s\n", depth * 2, "", an); }
-				if (has(an, "Clear All")) { *seen_any = 1; return AXUIElementPerformAction(el, a) == 0; }
-				if (has(an, "Name:Close")) { AXUIElementPerformAction(el, a); ++*seen_any; return 0; } } } }
+				if (has(an, "Clear All")) { *seen_any = 1; int ok = AXUIElementPerformAction(el, a) == 0; CFRelease(acts); return ok; }
+				if (has(an, "Name:Close")) { AXUIElementPerformAction(el, a); ++*seen_any; CFRelease(acts); return 0; } }
+			CFRelease(acts); } }
 	if (!strcmp(role, "AXButton") && (has(tt, "Clear") || has(dd, "Clear"))) { *seen_any = 1; return AXUIElementPerformAction(el, kp) == 0; }
 	CFTypeRef ch = 0; if (AXUIElementCopyAttributeValue(el, kc, &ch) != 0 || !ch) return 0;
-	CFIndex n = CFArrayGetCount(ch); for (CFIndex i = 0; i < n; i++) if (press_clear((AXRef)CFArrayGetValueAtIndex(ch, i), depth + 1, seen_any)) return 1;
-	return 0;
+	CFIndex n = CFArrayGetCount(ch); int done = 0;
+	for (CFIndex i = 0; i < n; i++) if (press_clear((AXRef)CFArrayGetValueAtIndex(ch, i), depth + 1, seen_any)) { done = 1; break; }
+	CFRelease(ch);
+	return done;
 }
 static unsigned long long empty_since, last_clear; static int cleared_total;
 static void clear_banners(int pid) {
 	unsigned long long t = now_ns(); if (t - last_clear < 700000000ull) return; last_clear = t;
-	int any = 0; press_clear(AXUIElementCreateApplication(pid), 0, &any); if (any && ++cleared_total <= 3) printf("notification banners closed: %d\n", any);
+	int any = 0; AXRef app = AXUIElementCreateApplication(pid); if (!app) return;
+	press_clear(app, 0, &any); CFRelease(app); if (any && ++cleared_total <= 3) printf("notification banners closed: %d\n", any);
 }
 static void scan_windows(void) {
 	if (now_ns() - last_scan < 150000000ull) return; last_scan = now_ns();
 	CFTypeRef kNum = key("kCGWindowNumber"), kOwner = key("kCGWindowOwnerName"), kName = key("kCGWindowName"), kPid = key("kCGWindowOwnerPID"), kLayer = key("kCGWindowLayer"), kBounds = key("kCGWindowBounds");
 	CFTypeRef list = CGWindowListCopyWindowInfo(1 | 16, 0); if (!list) return; CFIndex n = CFArrayGetCount(list);
-	CFTypeRef kx = CFStringCreateWithCString(0, "X", 0x08000100), ky = CFStringCreateWithCString(0, "Y", 0x08000100), kw = CFStringCreateWithCString(0, "Width", 0x08000100), kh = CFStringCreateWithCString(0, "Height", 0x08000100);
+	CFTypeRef kx = cfstr_once(&cs_X, "X"), ky = cfstr_once(&cs_Y, "Y"), kw = cfstr_once(&cs_W, "Width"), kh = cfstr_once(&cs_H, "Height");
 	char seen[MAXW] = { 0 }, sheet_seen[8] = { 0 }; int nc_pid = 0, need_relayout = 0;
 	for (CFIndex i = 0; i < n; i++) {
 		CFTypeRef d = CFArrayGetValueAtIndex(list, i); double id = 0, pid = 0, layer = 0, x = 0, y = 0, w = 0, h = 0; char owner[96], name[160];
@@ -632,13 +701,15 @@ static void scan_windows(void) {
 		if (known && !known->is_popup && known->added) {
 			int moved = 0;
 			if (known->ax && !known->drag_ignore && now_ns() - known->fix_ns > 800000000ull && (x - known->lx > 6 || known->lx - x > 6 || y - known->ly > 6 || known->ly - y > 6) && !(buttons_down & 1)) {      /* the app (or a drag we missed) moved the window out of its slot: the crop would show other pixels */
-				CFTypeRef kp = CFStringCreateWithCString(0, "AXPosition", 0x08000100); struct pt pos = { (double)known->lx, (double)known->ly };
-				if (AXUIElementSetAttributeValue(known->ax, kp, AXValueCreate(1, &pos)) == 0) {
-					known->fix_ns = now_ns(); known->ox = known->lx; known->oy = known->ly; moved = 1;
+				CFTypeRef kp = cfstr_once(&cs_Pos, "AXPosition"); struct pt pos = { (double)known->lx, (double)known->ly };
+				CFTypeRef vp = AXValueCreate(1, &pos);
+				if (vp && AXUIElementSetAttributeValue(known->ax, kp, vp) == 0) {
+					known->fix_ns = now_ns(); known->ox = known->lx; known->oy = known->ly; known->pos_ns = known->fix_ns; moved = 1;
 					printf("window %d: found out of its slot at (%d,%d), put back\n", known->t.id, (int)x, (int)y);
 				}
+				if (vp) CFRelease(vp);
 			}
-			if (!moved) { known->ox = (int)x; known->oy = (int)y; }
+			if (!moved) { known->ox = (int)x; known->oy = (int)y; known->pos_ns = now_ns(); }
 			if ((int)w > 0 && (int)h > 0 && (known->cw != (int)w || known->ch != (int)h)) {
 				known->cw = (int)w; known->ch = (int)h;
 				if (!known->cfg_retry) need_relayout = 1;
@@ -652,6 +723,7 @@ static void scan_windows(void) {
 			if (pw && pw->added) { if (ax_is_sheet(x + w / 2, y + h / 2)) { if (nsheet < 8) { sheet_id[nsheet] = (int)id; sheet_seen[nsheet++] = 1; printf("sheet %d appeared (%dx%d): drawn inside its window\n", (int)id, (int)w, (int)h); } }
 				else {
 					struct target tt = { (int)id, (int)pid, x, y, w, h }; AXRef aw = find_ax_window((int)pid, &tt, 1); char role[64], sub[64]; int real = ax_window_kind(aw, role, sub, sizeof role);
+					if (aw) CFRelease(aw);
 					if (real) { int ok = add_toplevel((int)id, (int)pid, owner, name, x, y, w, h); if (ok) for (int k = 0; k < MAXTOP; k++) if (gws[k].t.id == (int)id) seen[k] = 1; }
 					else {
 						int inside = x >= pw->ox - 2 && y >= pw->oy - 2 && x + w <= pw->ox + pw->cw + 2 && y + h <= pw->oy + pw->ch + 2, ig = 0; for (int q = 0; q < nign; q++) if (ign_id[q] == (int)id) ig = 1;
@@ -674,7 +746,7 @@ static void scan_windows(void) {
 	CFRelease(list); if (nc_pid) clear_banners(nc_pid);
 	if (need_relayout && !(buttons_down & 1)) relayout();
 	for (int q = 0; q < nsheet; ) if (!sheet_seen[q]) { printf("sheet %d went away\n", sheet_id[q]); for (int r = q; r < nsheet - 1; r++) sheet_id[r] = sheet_id[r + 1]; nsheet--; for (int r = q; r < nsheet; r++) sheet_seen[r] = sheet_seen[r + 1]; } else q++;
-	for (int k = 0; k < ngw; k++) if (!gws[k].dead && !seen[k] && gws[k].added_ok && !gws[k].is_popup) check_fullscreen(&gws[k]);      /* a window that left the screen list may have gone full screen (its own Space): put it back instead of removing its tile */
+	for (int k = 0; k < ngw; k++) if (!gws[k].dead && !seen[k] && gws[k].added_ok && !gws[k].is_popup) check_fullscreen_now(&gws[k]);      /* a window that left the screen list may have gone full screen (its own Space): put it back instead of removing its tile */
 	for (int k = 0; k < ngw; k++) if (!gws[k].dead && !seen[k] && gws[k].added_ok && !(gws[k].fs_ns && !gws[k].is_popup && now_ns() - gws[k].fs_ns < 4000000000ull)) remove_win(&gws[k], gws[k].is_popup ? "it went away" : "the window closed or the app quit");
 }
 
@@ -686,7 +758,7 @@ static void clip_init(void) {
 	clip_pb = m0(objc_getClass("NSPasteboard"), "generalPasteboard"); clip_cc = ((long (*)(id, SEL))objc_msgSend_p)(clip_pb, sel_registerName("changeCount"));
 	printf("clipboard: sharing text with the host is ON\n");
 }
-static CFTypeRef clip_type(void) { return CFStringCreateWithCString(0, "public.utf8-plain-text", 0x08000100); }
+static CFTypeRef clip_type(void) { return cfstr_once(&cs_Utf8, "public.utf8-plain-text"); }
 static void clip_poll(void) {            /* the guest's pasteboard changed: send the text to the host */
 	if (!clip_on || !clip_pb) return; unsigned long long n = now_ns(); if (n - clip_last_ns < 200000000ull) return; clip_last_ns = n;
 	long cc = ((long (*)(id, SEL))objc_msgSend_p)(clip_pb, sel_registerName("changeCount")); if (cc == clip_cc) return; clip_cc = cc;
@@ -700,6 +772,7 @@ static void clip_set(const char *t, size_t len) {   /* the host copied: put its 
 	CFTypeRef str = CFStringCreateWithCString(0, z, 0x08000100); free(z); if (!str) return;
 	((long (*)(id, SEL))objc_msgSend_p)(clip_pb, sel_registerName("clearContents"));
 	((char (*)(id, SEL, id, id))objc_msgSend_p)(clip_pb, sel_registerName("setString:forType:"), (id)str, (id)clip_type());
+	CFRelease(str);
 	clip_cc = ((long (*)(id, SEL))objc_msgSend_p)(clip_pb, sel_registerName("changeCount")); printf("clipboard: host -> guest\n");
 }
 /* ---- the no-copy route (GH-11): with nocopy=1 the host may take a window's pixels from the guest screen as Reims shows it, so for such a window no
@@ -734,7 +807,8 @@ static void nc_update(void) {
 	for (int i = 0; i < ngw; i++) { struct gw *g = &gws[i]; if (g->dead || g->is_popup || !g->added) continue;
 		int x = g->ox * sc, y = g->oy * sc, w = g->cw * sc, h = g->ch * sc;
 		if (g->nc_sx != x || g->nc_sy != y || g->nc_sw != w || g->nc_sh != h) { g->nc_sx = x; g->nc_sy = y; g->nc_sw = w; g->nc_sh = h; g->nc_stab_ns = t; }
-		int settled = g->nc_en || t - g->nc_stab_ns > 700000000ull;      /* a new window is shown from the ring only once its place has not changed for 0.7 s (at start the windows are still being put in their slots) */
+		int settled = g->nc_en || g->nc_fast || (t - g->nc_stab_ns > 700000000ull);      /* a new window is shown from the ring only once its place has not changed for 0.7 s, except on its first instant no-copy pass */
+		g->nc_fast = 0;
 		int in_slot = g->ox - g->lx <= 6 && g->lx - g->ox <= 6 && g->oy - g->ly <= 6 && g->ly - g->oy <= 6;
 		int want = settled && t >= g->nc_block && g->cw > 0 && g->ch > 0 && in_slot && x >= 0 && y >= 0 && x + w <= dw && y + h <= dh && !nc_overlap(g, x, y, w, h);
 		if (want && (!g->nc_en || g->nc_x != x || g->nc_y != y || g->nc_w != w || g->nc_h != h)) {
@@ -747,6 +821,413 @@ static void nc_update(void) {
 	}
 }
 static char hostbuf[CW_CLIP_MAX + 64];
+#include "axmenu.inc"
+
+/* ---- background AX poller: periodic menu-bar titles (1.2 s) and fullscreen guard (40 / 300 ms) off the input thread ---- */
+static volatile int axbg_lock;
+static int axbg_started, axbg_wake[2] = { -1, -1 }, axbg_wake_pend;
+static unsigned long long axbg_fs_watch_until;
+
+struct axbg_slot {
+	int active, pid;
+	uint32_t win_id;
+	AXRef ax;
+	int menus_dirty;
+	uint32_t menus_win_id, menus_cnt, menus_len;
+	char menus[1024];
+	int fs_dirty;
+	uint32_t fs_win_id;
+	unsigned long long fs_ns;
+};
+static struct axbg_slot axbg_slots[MAXTOP];
+
+static void axbg_spin_lock(void) { while (__atomic_exchange_n(&axbg_lock, 1, __ATOMIC_ACQUIRE)) { } }
+static void axbg_spin_unlock(void) { __atomic_store_n(&axbg_lock, 0, __ATOMIC_RELEASE); }
+
+static void watch_fullscreen(void) {
+	unsigned long long until = now_ns() + 2000000000ull;
+	unsigned long long cur = __atomic_load_n(&axbg_fs_watch_until, __ATOMIC_RELAXED);
+	if (until > cur) __atomic_store_n(&axbg_fs_watch_until, until, __ATOMIC_RELEASE);
+	if (axbg_wake[1] >= 0 && !__atomic_exchange_n(&axbg_wake_pend, 1, __ATOMIC_ACQ_REL)) {
+		ssize_t r = write(axbg_wake[1], "w", 1); (void)r;
+	}
+}
+
+static void *axbg_worker(void *arg) {
+	(void)arg;
+	static char last_menus[MAXTOP][1024];
+	static uint32_t last_menus_id[MAXTOP];
+	static unsigned long long menus_ns[MAXTOP];
+	unsigned long long fs_last = 0;
+	CFTypeRef kfs = cfstr_once(&cs_FullScreen, "AXFullScreen");
+
+	for (;;) {
+		int active[MAXTOP], pid[MAXTOP];
+		uint32_t win_id[MAXTOP];
+		AXRef ax_ref[MAXTOP];
+		axbg_spin_lock();
+		for (int i = 0; i < MAXTOP; i++) {
+			active[i] = axbg_slots[i].active;
+			pid[i] = axbg_slots[i].pid;
+			win_id[i] = axbg_slots[i].win_id;
+			ax_ref[i] = (active[i] && axbg_slots[i].ax) ? CFRetain(axbg_slots[i].ax) : 0;
+		}
+		axbg_spin_unlock();
+
+		unsigned long long t = now_ns();
+		unsigned long long watch = __atomic_load_n(&axbg_fs_watch_until, __ATOMIC_ACQUIRE);
+		int wake_main = 0;
+
+		if (t - fs_last >= (t < watch ? 40000000ull : 300000000ull)) {
+			fs_last = t;
+			for (int i = 0; i < MAXTOP; i++) {
+				if (!active[i] || !ax_ref[i] || !kTrue || !kFalse || !kfs) continue;
+				if (AXUIElementSetMessagingTimeout) AXUIElementSetMessagingTimeout(ax_ref[i], 0.15f);
+				CFTypeRef v = 0;
+				if (AXUIElementCopyAttributeValue(ax_ref[i], kfs, &v) == 0 && v) {
+					if (v == kTrue) {
+						unsigned long long fns = now_ns();
+						AXUIElementSetAttributeValue(ax_ref[i], kfs, kFalse);
+						axbg_spin_lock();
+						if (axbg_slots[i].active && axbg_slots[i].win_id == win_id[i]) {
+							axbg_slots[i].fs_dirty = 1;
+							axbg_slots[i].fs_win_id = win_id[i];
+							axbg_slots[i].fs_ns = fns;
+						}
+						axbg_spin_unlock();
+						wake_main = 1;
+					}
+					CFRelease(v);
+				}
+			}
+		}
+
+		for (int i = 0; i < MAXTOP; i++) {
+			if (!active[i] || pid[i] <= 0) { last_menus_id[i] = 0; last_menus[i][0] = 0; menus_ns[i] = 0; continue; }
+			if (last_menus_id[i] != win_id[i]) { last_menus_id[i] = win_id[i]; last_menus[i][0] = 0; menus_ns[i] = 0; }
+			if (now_ns() - menus_ns[i] < 1200000000ull) continue;
+			menus_ns[i] = now_ns();
+			AXRef app = AXUIElementCreateApplication(pid[i]);
+			if (!app) continue;
+			if (AXUIElementSetMessagingTimeout) AXUIElementSetMessagingTimeout(app, 0.2f);
+			CFTypeRef mb = 0, kids = 0;
+			char buf[1024]; int len = 0, cnt = 0; buf[0] = 0;
+			if (AXUIElementCopyAttributeValue(app, kAXMenuBar, &mb) == 0 && mb) {
+				if (AXUIElementCopyAttributeValue(mb, kAXChildren, &kids) == 0 && axm_is_array(kids)) {
+					CFIndex n = CFArrayGetCount(kids);
+					for (CFIndex j = 1; j < n && cnt < 24; j++) {
+						char mt[96]; mt[0] = 0;
+						int tl = axm_get_str(CFArrayGetValueAtIndex(kids, j), kAXTitle, mt, sizeof mt);
+						if (!tl || len + tl + 2 >= (int)sizeof buf) continue;
+						memcpy(buf + len, mt, (size_t)tl); len += tl; buf[len++] = '\n'; cnt++;
+					}
+				}
+				if (kids) CFRelease(kids);
+				CFRelease(mb);
+			}
+			CFRelease(app);
+			buf[len] = 0;
+			if (strcmp(buf, last_menus[i]) != 0) {
+				memcpy(last_menus[i], buf, (size_t)len + 1);
+				axbg_spin_lock();
+				if (axbg_slots[i].active && axbg_slots[i].win_id == win_id[i]) {
+					memcpy(axbg_slots[i].menus, buf, (size_t)len + 1);
+					axbg_slots[i].menus_len = (uint32_t)len;
+					axbg_slots[i].menus_cnt = (uint32_t)cnt;
+					axbg_slots[i].menus_win_id = win_id[i];
+					axbg_slots[i].menus_dirty = 1;
+				}
+				axbg_spin_unlock();
+				wake_main = 1;
+			}
+		}
+
+		for (int i = 0; i < MAXTOP; i++) if (ax_ref[i]) CFRelease(ax_ref[i]);
+		if (wake_main && use_sck && !__atomic_exchange_n(&wake_pending, 1, __ATOMIC_ACQ_REL)) {
+			ssize_t r = write(wake[1], "x", 1); (void)r;
+		}
+
+		int tmo = now_ns() < __atomic_load_n(&axbg_fs_watch_until, __ATOMIC_ACQUIRE) ? 40 : 300;
+		struct pollfd p = { axbg_wake[0], 1, 0 };
+		if (poll(&p, 1, tmo) > 0 && (p.revents & 1)) {
+			char c[16]; ssize_t r = read(axbg_wake[0], c, sizeof c); (void)r;
+			__atomic_store_n(&axbg_wake_pend, 0, __ATOMIC_RELEASE);
+		}
+	}
+	return 0;
+}
+
+static void axbg_init(void) {
+	if (axbg_started) return;
+	axmenu_load_syms();
+	if (pipe(axbg_wake) != 0) return;
+	unsigned long tid = 0;
+	if (pthread_create(&tid, 0, axbg_worker, 0) != 0) return;
+	axbg_started = 1;
+}
+
+static void axbg_poll(void) {
+	if (!axbg_started) return;
+	AXRef drop_ax[MAXTOP]; int ndrop = 0, wake_bg = 0;
+	struct { int have; uint32_t win_id, cnt, len; char menus[1024]; } mres[MAXTOP];
+	struct { int have; uint32_t win_id; unsigned long long fs_ns; } fres[MAXTOP];
+	memset(mres, 0, sizeof mres); memset(fres, 0, sizeof fres);
+
+	axbg_spin_lock();
+	for (int i = 0; i < MAXTOP; i++) {
+		struct gw *g = &gws[i];
+		struct axbg_slot *s = &axbg_slots[i];
+		int want_active = !g->dead && !g->is_popup && g->added;
+		uint32_t want_id = want_active ? (uint32_t)g->t.id : 0;
+		int want_pid = want_active ? g->t.pid : 0;
+		AXRef want_ax = want_active ? g->ax : 0;
+		if (want_active && (!s->active || s->win_id != want_id)) wake_bg = 1;
+		if (s->ax != want_ax || s->win_id != want_id) {
+			if (s->ax && ndrop < MAXTOP) drop_ax[ndrop++] = s->ax;
+			s->ax = want_ax ? CFRetain(want_ax) : 0;
+		}
+		s->active = want_active;
+		s->win_id = want_id;
+		s->pid = want_pid;
+		if (s->menus_dirty) {
+			mres[i].have = 1; mres[i].win_id = s->menus_win_id; mres[i].cnt = s->menus_cnt; mres[i].len = s->menus_len;
+			memcpy(mres[i].menus, s->menus, s->menus_len + 1);
+			s->menus_dirty = 0;
+		}
+		if (s->fs_dirty) {
+			fres[i].have = 1; fres[i].win_id = s->fs_win_id; fres[i].fs_ns = s->fs_ns;
+			s->fs_dirty = 0;
+		}
+	}
+	axbg_spin_unlock();
+
+	for (int i = 0; i < ndrop; i++) CFRelease(drop_ax[i]);
+	if (wake_bg && axbg_wake[1] >= 0 && !__atomic_exchange_n(&axbg_wake_pend, 1, __ATOMIC_ACQ_REL)) {
+		ssize_t r = write(axbg_wake[1], "n", 1); (void)r;
+	}
+
+	unsigned long long t = now_ns();
+	for (int i = 0; i < MAXTOP; i++) {
+		struct gw *g = &gws[i];
+		if (g->dead || g->is_popup || !g->added) continue;
+		if (mres[i].have && (uint32_t)g->t.id == mres[i].win_id && strcmp(mres[i].menus, g->menus) != 0) {
+			memcpy(g->menus, mres[i].menus, mres[i].len + 1);
+			struct cw_menus m = { (unsigned)g->t.id, mres[i].cnt, mres[i].len };
+			send_msg(CW_MENUS, &m, sizeof m, g->menus, mres[i].len);
+			printf("menus of window %d (%s): %u (%s)\n", g->t.id, g->t.owner, mres[i].cnt, mres[i].len ? g->menus : "none");
+		}
+		if (fres[i].have && (uint32_t)g->t.id == fres[i].win_id) {
+			g->fs_ns = fres[i].fs_ns;
+			if (!g->fs_sent) {
+				g->fs_sent = 1;
+				struct cw_fullscreen f = { (unsigned)g->t.id, 1 };
+				send_msg(CW_FULLSCREEN, &f, sizeof f, 0, 0);
+				printf("window %d: the app went full screen; put back, the host shows the tile full screen\n", g->t.id);
+			}
+		} else if (g->fs_sent && t - g->fs_ns > 1500000000ull) {
+			g->fs_sent = 0;
+		}
+	}
+}
+
+/* ---- winstream set-rt 1|0: toggle Accessibility -> Display -> Reduce transparency via AX ---- */
+static int has_ci(const char *h, const char *n) {
+	size_t m = strlen(n); if (!m) return 1;
+	for (; *h; h++) {
+		size_t k = 0;
+		while (k < m && h[k]) {
+			char a = h[k], b = n[k];
+			if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+			if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+			if (a != b) break;
+			k++;
+		}
+		if (k == m) return 1;
+	}
+	return 0;
+}
+
+static int rt_match_text(const char *s) {
+	return s && s[0] && (has_ci(s, "reduce transparency") || has_ci(s, "reducetransparency"));
+}
+
+static int rt_el_matches(AXRef el, CFTypeRef kLabel, CFTypeRef kHelp, CFTypeRef kIdent, CFTypeRef kVal, CFTypeRef kTUE) {
+	char s[256];
+	if (axm_get_str(el, kAXTitle, s, sizeof s) && rt_match_text(s)) return 1;
+	if (axm_get_str(el, cfstr_once(&cs_Desc, "AXDescription"), s, sizeof s) && rt_match_text(s)) return 1;
+	if (kLabel && axm_get_str(el, kLabel, s, sizeof s) && rt_match_text(s)) return 1;
+	if (kHelp && axm_get_str(el, kHelp, s, sizeof s) && rt_match_text(s)) return 1;
+	if (kIdent && axm_get_str(el, kIdent, s, sizeof s) && rt_match_text(s)) return 1;
+	if (kTUE) {
+		CFTypeRef tue = 0;
+		if (AXUIElementCopyAttributeValue(el, kTUE, &tue) == 0 && tue) {
+			int hit = 0;
+			if (axm_is_ax(tue)) {
+				if (kVal && axm_get_str(tue, kVal, s, sizeof s) && rt_match_text(s)) hit = 1;
+				else if (axm_get_str(tue, kAXTitle, s, sizeof s) && rt_match_text(s)) hit = 1;
+				else if (axm_get_str(tue, cfstr_once(&cs_Desc, "AXDescription"), s, sizeof s) && rt_match_text(s)) hit = 1;
+			}
+			CFRelease(tue);
+			if (hit) return 1;
+		}
+	}
+	return 0;
+}
+
+static AXRef rt_find_toggle(AXRef el, int depth, int *budget, CFTypeRef kLabel, CFTypeRef kHelp, CFTypeRef kIdent, CFTypeRef kVal, CFTypeRef kTUE) {
+	if (!el || depth > 24 || *budget <= 0) return 0;
+	(*budget)--;
+	char role[64], sub[64];
+	axm_get_str(el, kAXRole, role, sizeof role);
+	axm_get_str(el, kAXSubrole, sub, sizeof sub);
+	int is_toggle = !strcmp(role, "AXCheckBox") || !strcmp(role, "AXSwitch") || !strcmp(sub, "AXSwitch");
+	if (is_toggle && rt_el_matches(el, kLabel, kHelp, kIdent, kVal, kTUE)) return CFRetain(el);
+
+	CFTypeRef kids = 0;
+	if (AXUIElementCopyAttributeValue(el, kAXChildren, &kids) != 0 || !axm_is_array(kids)) {
+		if (kids) CFRelease(kids);
+		return 0;
+	}
+	CFIndex n = CFArrayGetCount(kids);
+	int saw_label = 0; AXRef sibling_toggle = 0, found = 0;
+	for (CFIndex i = 0; i < n && *budget > 0; i++) {
+		AXRef c = CFArrayGetValueAtIndex(kids, i);
+		char cr[64], cs[64], txt[256];
+		axm_get_str(c, kAXRole, cr, sizeof cr);
+		axm_get_str(c, kAXSubrole, cs, sizeof cs);
+		int c_toggle = !strcmp(cr, "AXCheckBox") || !strcmp(cr, "AXSwitch") || !strcmp(cs, "AXSwitch");
+		if (c_toggle) {
+			if (rt_el_matches(c, kLabel, kHelp, kIdent, kVal, kTUE)) { found = CFRetain(c); break; }
+			if (!sibling_toggle) sibling_toggle = c;
+		} else if (!strcmp(cr, "AXStaticText")) {
+			if ((kVal && axm_get_str(c, kVal, txt, sizeof txt) && rt_match_text(txt)) ||
+			    (axm_get_str(c, kAXTitle, txt, sizeof txt) && rt_match_text(txt)))
+				saw_label = 1;
+		}
+		found = rt_find_toggle(c, depth + 1, budget, kLabel, kHelp, kIdent, kVal, kTUE);
+		if (found) break;
+	}
+	if (!found && saw_label && sibling_toggle) found = CFRetain(sibling_toggle);
+	CFRelease(kids);
+	return found;
+}
+
+static int rt_current(id ws) {
+	return ((unsigned char (*)(id, SEL))objc_msgSend_p)(ws, sel_registerName("accessibilityDisplayShouldReduceTransparency")) ? 1 : 0;
+}
+
+static id rt_find_sysprefs_app(void) {
+	id ra_cls = objc_getClass("NSRunningApplication"), ns_str_cls = objc_getClass("NSString");
+	if (!ra_cls || !ns_str_cls) return 0;
+	id bid = ((id (*)(id, SEL, const char *))objc_msgSend_p)(ns_str_cls, sel_registerName("stringWithUTF8String:"), "com.apple.systempreferences");
+	if (!bid) return 0;
+	id arr = m1(ra_cls, "runningApplicationsWithBundleIdentifier:", bid);
+	if (!arr || mcount(arr, "count") == 0) return 0;
+	return ((id (*)(id, SEL, unsigned long))objc_msgSend_p)(arr, sel_registerName("objectAtIndex:"), 0);
+}
+
+static int set_rt_main(int argc, char **argv) {
+	if (argc < 3 || (strcmp(argv[2], "0") != 0 && strcmp(argv[2], "1") != 0)) {
+		printf("usage: winstream set-rt 1|0\n");
+		return 2;
+	}
+	int want = argv[2][0] == '1';
+	axmenu_load_syms();
+	if (!objc_lib) objc_lib = dlopen("/usr/lib/libobjc.A.dylib", 2);
+	dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 2);
+	dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", 2);
+	if (objc_lib) {
+		if (!objc_msgSend_p) objc_msgSend_p = dlsym(objc_lib, "objc_msgSend");
+		if (!objc_getClass) LOAD(objc_lib, objc_getClass);
+		if (!sel_registerName) LOAD(objc_lib, sel_registerName);
+	}
+	if (!CFRunLoopRunInMode) LOAD(cf, CFRunLoopRunInMode);
+	if (!kRunLoopMode) { CFTypeRef *pm = dlsym(cf, "kCFRunLoopDefaultMode"); kRunLoopMode = pm ? *pm : 0; }
+	if (!objc_msgSend_p || !objc_getClass || !sel_registerName) { printf("set-rt: objc runtime unavailable\n"); return 1; }
+
+	id ws_cls = objc_getClass("NSWorkspace"), ws = ws_cls ? m0(ws_cls, "sharedWorkspace") : 0;
+	if (!ws) { printf("set-rt: NSWorkspace unavailable\n"); return 1; }
+	int cur = rt_current(ws);
+	printf("set-rt: accessibilityDisplayShouldReduceTransparency=%d want=%d\n", cur, want);
+	if (cur == want) return 0;
+
+	if (!AXIsProcessTrusted || !AXIsProcessTrusted()) {
+		printf("set-rt: accessibility NOT granted\n");
+		return 1;
+	}
+	id ns_url_cls = objc_getClass("NSURL"), ns_str_cls = objc_getClass("NSString");
+	if (!ns_url_cls || !ns_str_cls) { printf("set-rt: NSURL/NSString unavailable\n"); return 1; }
+	id url_str = ((id (*)(id, SEL, const char *))objc_msgSend_p)(ns_str_cls, sel_registerName("stringWithUTF8String:"),
+		"x-apple.systempreferences:com.apple.Accessibility-Settings.extension?Display");
+	id url = url_str ? m1(ns_url_cls, "URLWithString:", url_str) : 0;
+	if (!url || !((unsigned char (*)(id, SEL, id))objc_msgSend_p)(ws, sel_registerName("openURL:"), url)) {
+		printf("set-rt: failed to open Accessibility Display pane\n");
+		return 1;
+	}
+
+	CFTypeRef kLabel = CFStringCreateWithCString(0, "AXLabel", 0x08000100);
+	CFTypeRef kHelp = CFStringCreateWithCString(0, "AXHelp", 0x08000100);
+	CFTypeRef kIdent = CFStringCreateWithCString(0, "AXIdentifier", 0x08000100);
+	CFTypeRef kVal = CFStringCreateWithCString(0, "AXValue", 0x08000100);
+	CFTypeRef kTUE = CFStringCreateWithCString(0, "AXTitleUIElement", 0x08000100);
+	CFTypeRef kWins = cfstr_once(&cs_Windows, "AXWindows");
+
+	id sysprefs = 0;
+	int pressed = 0;
+	for (int attempt = 0; attempt < 35 && !pressed; attempt++) {
+		if (CFRunLoopRunInMode && kRunLoopMode) CFRunLoopRunInMode(kRunLoopMode, 0.2, 0); else usleep(200000);
+		if (rt_current(ws) == want) { pressed = 1; break; }
+		sysprefs = rt_find_sysprefs_app();
+		if (!sysprefs) continue;
+		int pid = ((int (*)(id, SEL))objc_msgSend_p)(sysprefs, sel_registerName("processIdentifier"));
+		if (pid <= 0) continue;
+		AXRef app = AXUIElementCreateApplication(pid);
+		if (!app) continue;
+		if (AXUIElementSetMessagingTimeout) AXUIElementSetMessagingTimeout(app, 0.5f);
+		AXRef toggle = 0;
+		CFTypeRef wins_arr = 0;
+		if (kWins && AXUIElementCopyAttributeValue(app, kWins, &wins_arr) == 0 && axm_is_array(wins_arr)) {
+			CFIndex nw = CFArrayGetCount(wins_arr);
+			for (CFIndex wi = 0; wi < nw && !toggle; wi++) {
+				int budget = 2500;
+				toggle = rt_find_toggle(CFArrayGetValueAtIndex(wins_arr, wi), 0, &budget, kLabel, kHelp, kIdent, kVal, kTUE);
+			}
+			CFRelease(wins_arr);
+		}
+		if (!toggle) {
+			int budget = 2500;
+			toggle = rt_find_toggle(app, 0, &budget, kLabel, kHelp, kIdent, kVal, kTUE);
+		}
+		if (toggle) {
+			int perr = AXUIElementPerformAction(toggle, kAXPress);
+			printf("set-rt: pressed Reduce transparency toggle (err=%d)\n", perr);
+			CFRelease(toggle);
+			pressed = (perr == 0);
+		}
+		CFRelease(app);
+	}
+
+	if (pressed) {
+		for (int i = 0; i < 30; i++) {
+			if (rt_current(ws) == want) break;
+			if (CFRunLoopRunInMode && kRunLoopMode) CFRunLoopRunInMode(kRunLoopMode, 0.1, 0); else usleep(100000);
+		}
+	}
+	if (!sysprefs) sysprefs = rt_find_sysprefs_app();
+	if (sysprefs) {
+		((unsigned char (*)(id, SEL))objc_msgSend_p)(sysprefs, sel_registerName("terminate"));
+		if (CFRunLoopRunInMode && kRunLoopMode) CFRunLoopRunInMode(kRunLoopMode, 0.1, 0); else usleep(100000);
+	}
+	if (kLabel) CFRelease(kLabel);
+	if (kHelp) CFRelease(kHelp);
+	if (kIdent) CFRelease(kIdent);
+	if (kVal) CFRelease(kVal);
+	if (kTUE) CFRelease(kTUE);
+
+	cur = rt_current(ws);
+	printf("set-rt: done accessibilityDisplayShouldReduceTransparency=%d want=%d\n", cur, want);
+	return cur == want ? 0 : 1;
+}
 
 /* messages from the host: 0 = the host closed or asked to stop */
 static int handle_host(void) {
@@ -770,6 +1251,8 @@ static int handle_host(void) {
 		}
 		if (hd.type == CW_ACK) { if (inflight > 0) inflight--; inflight_ns = now_ns(); continue; }
 		if (hd.type == CW_MENU && hd.len >= sizeof(struct cw_menu) && g) { open_menu(g, ((const struct cw_menu *)buf)->index); continue; }
+		if (hd.type == CW_MENU_GET && hd.len >= sizeof(struct cw_menu_get) && g) { axmenu_enqueue_get(g, (const struct cw_menu_get *)buf); continue; }
+		if (hd.type == CW_MENU_ACT && hd.len >= sizeof(struct cw_menu_act) && g) { axmenu_enqueue_act(g, (const struct cw_menu_act *)buf, buf + sizeof(struct cw_menu_act), hd.len - (uint32_t)sizeof(struct cw_menu_act)); continue; }
 		if (hd.type == CW_CLOSE) { if (g && !g->is_popup) close_window(g); }
 		else if (hd.type == CW_POPUP_DONE) { if (g && g->is_popup) { printf("popup %u: dismissed by the host, sending Escape\n", id); key_tap(53); } }
 		else if (hd.type == CW_POINTER && hd.len >= sizeof(struct cw_pointer) && g) do_pointer(g, (const void *)buf);
@@ -779,8 +1262,10 @@ static int handle_host(void) {
 		else if (hd.type == CW_CONFIGURE && hd.len >= sizeof(struct cw_configure) && g) {
 			struct cw_configure c; memcpy(&c, buf, sizeof c); int rw = 0, rh = 0, err = -1; unsigned long long a = now_ns();
 			g->want_w = c.w; g->want_h = c.h;
-			int ty = g->ly > 0 ? g->ly : menu_y;
-			if (g->ax) err = ax_resize(g->ax, g->lx, ty, c.w, c.h, &rw, &rh); else { rw = (int)g->t.w; rh = (int)g->t.h; err = 0; }
+			int tx = g->lx, ty = g->ly > 0 ? g->ly : menu_y;
+			if (disp_w > 0 && tx + c.w > disp_w) { tx = disp_w - c.w; if (tx < 0) tx = 0; }
+			if (disp_h > 0 && ty + c.h > disp_h) { ty = disp_h - c.h; if (ty < menu_y) ty = menu_y; }
+			if (g->ax) err = ax_resize(g->ax, tx, ty, c.w, c.h, &rw, &rh); else { rw = (int)g->t.w; rh = (int)g->t.h; err = 0; }
 			printf("window %u: configure %dx%d -> app has %dx%d (AX error %d, %llu ms)\n", id, c.w, c.h, rw, rh, err, (now_ns() - a) / 1000000);
 			refresh_origin(g); g->cw = rw; g->ch = rh;
 			int fs_busy = g->fs_ns && now_ns() - g->fs_ns < 4000000000ull && (rw != c.w || rh != c.h);
@@ -790,6 +1275,7 @@ static int handle_host(void) {
 			} else {
 				g->cfg_retry = 0; relayout();
 				struct cw_win_geom ge = { id, rw, rh, 1000 }; send_msg(CW_WIN_GEOM, &ge, sizeof ge, 0, 0);
+				nc_update();
 			}
 		} else printf("host message type %u (%u bytes), ignored\n", hd.type, hd.len);
 	}
@@ -800,28 +1286,112 @@ int open(const char *, int, ...);
 static char argbuf[2048], *argvv[64];
 
 /* the display's modes (public CoreGraphics): points and pixels. display=WxH@S picks the mode of S pixels per point whose point size is nearest
- * to W x H (the host tile's logical size), and makes it the mode of this login session; the capture then runs at pixel size. */
-static int display_setup(const char *want, int list) {
+ * to W x H (the host tile's logical size), and makes it the mode of this login session (or permanently when perm!=0); the capture then runs at pixel size. */
+static int display_setup_opts(const char *want, int list, int perm, int retry_ms) {
 	unsigned (*MainID)(void) = dlsym(cg, "CGMainDisplayID"); CFTypeRef (*CopyAll)(unsigned, CFTypeRef) = dlsym(cg, "CGDisplayCopyAllDisplayModes"), (*CopyCur)(unsigned) = dlsym(cg, "CGDisplayCopyDisplayMode");
 	unsigned long (*mw)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetWidth"), (*mh)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetHeight"), (*pw)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetPixelWidth"), (*ph)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetPixelHeight");
-	if (!MainID || !CopyAll || !CopyCur || !mw || !pw) return 0; unsigned id = MainID();
+	if (!MainID || !CopyAll || !CopyCur || !mw || !mh || !pw || !ph) return 0; unsigned id = MainID();
 	CFTypeRef opt = 0; { CFTypeRef *k = dlsym(cg, "kCGDisplayShowDuplicateLowResolutionModes"), *t = dlsym(cf, "kCFBooleanTrue"); void *kc = dlsym(cf, "kCFTypeDictionaryKeyCallBacks"), *vc = dlsym(cf, "kCFTypeDictionaryValueCallBacks");
 		CFTypeRef (*mk)(void *, const void **, const void **, CFIndex, const void *, const void *) = dlsym(cf, "CFDictionaryCreate"); if (k && t && mk) { const void *ks[1] = { *k }, *vs[1] = { *t }; opt = mk(0, ks, vs, 1, kc, vc); } }
-	CFTypeRef all = CopyAll(id, opt); CFIndex n = all ? CFArrayGetCount(all) : 0;
-	if (list) for (CFIndex i = 0; i < n; i++) { CFTypeRef m = CFArrayGetValueAtIndex(all, i); { double (*rr)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetRefreshRate"); printf("mode: %lux%lu points, %lux%lu pixels, %.1f Hz\n", mw(m), mh(m), pw(m), ph(m), rr ? rr(m) : -1.0); } }
+	double (*rr)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetRefreshRate");
 	int W = 0, H = 0, S = 0; if (want) { const char *q = want; W = atoi(q); while (*q && *q != 'x') q++; if (*q) H = atoi(++q); while (*q && *q != '@') q++; if (*q) S = atoi(q + 1); }
-	if (W > 0 && H > 0 && S >= 1) {
-		CFTypeRef best = 0; long bd = 1L << 40; for (CFIndex i = 0; i < n; i++) { CFTypeRef m = CFArrayGetValueAtIndex(all, i); if ((int)(pw(m) / mw(m)) != S) continue;
-			long dx = (long)mw(m) - W, dy = (long)mh(m) - H, d = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy); if (d < bd) { bd = d; best = m; } }
-		CFTypeRef cur = CopyCur(id);
-		if (best && !(cur && mw(cur) == mw(best) && pw(cur) == pw(best))) {
-			int (*Begin)(void **) = dlsym(cg, "CGBeginDisplayConfiguration"), (*Conf)(void *, unsigned, CFTypeRef, CFTypeRef) = dlsym(cg, "CGConfigureDisplayWithDisplayMode"), (*Done)(void *, int) = dlsym(cg, "CGCompleteDisplayConfiguration"); void *cfg = 0;
-			int e = Begin ? Begin(&cfg) : -1; if (!e) e = Conf(cfg, id, best, 0); if (!e) e = Done(cfg, 1 /* for this session */);
-			printf("display: mode %lux%lu points at %dx -> %s (error %d)\n", mw(best), mh(best), S, e ? "FAILED" : "set", e); usleep(1500000); }
-		else if (!best) printf("display: no mode with %d pixels per point\n", S);
+	if (perm && (W <= 0 || H <= 0 || S < 1)) {
+		printf("display: invalid mode spec \"%s\" (expected WxH@S)\n", want ? want : "");
+		if (opt) CFRelease(opt);
+		return 0;
 	}
-	CFTypeRef cur = CopyCur(id); if (cur && mw(cur) > 0) { sc = (int)((pw(cur) + mw(cur) / 2) / mw(cur)); if (sc < 1) sc = 1; if (sc > 3) sc = 3; { double (*rr)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetRefreshRate"); printf("display: %lux%lu points, %lux%lu pixels, scale %d, refresh %.1f Hz\n", mw(cur), mh(cur), pw(cur), ph(cur), sc, rr ? rr(cur) : -1.0); } }
-	return 1;
+	CFTypeRef all = 0, best = 0; double best_hz = -1.0; int waited = 0;
+	for (;;) {
+		if (all) CFRelease(all);
+		all = CopyAll(id, opt); CFIndex n = all ? CFArrayGetCount(all) : 0;
+		best = 0; long bd = 1L << 40; best_hz = -1.0; int close_match = 0;
+		if (W > 0 && H > 0 && S >= 1) {
+			for (CFIndex i = 0; i < n; i++) {
+				CFTypeRef m = CFArrayGetValueAtIndex(all, i);
+				unsigned long w = mw(m), h = mh(m);
+				if (w == 0 || h == 0 || (int)(pw(m) / w) != S) continue;
+				long dx = (long)w - W, dy = (long)h - H;
+				long adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy, d = adx + ady;
+				double hz = rr ? rr(m) : 0.0;
+				if (d < bd || (d == bd && hz > best_hz)) { bd = d; best_hz = hz; best = m; close_match = (adx <= 16 && ady <= 16); }
+			}
+		}
+		if (retry_ms <= 0 || close_match || waited >= retry_ms) break;
+		usleep(250000);
+		waited += 250;
+	}
+	if (list && all) {
+		CFIndex n = CFArrayGetCount(all);
+		for (CFIndex i = 0; i < n; i++) { CFTypeRef m = CFArrayGetValueAtIndex(all, i); printf("mode: %lux%lu points, %lux%lu pixels, %.1f Hz\n", mw(m), mh(m), pw(m), ph(m), rr ? rr(m) : -1.0); }
+	}
+	int ok = 1;
+	if (W > 0 && H > 0 && S >= 1) {
+		CFTypeRef cur = CopyCur(id);
+		double cur_hz = (cur && rr) ? rr(cur) : 0.0;
+		int same_hz = !rr || (cur_hz > 0.0 && best_hz > 0.0 ? (cur_hz - best_hz < 0.5 && best_hz - cur_hz < 0.5) : cur_hz == best_hz);
+		if (best && !(cur && mw(cur) == mw(best) && mh(cur) == mh(best) && pw(cur) == pw(best) && ph(cur) == ph(best) && same_hz)) {
+			int (*Begin)(void **) = dlsym(cg, "CGBeginDisplayConfiguration"), (*Conf)(void *, unsigned, CFTypeRef, CFTypeRef) = dlsym(cg, "CGConfigureDisplayWithDisplayMode"), (*Done)(void *, int) = dlsym(cg, "CGCompleteDisplayConfiguration"); void *cfg = 0;
+			int e = Begin ? Begin(&cfg) : -1; if (!e) e = Conf(cfg, id, best, 0); if (!e) e = Done(cfg, perm ? 2 /* kCGConfigurePermanently */ : 1 /* for this session */);
+			printf("display: mode %lux%lu points at %dx %.1f Hz -> %s (error %d)\n", mw(best), mh(best), S, best_hz, e ? "FAILED" : "set", e);
+			if (e) { if (perm) ok = 0; }
+			else usleep(perm ? 500000 : 1500000);
+		} else if (!best) {
+			printf("display: no mode with %d pixels per point\n", S);
+			if (perm) ok = 0;
+		}
+		if (cur) CFRelease(cur);
+	}
+	CFTypeRef cur = CopyCur(id); if (cur && mw(cur) > 0) { if (mw(cur) > 0 && mh(cur) > 0) { disp_w = (int)mw(cur); disp_h = (int)mh(cur); } sc = (int)((pw(cur) + mw(cur) / 2) / mw(cur)); if (sc < 1) sc = 1; if (sc > 3) sc = 3; printf("display: %lux%lu points, %lux%lu pixels, scale %d, refresh %.1f Hz\n", mw(cur), mh(cur), pw(cur), ph(cur), sc, rr ? rr(cur) : -1.0); }
+	if (cur) CFRelease(cur);
+	if (all) CFRelease(all);
+	if (opt) CFRelease(opt);
+	return ok;
+}
+static int display_setup(const char *want, int list) { return display_setup_opts(want, list, 0, 0); }
+static int ns_screen_bounds(struct CGRect *fr, struct CGRect *vf) {
+	if (!objc_msgSend_p || !objc_getClass || !sel_registerName) return 0;
+	id cls = objc_getClass("NSScreen"); if (!cls) return 0;
+	id s = m0(cls, "mainScreen");
+	if (!s) { id arr = m0(cls, "screens"); if (arr && mcount(arr, "count") > 0) s = ((id (*)(id, SEL, unsigned long))objc_msgSend_p)(arr, sel_registerName("objectAtIndex:"), 0); }
+	if (!s) return 0;
+	*fr = ((struct CGRect (*)(id, SEL))objc_msgSend_p)(s, sel_registerName("frame"));
+	*vf = ((struct CGRect (*)(id, SEL))objc_msgSend_p)(s, sel_registerName("visibleFrame"));
+	return fr->w > 0 && fr->h > 0;
+}
+/* Ensure Dock auto-hide is active inside the Aqua login session via CoreDock so WindowServer clears its Dock visibleFrame
+ * margin (defaults write + killall Dock over SSH visually hides the Dock but can leave WindowServer's visibleFrame reserving
+ * the Dock height, which causes Safari to clamp its window height short of the bottom of the tile). Zero TCC prompts. */
+static void dock_ensure_autohide(void) {
+	Boolean (*get_ah)(void) = dlsym(ax, "CoreDockGetAutoHideEnabled");
+	void (*set_ah)(Boolean) = dlsym(ax, "CoreDockSetAutoHideEnabled");
+	if (!get_ah || !set_ah) {
+		void *hi = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices", 2);
+		if (hi) { if (!get_ah) get_ah = dlsym(hi, "CoreDockGetAutoHideEnabled"); if (!set_ah) set_ah = dlsym(hi, "CoreDockSetAutoHideEnabled"); }
+	}
+	if (!get_ah || !set_ah) { printf("dock: CoreDock auto-hide symbols not available\n"); return; }
+	if (!objc_lib) objc_lib = dlopen("/usr/lib/libobjc.A.dylib", 2);
+	if (objc_lib) {
+		if (!objc_msgSend_p) objc_msgSend_p = dlsym(objc_lib, "objc_msgSend");
+		if (!objc_getClass) LOAD(objc_lib, objc_getClass);
+		if (!sel_registerName) LOAD(objc_lib, sel_registerName);
+	}
+	dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", 2);
+	if (!CFRunLoopRunInMode) LOAD(cf, CFRunLoopRunInMode);
+	if (!kRunLoopMode) { CFTypeRef *pm = dlsym(cf, "kCFRunLoopDefaultMode"); kRunLoopMode = pm ? *pm : 0; }
+	struct CGRect fr = { 0, 0, 0, 0 }, vf = { 0, 0, 0, 0 };
+	int before = get_ah() ? 1 : 0, have_vf = ns_screen_bounds(&fr, &vf);
+	int inset = have_vf && (vf.y > 4.0 || vf.x > 4.0 || vf.w < fr.w - 4.0);
+	printf("dock: autohide=%d frame=%.0fx%.0f visible=%.0f,%.0f %.0fx%.0f\n", before, fr.w, fr.h, vf.x, vf.y, vf.w, vf.h);
+	if (!before || inset) {
+		if (before && inset) { set_ah(0); usleep(200000); }   /* force CoreDock to recompute visibleFrame when autohide already read 1 */
+		set_ah(1);
+		for (int i = 0; i < 30; i++) {
+			if (CFRunLoopRunInMode && kRunLoopMode) CFRunLoopRunInMode(kRunLoopMode, 0.05, 0); else usleep(50000);
+			have_vf = ns_screen_bounds(&fr, &vf);
+			if (get_ah() && (!have_vf || (vf.y <= 4.0 && vf.x <= 4.0 && vf.w >= fr.w - 4.0))) break;
+		}
+		printf("dock: after autohide=%d visible=%.0f,%.0f %.0fx%.0f\n", get_ah() ? 1 : 0, vf.x, vf.y, vf.w, vf.h);
+	}
 }
 int main(int argc, char **argv) {
 	if (argc == 2 && argv[1][0] == '@') {      /* arguments from a file, one line: lets a fixed LaunchAgent plist run with changing arguments */
@@ -832,7 +1402,7 @@ int main(int argc, char **argv) {
 	if (argc < 2) { printf("usage: winstream OWNER|#ID... [fps=5] [host=10.0.2.2] [port=7077] [secs=60]\n"); return 2; }
 	int fps = 5, port = 7077, secs = 60; unsigned char ip[4] = { 10, 0, 2, 2 }; const char *want[MAXW]; int nwant = 0;
 	for (int i = 1; i < argc; i++) {
-		if (!strcmp(argv[i], "nocopy=1")) nocopy_on = 1; else if (!strcmp(argv[i], "sckidle=old")) sck_idle = 0; else if (!strcmp(argv[i], "sckidle=skip")) sck_idle = 1; else if (!strcmp(argv[i], "sckidle=throttle")) sck_idle = 2; else if (!strcmp(argv[i], "sckidle=stop")) sck_idle = 3; else if (!strcmp(argv[i], "nosend=1")) nosend_px = 1; else if (!memcmp(argv[i], "workers=", 8)) nwork = atoi(argv[i] + 8); else if (!memcmp(argv[i], "inflight=", 9)) max_inflight = atoi(argv[i] + 9); else if (!strcmp(argv[i], "dumpnc=1")) dumpnc = 1; else if (!strcmp(argv[i], "clip=1")) clip_on = 1; else if (!strcmp(argv[i], "filt=exclude")) { excl_mode = 1; noexcl = 0; } else if (!strcmp(argv[i], "filt=include")) { excl_mode = 0; noexcl = 0; } else if (!memcmp(argv[i], "radius=", 7)) corner_r = atoi(argv[i] + 7); else if (!strcmp(argv[i], "filt=none")) { excl_mode = 1; noexcl = 1; } else if (!strcmp(argv[i], "noshadow=1")) noshadow = 1; else if (!memcmp(argv[i], "sck=", 4)) use_sck = argv[i][4] != '0'; else if (!memcmp(argv[i], "app=", 4)) app_name = argv[i] + 4; else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
+		if (!strcmp(argv[i], "nocopy=1")) nocopy_on = 1; else if (!strcmp(argv[i], "hostmenus=0")) host_menus = 0; else if (!strcmp(argv[i], "menudbg=1")) menu_dbg = 1; else if (!strcmp(argv[i], "sckidle=old")) sck_idle = 0; else if (!strcmp(argv[i], "sckidle=skip")) sck_idle = 1; else if (!strcmp(argv[i], "sckidle=throttle")) sck_idle = 2; else if (!strcmp(argv[i], "sckidle=stop")) sck_idle = 3; else if (!strcmp(argv[i], "nosend=1")) nosend_px = 1; else if (!memcmp(argv[i], "workers=", 8)) nwork = atoi(argv[i] + 8); else if (!memcmp(argv[i], "inflight=", 9)) max_inflight = atoi(argv[i] + 9); else if (!strcmp(argv[i], "dumpnc=1")) dumpnc = 1; else if (!strcmp(argv[i], "clip=1")) clip_on = 1; else if (!strcmp(argv[i], "filt=exclude")) { excl_mode = 1; noexcl = 0; } else if (!strcmp(argv[i], "filt=include")) { excl_mode = 0; noexcl = 0; } else if (!memcmp(argv[i], "radius=", 7)) corner_r = atoi(argv[i] + 7); else if (!strcmp(argv[i], "filt=none")) { excl_mode = 1; noexcl = 1; } else if (!strcmp(argv[i], "noshadow=1")) noshadow = 1; else if (!memcmp(argv[i], "sck=", 4)) use_sck = argv[i][4] != '0'; else if (!memcmp(argv[i], "app=", 4)) app_name = argv[i] + 4; else if (!memcmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4); else if (!memcmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "secs=", 5)) secs = atoi(argv[i] + 5);
 		else if (!memcmp(argv[i], "display=", 8)) { }
 		else if (!memcmp(argv[i], "host=", 5)) { const char *s = argv[i] + 5; for (int k = 0; k < 4; k++) { ip[k] = (unsigned char)atoi(s); while (*s && *s != '.') s++; if (*s) s++; } }
@@ -846,7 +1416,25 @@ int main(int argc, char **argv) {
 	LOAD(cf, CFArrayGetCount); LOAD(cf, CFArrayGetValueAtIndex); LOAD(cf, CFDictionaryGetValue); LOAD(cf, CFStringGetCString); LOAD(cf, CFNumberGetValue);
 	LOAD(cf, CFStringCreateWithCString); LOAD(cf, CFRelease); LOAD(cf, CFRetain); LOAD(cf, CFDataGetBytePtr); LOAD(cf, CFDataGetLength);
 	if (argc > 1 && !strcmp(argv[1], "modes=1")) { display_setup(0, 1); return 0; }
+	if (argc > 1 && !strcmp(argv[1], "set-display")) {
+		if (argc < 3) { printf("usage: winstream set-display WxH@S\n"); return 2; }
+		return display_setup_opts(argv[2], 0, 1, 2500) ? 0 : 1;
+	}
+	if (argc > 2 && !strcmp(argv[1], "menudump")) {
+		LOAD(cg, CGWindowListCopyWindowInfo);
+		{ CFTypeRef *pt = dlsym(cf, "kCFBooleanTrue"), *pf = dlsym(cf, "kCFBooleanFalse"); kTrue = pt ? *pt : 0; kFalse = pf ? *pf : 0; }
+		int tr = AXIsProcessTrusted ? AXIsProcessTrusted() : 0;
+		printf("accessibility: %s\n", tr ? "trusted" : "NOT granted");
+		return axmenu_dump_main(argc, argv);
+	}
+	if (argc > 1 && !strcmp(argv[1], "set-rt")) {
+		LOAD(cg, CGWindowListCopyWindowInfo);
+		LOAD(ax, AXUIElementPerformAction);
+		{ CFTypeRef *pt = dlsym(cf, "kCFBooleanTrue"), *pf = dlsym(cf, "kCFBooleanFalse"); kTrue = pt ? *pt : 0; kFalse = pf ? *pf : 0; }
+		return set_rt_main(argc, argv);
+	}
 	{ const char *dw = 0; for (int i = 1; i < argc; i++) if (!memcmp(argv[i], "display=", 8)) dw = argv[i] + 8; display_setup(dw, 0); }
+	dock_ensure_autohide();
 	LOAD(ax, AXUIElementCreateApplication); LOAD(ax, AXUIElementCopyAttributeValue); LOAD(ax, AXUIElementSetAttributeValue); LOAD(ax, AXValueCreate); LOAD(ax, AXValueGetValue); LOAD(ax, AXIsProcessTrusted);
 	LOAD(cf, CFArrayGetCount); LOAD(cf, CFArrayGetValueAtIndex); LOAD(cf, CFDictionaryGetValue); LOAD(cf, CFStringGetCString); LOAD(cf, CFNumberGetValue);
 	LOAD(cf, CFStringCreateWithCString); LOAD(cf, CFRelease); LOAD(cf, CFRetain); LOAD(cf, CFDataGetBytePtr); LOAD(cf, CFDataGetLength);
@@ -877,26 +1465,38 @@ int main(int argc, char **argv) {
 		for (int k = 0; app_name && trusted && !g->ax && k < 120; k++) { usleep(500000); memset(&g->t, 0, sizeof g->t); if (!find_window(want[i], &g->t)) continue; g->ax = find_ax_window(g->t.pid, &g->t, 0); }
 		if (!g->t.id) { printf("no window found for \"%s\"\n", want[i]); continue; }
 		printf("window %d (slot %d): pid=%d %dx%d owner=\"%s\" title=\"%s\", accessibility element %s\n", g->t.id, g->slot, g->t.pid, (int)g->t.w, (int)g->t.h, g->t.owner, g->t.name, g->ax ? "found" : "not found");
-		probe_fixed(g); g->cw = (int)g->t.w; g->ch = (int)g->t.h; g->added_ok = 1;
+		probe_fixed(g); g->ox = (int)g->t.x; g->oy = (int)g->t.y; g->cw = (int)g->t.w; g->ch = (int)g->t.h; g->added_ok = 1;
 		ngw++;
 	}
 	if (!ngw) { printf("no window to show\n"); return 1; }
 	for (int i = ngw; i < MAXW; i++) { gws[i].dead = 1; gws[i].is_popup = i >= MAXTOP; }       /* the rest of the table is for popups, as they appear */
 	int ntop = ngw; ngw = MAXW; for (int i = ntop; i < MAXTOP; i++) gws[i].is_popup = 0; relayout();
-	usleep(300000); g_fps = fps;
+	usleep(50000); g_fps = fps;
 	if (use_sck) { if (!sck_init()) return 1; }
 	if (clip_on) clip_init();
+	if (trusted) axbg_init();
+	if (trusted && host_menus) axmenu_init();
 	fd = socket(2, 1, 0); struct { unsigned char len, fam; unsigned short port; unsigned char ip[4]; char zero[8]; } sa = { 16, 2, (unsigned short)(((port & 255) << 8) | (port >> 8)), { ip[0], ip[1], ip[2], ip[3] }, { 0 } };
 	if (connect(fd, &sa, sizeof sa) != 0) { printf("cannot connect to the host %d.%d.%d.%d:%d: %s\n", ip[0], ip[1], ip[2], ip[3], port, strerror(*__error())); return 1; }
 	{ int one = 1; setsockopt(fd, 6 /* IPPROTO_TCP */, 1 /* TCP_NODELAY */, &one, sizeof one); }
 	struct cw_hello hello = { CW_VERSION, "winstream" }; send_msg(CW_HELLO, &hello, sizeof hello, 0, 0);
+	if (axm_started && host_menus) { struct cw_caps caps = { CW_CAP_MENU_TREE }; send_msg(CW_CAPS, &caps, sizeof caps, 0, 0); }
+	if (nocopy_on) {
+		for (int i = 0; i < MAXTOP; i++) {
+			struct gw *g = &gws[i];
+			if (!g->dead && !g->is_popup && g->added_ok && !g->added && g->cw > 0 && g->ch > 0) {
+				send_win_add(g, g->cw, g->ch);
+				g->nc_fast = 1;
+			}
+		}
+	}
 	unsigned long long t0 = now_ns(), last_perf = t0;
 	while ((now_ns() - t0) / 1000000000ull < (unsigned long long)secs) {
 		unsigned long long ts = now_ns(); int alive = 0;
-		scan_windows(); for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead) send_menus(&gws[k]); fs_poll(); cfg_poll(); if (sck_idle >= 2) { nc_update(); if (use_sck) sck_sync(); } else { if (use_sck) sck_sync(); nc_update(); } clip_poll();
+		axbg_poll(); scan_windows(); cfg_poll(); if (sck_idle >= 2) { nc_update(); if (use_sck) sck_sync(); } else { if (use_sck) sck_sync(); nc_update(); } clip_poll(); axmenu_poll();
 		for (int i = 0; i < ngw; i++) { if (gws[i].dead) continue; if (!gws[i].is_popup) alive++; if (nocopy_on && gws[i].nc_en) continue; if (!(use_sck ? stream_sck(&gws[i]) : stream_one(&gws[i]))) goto done; }
 		if (!alive && app_name) {      /* an app can close a start-up window and open the real one: wait a little before ending */
-			if (!empty_since) empty_since = now_ns(); if (now_ns() - empty_since > (total_sent ? 4000000000ull : 60000000000ull)) { printf("every streamed window is gone\n"); break; }
+			if (!empty_since) empty_since = now_ns(); if (now_ns() - empty_since > ((total_sent || ever_added) ? 4000000000ull : 60000000000ull)) { printf("every streamed window is gone\n"); break; }
 		} else if (!alive) { printf("every streamed window is gone\n"); break; } else empty_since = 0; if (!handle_host()) break;
 		if (now_ns() - last_perf >= 2000000000ull) { double s = (now_ns() - last_perf) / 1e9; last_perf = now_ns();
 			printf("perf: %.1f captures/s, %.1f frames sent/s | per capture: grab %.1f ms, copy+diff %.1f ms | per frame sent: write %.1f ms\n", acc_caps / s, acc_sent / s,
@@ -907,6 +1507,7 @@ int main(int argc, char **argv) {
 			if (r > 0 && (pf[1].revents & 1)) { char c[16]; read(wake[0], c, sizeof c); __atomic_store_n(&wake_pending, 0, __ATOMIC_RELEASE); }
 			continue; }
 		for (;;) {      /* wait for the next frame time, but answer the host at once, and capture soon after input */
+			axmenu_poll();
 			long long left = 1000000000ll / fps - (long long)(now_ns() - ts); if (left <= 0) break;
 			struct pollfd pf = { fd, 1, 0 }; int r = poll(&pf, 1, (int)(left / 1000000) + 1);
 			if (r > 0) { if (!handle_host()) goto done; usleep(30000); break; }

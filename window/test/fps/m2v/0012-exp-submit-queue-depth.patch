@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] exp: switch-gated submit queue depth and direct evsignal (desk-8 D)
+
+Adds strictly opt-in environment switches for Item D experiments (all off by
+default, zero behavior change when unset):
+- M2V_EXP_IN_FLIGHT=<2..16>      override IN_FLIGHT cap in room() (default 3)
+- M2V_EXP_GROUP_RUN_MS=<1..250>  override GROUP_RUN in ms (default 16)
+- M2V_EXP_BEHIND_MS=<1..250>     override room() behind-sum cap in ms (default GROUP_RUN)
+- M2V_EXP_EVSIGNAL_DIRECT=1      do not hold event-signalling CBs in waits_for_room();
+                                 FIFO order is preserved because stage() still flushes any
+                                 conflicting/full group ahead of it before staging the CB.
+---
+ crates/metal2vulkan-runtime/src/submit.rs | 44 +++++++++++++++++++++--
+ 1 file changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 111111111..222222222 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -110,6 +110,41 @@
+ /// it summed in one job.
+ pub(crate) const GROUP_RUN: u64 = 16_000_000;
+ 
++fn exp_u64(var: &str, default: u64, min: u64, max: u64) -> u64 {
++    std::env::var(var)
++        .ok()
++        .and_then(|v| v.parse::<u64>().ok())
++        .map_or(default, |v| v.clamp(min, max))
++}
++
++fn group_run() -> u64 {
++    static VAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *VAL.get_or_init(|| exp_u64("M2V_EXP_GROUP_RUN_MS", GROUP_RUN / 1_000_000, 1, 250) * 1_000_000)
++}
++
++fn behind_run() -> u64 {
++    static VAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *VAL.get_or_init(|| {
++        let def_ms = group_run() / 1_000_000;
++        exp_u64("M2V_EXP_BEHIND_MS", def_ms, 1, 250) * 1_000_000
++    })
++}
++
++fn in_flight_cap() -> usize {
++    static VAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *VAL.get_or_init(|| {
++        usize::try_from(exp_u64("M2V_EXP_IN_FLIGHT", IN_FLIGHT as u64, 2, 16))
++            .unwrap_or(IN_FLIGHT)
++    })
++}
++
++fn evsignal_direct() -> bool {
++    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *VAL.get_or_init(|| {
++        std::env::var("M2V_EXP_EVSIGNAL_DIRECT").is_ok_and(|v| v != "0" && !v.is_empty())
++    })
++}
++
+ /// The most command buffers that join one group while none of their queue's retires with its GPU
+ /// times: they join on an expected run no completion has updated, so a program whose command
+ /// buffers turn long all at once puts at most this many of them in one job before the estimate
+@@ -131,14 +166,14 @@ pub(crate) const UNSEEN_JOINS: usize = 4;
+ /// own stays within [`GROUP_RUN`] and fewer than [`UNSEEN_JOINS`] joined unseen. Else the group
+ /// goes first and the command buffer leads the next.
+ pub(crate) fn joins(held: u64, unseen: usize, run: Option<u64>) -> bool {
+-    run.is_some_and(|run| held.saturating_add(run) <= GROUP_RUN) && unseen < UNSEEN_JOINS
++    run.is_some_and(|run| held.saturating_add(run) <= group_run()) && unseen < UNSEEN_JOINS
+ }
+ 
+ /// Whether a group of `members` command buffers goes member by member as it is sent, its queue's
+ /// expected run being `run` then: where the members' expected runs, summed at that run, pass
+ /// [`GROUP_RUN`], or the run is not known. One member is one submission either way.
+ pub(crate) fn apart(members: u64, run: Option<u64>) -> bool {
+-    members > 1 && run.is_none_or(|run| run.saturating_mul(members) > GROUP_RUN)
++    members > 1 && run.is_none_or(|run| run.saturating_mul(members) > group_run())
+ }
+ 
+ /// The submissions of a queue not yet seen complete at which its command buffers are held in a
+@@ -164,7 +199,7 @@ pub(crate) const IN_FLIGHT: usize = 3;
+ /// later waits behind no more of it.
+ pub(crate) fn room(in_flight: &VecDeque<(u64, u64)>, run: u64) -> bool {
+     let behind = (in_flight.iter().skip(1)).fold(run, |sum, &(_, run)| sum.saturating_add(run));
+-    in_flight.len() < 2 || (in_flight.len() < IN_FLIGHT && behind <= GROUP_RUN)
++    in_flight.len() < 2 || (in_flight.len() < in_flight_cap() && behind <= behind_run())
+ }
+ 
+ /// The calls the uploads not yet submitted record at most: a call past them waits for them to
+@@ -2535,6 +2570,9 @@ impl WorkState {
+         let segments = &pending.gpu.segments;
+         let signals = (segments.iter()).any(|segment| !segment.signals.is_empty());
+         let (segment, run) = (&segments[0], fifo.queue.expected_run());
++        if signals && evsignal_direct() {
++            return false;
++        }
+         match &fifo.group {
+             Some(group) => {
+                 !group.leans.conflicts(&segment.overs)

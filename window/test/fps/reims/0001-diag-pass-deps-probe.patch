@@ -1,0 +1,654 @@
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index a655fb13f..d775613fc 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -2506,6 +2506,9 @@ impl<P: Platform> GraphicsDecoder<P> {
+         let Some(ops) = read::<RgfxCommandBuffer>(message).and_then(|m| ops_of(message, &m)) else {
+             return Ok(Err(DecodeError::Malformed));
+         };
++        if super::pass_deps::enabled() {
++            super::pass_deps::record(queue_obj_id, seqno, ops, |id| self.texture_dims(id));
++        }
+         // cenc: queue, seqno, its op bytes, then its ops, encoders, dispatches, fence updates and
+         // fence waits ([`walk_counts`]): its walk's start, on the thread that walks it and commits
+         // it, whose `cbcommit`s up to its `cbwalked` are its parts'
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index db4b0e712..58794ed88 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -228,6 +228,7 @@ mod icb;
+ mod lane;
+ mod library;
+ mod managed;
++mod pass_deps;
+ mod pipeline_key;
+ pub(crate) mod prepass;
+ mod rate_map;
+@@ -8688,6 +8689,21 @@ impl<P: Platform> GraphicsDecoder<P> {
+         self.require_texture(id).map(Some)
+     }
+ 
++    /// Read-only dimensions `(width, height, pixel_format)` of `id` for diagnostic pass scanning,
++    /// without mutating decoder tracking state or raising.
++    pub(super) fn texture_dims(&self, id: u64) -> Option<(u64, u64, u64)> {
++        if id == 0 {
++            return None;
++        }
++        match self.entry(id) {
++            Some(Entry {
++                handle: ObjHandle::Texture(h),
++                ..
++            }) => Some((h.width(), h.height(), h.pixel_format())),
++            _ => None,
++        }
++    }
++
+     /// The texture `id` names, `None` for 0, bound at slot `index` of `stage`'s textures in the
+     /// encoder being walked: noted as [`Self::require_texture`] notes it, but a view of a shape's
+     /// image is noted written only once a pipeline whose function may write the slot is bound
+diff --git a/crates/reims-vgpu/src/graphics/decode/pass_deps.rs b/crates/reims-vgpu/src/graphics/decode/pass_deps.rs
+new file mode 100644
+index 000000000..0e346cde6
+--- /dev/null
++++ b/crates/reims-vgpu/src/graphics/decode/pass_deps.rs
+@@ -0,0 +1,600 @@
++//! Opt-in read-only render-pass dependency probe (`REIMS_PASS_DEPS_LOG=<path>`), off by default.
++//!
++//! For command buffers with at least 20 render encoders (e.g. WindowServer composite CBs), scans
++//! the op stream before walking and logs each pass's color/depth targets, load/store actions,
++//! sampled texture IDs, scissor rects, indirect/fence flags, and a per-CB summary of
++//! `Big -> small(s) -> Big` gaps (RAW reads of the big target, WAR scratch reuses, indirect
++//! resources, and strictly hoistable gaps) to decide between C1 (`renderArea`) and C2 (pass
++//! hoisting/merging) in `desk-8.md`.
++//!
++//! Recording turns on while `<path>.on` exists (checked every 250 ms), matching `M2V_PASS_TIMES`,
++//! or unconditionally when `REIMS_PASS_DEPS_ALWAYS=1`.
++
++use std::collections::{HashMap, HashSet};
++use std::fs::File;
++use std::io::{BufWriter, Write};
++use std::mem::size_of;
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++use reims_vgpu_graphics::ops::render::{
++    RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE, RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION,
++    RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX, RGFX_OP_RENDER_DRAW_INDEXED_PATCHES,
++    RGFX_OP_RENDER_DRAW_INDEXED_PATCHES_INDIRECT, RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES,
++    RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_BASE, RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INDIRECT,
++    RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INSTANCES, RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS,
++    RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT, RGFX_OP_RENDER_DRAW_MESH_THREADS,
++    RGFX_OP_RENDER_DRAW_PATCHES, RGFX_OP_RENDER_DRAW_PATCHES_INDIRECT,
++    RGFX_OP_RENDER_DRAW_PRIMITIVES, RGFX_OP_RENDER_DRAW_PRIMITIVES_BASE,
++    RGFX_OP_RENDER_DRAW_PRIMITIVES_INDIRECT, RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES,
++    RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT, RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER,
++    RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE, RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE,
++    RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES, RGFX_OP_RENDER_SET_MESH_TEXTURES,
++    RGFX_OP_RENDER_SET_OBJECT_TEXTURES, RGFX_OP_RENDER_SET_SCISSOR_RECT,
++    RGFX_OP_RENDER_SET_SCISSOR_RECTS, RGFX_OP_RENDER_SET_TILE_TEXTURES,
++    RGFX_OP_RENDER_SET_VERTEX_TEXTURES, RGFX_OP_RENDER_UPDATE_FENCE, RGFX_OP_RENDER_USE_HEAPS,
++    RGFX_OP_RENDER_USE_HEAPS_STAGES, RGFX_OP_RENDER_USE_RESOURCES,
++    RGFX_OP_RENDER_USE_RESOURCES_STAGES, RGFX_OP_RENDER_WAIT_FOR_FENCE, RgfxOpSetFragmentTexture,
++    RgfxOpSetFragmentTextures, RgfxOpSetMeshTextures, RgfxOpSetObjectTextures,
++    RgfxOpSetScissorRect, RgfxOpSetScissorRects, RgfxOpSetTileTextures, RgfxOpSetVertexTextures,
++    RgfxScissorRectElem, RgfxTextureBinding,
++};
++use reims_vgpu_graphics::ops::{
++    RGFX_OP_BODY_OFFSET, RGFX_OP_ENCODER_BEGIN_BLIT, RGFX_OP_ENCODER_BEGIN_COMPUTE,
++    RGFX_OP_ENCODER_BEGIN_RENDER, RGFX_OP_ENCODER_BEGIN_VIDEO, RGFX_OP_ENCODER_END,
++    RGFX_RENDER_PASS_COLOR_OFFSET, RgfxOpHeader, RgfxRenderPassColorAttachment,
++    RgfxRenderPassDesc,
++};
++use zerocopy::FromBytes;
++
++const MIN_RENDER_PASSES: usize = 20;
++const BIG_PIXELS: u64 = 2_000_000;
++const DETAIL_LIMIT: u64 = 12;
++
++struct State {
++    path: PathBuf,
++    on_path: PathBuf,
++    always: bool,
++    out: Option<BufWriter<File>>,
++    checked: Instant,
++    on: bool,
++    cbs_logged: u64,
++}
++
++static STATE: OnceLock<Option<Mutex<State>>> = OnceLock::new();
++static ENABLED: AtomicBool = AtomicBool::new(false);
++
++fn state() -> Option<&'static Mutex<State>> {
++    STATE
++        .get_or_init(|| {
++            let path = std::env::var_os("REIMS_PASS_DEPS_LOG")?;
++            if path.is_empty() {
++                return None;
++            }
++            let path = PathBuf::from(path);
++            let mut on_os = path.as_os_str().to_os_string();
++            on_os.push(".on");
++            let always = std::env::var_os("REIMS_PASS_DEPS_ALWAYS").is_some();
++            ENABLED.store(true, Ordering::Relaxed);
++            Some(Mutex::new(State {
++                path,
++                on_path: PathBuf::from(on_os),
++                always,
++                out: None,
++                checked: Instant::now() - Duration::from_secs(1),
++                on: always,
++                cbs_logged: 0,
++            }))
++        })
++        .as_ref()
++}
++
++/// Fast-path check: true only when `REIMS_PASS_DEPS_LOG` is configured.
++#[inline]
++pub(super) fn enabled() -> bool {
++    if STATE.get().is_none() {
++        let _ = state();
++    }
++    ENABLED.load(Ordering::Relaxed)
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum EncKind {
++    Render,
++    Compute,
++    Blit,
++    Video,
++}
++
++struct PassInfo {
++    kind: EncKind,
++    target0: u64,
++    w: u64,
++    h: u64,
++    fmt: u64,
++    load0: u32,
++    store0: u32,
++    writes: Vec<u64>,
++    reads: Vec<u64>,
++    draws: u32,
++    scissor_ops: u32,
++    scissor_box: Option<[u64; 4]>, // x0, x1, y0, y1
++    indirect: bool,
++    sync: bool,
++}
++
++fn next_op(ops: &[u8]) -> Option<(u16, &[u8], usize)> {
++    let (h, _) = RgfxOpHeader::read_from_prefix(ops).ok()?;
++    let len = h.len as usize;
++    if len < RGFX_OP_BODY_OFFSET as usize || !len.is_multiple_of(8) || len > ops.len() {
++        return None;
++    }
++    Some((h.tag, &ops[RGFX_OP_BODY_OFFSET as usize..len], len))
++}
++
++fn read_tex_range<H: FromBytes>(body: &[u8], count: u64, out: &mut Vec<u64>) {
++    let start = size_of::<H>();
++    let stride = size_of::<RgfxTextureBinding>();
++    let max = body.len().saturating_sub(start) / stride;
++    let n = usize::try_from(count).unwrap_or(max).min(max);
++    for i in 0..n {
++        let off = start + i * stride;
++        if let Ok(b) = RgfxTextureBinding::read_from_bytes(&body[off..off + stride])
++            && b.texture_obj_id != 0
++        {
++            out.push(b.texture_obj_id);
++        }
++    }
++}
++
++fn union_rect(cur: &mut Option<[u64; 4]>, x: u64, y: u64, w: u64, h: u64) {
++    if w == 0 || h == 0 {
++        return;
++    }
++    let x1 = x.saturating_add(w);
++    let y1 = y.saturating_add(h);
++    match cur {
++        Some(b) => {
++            b[0] = b[0].min(x);
++            b[1] = b[1].max(x1);
++            b[2] = b[2].min(y);
++            b[3] = b[3].max(y1);
++        }
++        None => *cur = Some([x, x1, y, y1]),
++    }
++}
++
++fn load_char(load: u32) -> char {
++    match load {
++        0 => 'D', // DontCare
++        1 => 'L', // Load
++        2 => 'C', // Clear
++        _ => '?',
++    }
++}
++
++fn store_char(store: u32) -> char {
++    match store {
++        0 => 'D', // DontCare
++        1 => 'S', // Store
++        2 => 'R', // MultisampleResolve
++        3 => 'B', // StoreAndMultisampleResolve
++        4 => 'U', // Unknown
++        _ => '?',
++    }
++}
++
++/// Scans `ops` for heavy (`>= 20` render pass) CBs and appends per-CB dependency summaries (and
++/// detailed per-pass dumps for the first `DETAIL_LIMIT` heavy CBs) to `REIMS_PASS_DEPS_LOG`.
++pub(super) fn record(
++    queue_obj_id: u64,
++    seqno: u64,
++    mut ops: &[u8],
++    tex_info: impl Fn(u64) -> Option<(u64, u64, u64)>,
++) {
++    let Some(lock) = state() else {
++        return;
++    };
++    {
++        let Ok(mut s) = lock.lock() else { return };
++        if !s.always && s.checked.elapsed() >= Duration::from_millis(250) {
++            s.checked = Instant::now();
++            s.on = s.on_path.exists();
++        }
++        if !s.on {
++            return;
++        }
++    }
++
++    let mut passes: Vec<PassInfo> = Vec::new();
++    let mut cur: Option<PassInfo> = None;
++    let mut render_count = 0usize;
++
++    while let Some((tag, body, len)) = next_op(ops) {
++        ops = &ops[len..];
++        match tag {
++            RGFX_OP_ENCODER_BEGIN_RENDER => {
++                render_count += 1;
++                let mut p = PassInfo {
++                    kind: EncKind::Render,
++                    target0: 0,
++                    w: 0,
++                    h: 0,
++                    fmt: 0,
++                    load0: 0,
++                    store0: 0,
++                    writes: Vec::new(),
++                    reads: Vec::new(),
++                    draws: 0,
++                    scissor_ops: 0,
++                    scissor_box: None,
++                    indirect: false,
++                    sync: false,
++                };
++                if let Ok((desc, _)) = RgfxRenderPassDesc::read_from_prefix(body) {
++                    let stride = size_of::<RgfxRenderPassColorAttachment>();
++                    let cstart = RGFX_RENDER_PASS_COLOR_OFFSET as usize;
++                    for i in 0..desc.color_count as usize {
++                        let off = cstart + i * stride;
++                        let Some(slice) = body.get(off..off + stride) else {
++                            break;
++                        };
++                        let Ok(a) = RgfxRenderPassColorAttachment::read_from_bytes(slice) else {
++                            break;
++                        };
++                        if a.texture_obj_id != 0 {
++                            if p.target0 == 0 {
++                                p.target0 = a.texture_obj_id;
++                                p.load0 = a.load_action;
++                                p.store0 = a.store_action;
++                                if let Some((w, h, fmt)) = tex_info(a.texture_obj_id) {
++                                    p.w = w;
++                                    p.h = h;
++                                    p.fmt = fmt;
++                                }
++                            }
++                            p.writes.push(a.texture_obj_id);
++                        }
++                        if a.resolve_texture_obj_id != 0 {
++                            p.writes.push(a.resolve_texture_obj_id);
++                        }
++                    }
++                    if desc.depth.texture_obj_id != 0 {
++                        p.writes.push(desc.depth.texture_obj_id);
++                    }
++                    if desc.stencil.texture_obj_id != 0 {
++                        p.writes.push(desc.stencil.texture_obj_id);
++                    }
++                }
++                cur = Some(p);
++            }
++            RGFX_OP_ENCODER_BEGIN_COMPUTE => {
++                cur = Some(PassInfo {
++                    kind: EncKind::Compute,
++                    target0: 0,
++                    w: 0,
++                    h: 0,
++                    fmt: 0,
++                    load0: 0,
++                    store0: 0,
++                    writes: Vec::new(),
++                    reads: Vec::new(),
++                    draws: 0,
++                    scissor_ops: 0,
++                    scissor_box: None,
++                    indirect: false,
++                    sync: false,
++                });
++            }
++            RGFX_OP_ENCODER_BEGIN_BLIT => {
++                cur = Some(PassInfo {
++                    kind: EncKind::Blit,
++                    target0: 0,
++                    w: 0,
++                    h: 0,
++                    fmt: 0,
++                    load0: 0,
++                    store0: 0,
++                    writes: Vec::new(),
++                    reads: Vec::new(),
++                    draws: 0,
++                    scissor_ops: 0,
++                    scissor_box: None,
++                    indirect: false,
++                    sync: false,
++                });
++            }
++            RGFX_OP_ENCODER_BEGIN_VIDEO => {
++                cur = Some(PassInfo {
++                    kind: EncKind::Video,
++                    target0: 0,
++                    w: 0,
++                    h: 0,
++                    fmt: 0,
++                    load0: 0,
++                    store0: 0,
++                    writes: Vec::new(),
++                    reads: Vec::new(),
++                    draws: 0,
++                    scissor_ops: 0,
++                    scissor_box: None,
++                    indirect: false,
++                    sync: false,
++                });
++            }
++            RGFX_OP_ENCODER_END => {
++                if let Some(mut p) = cur.take() {
++                    p.reads.sort_unstable();
++                    p.reads.dedup();
++                    p.writes.sort_unstable();
++                    p.writes.dedup();
++                    passes.push(p);
++                }
++            }
++            _ => {
++                let Some(p) = cur.as_mut() else { continue };
++                if p.kind != EncKind::Render {
++                    continue;
++                }
++                match tag {
++                    RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE => {
++                        if let Ok((m, _)) = RgfxOpSetFragmentTexture::read_from_prefix(body)
++                            && m.texture_obj_id != 0
++                        {
++                            p.reads.push(m.texture_obj_id);
++                        }
++                    }
++                    RGFX_OP_RENDER_SET_FRAGMENT_TEXTURES => {
++                        if let Ok((m, _)) = RgfxOpSetFragmentTextures::read_from_prefix(body) {
++                            read_tex_range::<RgfxOpSetFragmentTextures>(
++                                body,
++                                m.range_length,
++                                &mut p.reads,
++                            );
++                        }
++                    }
++                    RGFX_OP_RENDER_SET_VERTEX_TEXTURES => {
++                        if let Ok((m, _)) = RgfxOpSetVertexTextures::read_from_prefix(body) {
++                            read_tex_range::<RgfxOpSetVertexTextures>(
++                                body,
++                                m.range_length,
++                                &mut p.reads,
++                            );
++                        }
++                    }
++                    RGFX_OP_RENDER_SET_TILE_TEXTURES => {
++                        if let Ok((m, _)) = RgfxOpSetTileTextures::read_from_prefix(body) {
++                            read_tex_range::<RgfxOpSetTileTextures>(
++                                body,
++                                m.range_length,
++                                &mut p.reads,
++                            );
++                        }
++                    }
++                    RGFX_OP_RENDER_SET_OBJECT_TEXTURES => {
++                        if let Ok((m, _)) = RgfxOpSetObjectTextures::read_from_prefix(body) {
++                            read_tex_range::<RgfxOpSetObjectTextures>(
++                                body,
++                                m.range_length,
++                                &mut p.reads,
++                            );
++                        }
++                    }
++                    RGFX_OP_RENDER_SET_MESH_TEXTURES => {
++                        if let Ok((m, _)) = RgfxOpSetMeshTextures::read_from_prefix(body) {
++                            read_tex_range::<RgfxOpSetMeshTextures>(
++                                body,
++                                m.range_length,
++                                &mut p.reads,
++                            );
++                        }
++                    }
++                    RGFX_OP_RENDER_SET_SCISSOR_RECT => {
++                        if let Ok((m, _)) = RgfxOpSetScissorRect::read_from_prefix(body) {
++                            p.scissor_ops += 1;
++                            union_rect(&mut p.scissor_box, m.x, m.y, m.width, m.height);
++                        }
++                    }
++                    RGFX_OP_RENDER_SET_SCISSOR_RECTS => {
++                        if let Ok((m, _)) = RgfxOpSetScissorRects::read_from_prefix(body) {
++                            p.scissor_ops += 1;
++                            let start = size_of::<RgfxOpSetScissorRects>();
++                            let stride = size_of::<RgfxScissorRectElem>();
++                            let max = body.len().saturating_sub(start) / stride;
++                            let n = usize::try_from(m.count).unwrap_or(max).min(max);
++                            for i in 0..n {
++                                let off = start + i * stride;
++                                if let Ok(r) =
++                                    RgfxScissorRectElem::read_from_bytes(&body[off..off + stride])
++                                {
++                                    union_rect(&mut p.scissor_box, r.x, r.y, r.width, r.height);
++                                }
++                            }
++                        }
++                    }
++                    RGFX_OP_RENDER_DRAW_PRIMITIVES
++                    | RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES
++                    | RGFX_OP_RENDER_DRAW_PRIMITIVES_INSTANCES
++                    | RGFX_OP_RENDER_DRAW_PRIMITIVES_BASE
++                    | RGFX_OP_RENDER_DRAW_PRIMITIVES_INDIRECT
++                    | RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INSTANCES
++                    | RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_BASE
++                    | RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES_INDIRECT
++                    | RGFX_OP_RENDER_DRAW_PATCHES
++                    | RGFX_OP_RENDER_DRAW_PATCHES_INDIRECT
++                    | RGFX_OP_RENDER_DRAW_INDEXED_PATCHES
++                    | RGFX_OP_RENDER_DRAW_INDEXED_PATCHES_INDIRECT
++                    | RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS
++                    | RGFX_OP_RENDER_DRAW_MESH_THREADS
++                    | RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT
++                    | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE
++                    | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION
++                    | RGFX_OP_RENDER_DISPATCH_THREADS_PER_TILE_IN_REGION_INDEX => {
++                        p.draws += 1;
++                    }
++                    RGFX_OP_RENDER_USE_RESOURCES
++                    | RGFX_OP_RENDER_USE_RESOURCES_STAGES
++                    | RGFX_OP_RENDER_USE_HEAPS
++                    | RGFX_OP_RENDER_USE_HEAPS_STAGES
++                    | RGFX_OP_RENDER_EXECUTE_COMMANDS_IN_BUFFER
++                    | RGFX_OP_RENDER_EXECUTE_COMMANDS_INDIRECT => {
++                        p.indirect = true;
++                    }
++                    RGFX_OP_RENDER_UPDATE_FENCE
++                    | RGFX_OP_RENDER_WAIT_FOR_FENCE
++                    | RGFX_OP_RENDER_MEMORY_BARRIER_WITH_SCOPE => {
++                        p.sync = true;
++                    }
++                    _ => {}
++                }
++            }
++        }
++    }
++
++    if render_count < MIN_RENDER_PASSES {
++        return;
++    }
++
++    // Identify big targets (w * h >= BIG_PIXELS) and analyze every Big -> small(s) -> Big gap.
++    let mut big_counts: HashMap<u64, u32> = HashMap::new();
++    for p in &passes {
++        if p.kind == EncKind::Render && p.target0 != 0 && p.w.saturating_mul(p.h) >= BIG_PIXELS {
++            *big_counts.entry(p.target0).or_insert(0) += 1;
++        }
++    }
++    let big_id = big_counts
++        .iter()
++        .max_by_key(|&(_, &c)| c)
++        .map_or(0, |(&id, _)| id);
++
++    let big_indices: Vec<usize> = passes
++        .iter()
++        .enumerate()
++        .filter(|(_, p)| p.kind == EncKind::Render && p.target0 == big_id && big_id != 0)
++        .map(|(i, _)| i)
++        .collect();
++
++    let mut pairs_total = 0u32;
++    let mut pairs_adj = 0u32;
++    let mut pairs_raw_big = 0u32;
++    let mut pairs_non_render = 0u32;
++    let mut pairs_indirect_or_sync = 0u32;
++    let mut pairs_hoist_clean = 0u32;
++    let mut pairs_hoist_war = 0u32;
++    let mut small_total = 0u32;
++    let mut small_reads_big = 0u32;
++    let mut small_indirect = 0u32;
++    let mut small_war_scratch = 0u32;
++
++    // Textures touched up to and including pass `i` (to detect WAR scratch reuses).
++    let mut touched_before: HashSet<u64> = HashSet::new();
++    let mut last_idx = 0usize;
++
++    for pair in big_indices.windows(2) {
++        let (a, b) = (pair[0], pair[1]);
++        for p in &passes[last_idx..=a] {
++            touched_before.extend(p.writes.iter().copied());
++            touched_before.extend(p.reads.iter().copied());
++        }
++        last_idx = a + 1;
++
++        pairs_total += 1;
++        if b == a + 1 {
++            pairs_adj += 1;
++            continue;
++        }
++        let mut raw_big = false;
++        let mut non_render = false;
++        let mut ind_or_sync = false;
++        let mut war = false;
++        // Track textures written by earlier small passes in this gap that depend on big_id
++        // transitively!
++        let mut tainted: HashSet<u64> = HashSet::new();
++        tainted.insert(big_id);
++
++        for p in &passes[a + 1..b] {
++            small_total += 1;
++            if p.kind != EncKind::Render {
++                non_render = true;
++                continue;
++            }
++            if p.indirect || p.sync {
++                ind_or_sync = true;
++                small_indirect += 1;
++            }
++            let reads_tainted = p.reads.iter().any(|r| tainted.contains(r));
++            if p.reads.contains(&big_id) || reads_tainted {
++                raw_big = true;
++                small_reads_big += 1;
++                tainted.extend(p.writes.iter().copied());
++            }
++            if p.writes.iter().any(|w| touched_before.contains(w)) {
++                war = true;
++                small_war_scratch += 1;
++            }
++        }
++        if non_render {
++            pairs_non_render += 1;
++        } else if raw_big {
++            pairs_raw_big += 1;
++        } else if ind_or_sync {
++            pairs_indirect_or_sync += 1;
++        } else if war {
++            pairs_hoist_war += 1;
++        } else {
++            pairs_hoist_clean += 1;
++        }
++    }
++
++    let Ok(mut s) = lock.lock() else { return };
++    if s.out.is_none() {
++        s.out = File::create(&s.path).ok().map(BufWriter::new);
++    }
++    let dump_detail = s.cbs_logged < DETAIL_LIMIT;
++    s.cbs_logged += 1;
++    let Some(out) = s.out.as_mut() else { return };
++
++    let _ = writeln!(
++        out,
++        "CB q={queue_obj_id} seq={seqno} ren={render_count} total_enc={} big_id={big_id} big_n={} pairs={pairs_total} adj={pairs_adj} raw_big={pairs_raw_big} non_ren={pairs_non_render} ind_sync={pairs_indirect_or_sync} hoist_clean={pairs_hoist_clean} hoist_war={pairs_hoist_war} small_n={small_total} small_raw={small_reads_big} small_war={small_war_scratch} small_ind={small_indirect}",
++        passes.len(),
++        big_indices.len(),
++    );
++    if dump_detail {
++        for (idx, p) in passes.iter().enumerate() {
++            let k = match p.kind {
++                EncKind::Render => 'R',
++                EncKind::Compute => 'C',
++                EncKind::Blit => 'B',
++                EncKind::Video => 'V',
++            };
++            let sbox = match p.scissor_box {
++                Some([x0, x1, y0, y1]) => {
++                    format!("{x0},{y0},{}x{}", x1 - x0, y1 - y0)
++                }
++                None => "none".to_owned(),
++            };
++            let rb = u8::from(big_id != 0 && p.reads.contains(&big_id));
++            let _ = writeln!(
++                out,
++                "  P[{idx:02}] {k} tgt={}({}x{} fmt={}) {}{} draws={} sc={}({}) rb={} ind={} sync={} r={:?}",
++                p.target0,
++                p.w,
++                p.h,
++                p.fmt,
++                load_char(p.load0),
++                store_char(p.store0),
++                p.draws,
++                p.scissor_ops,
++                sbox,
++                rb,
++                u8::from(p.indirect),
++                u8::from(p.sync),
++                p.reads,
++            );
++        }
++    }
++    let _ = out.flush();
++}
