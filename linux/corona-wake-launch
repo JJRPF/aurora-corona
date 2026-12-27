@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+"""Seamless Linux desktop launcher wrapper for Corona macOS apps.
+
+When invoked from an XDG .desktop entry (or CLI), inspects the macOS VM state
+via reims-ctl:
+  - paused:  calls `reims-ctl resume <vm>` first, then opens the requested app.
+  - running: opens the requested app immediately without extra VM calls.
+  - stopped: delegates cold boot + launch directly to `corona`.
+
+Supports translating a Linux host file path (or local file:// URI from %f/%U)
+to its virtiofs guest mount path with strict containment checks before passing
+`--file <guest_path>` to `corona open`. Runs with stdin detached and no terminal
+or focus stealing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+PAUSED_STATES = frozenset({"paused", "suspended", "pmsuspended"})
+RUNNING_STATES = frozenset({"running", "active", "started", "online"})
+STOPPED_STATES = frozenset({"stopped", "off", "shutoff", "inactive", "down", "halted"})
+
+
+class WakeLaunchError(Exception):
+    """Raised when configuration, path translation, or VM wake fails."""
+
+
+def get_config_path(override: str | None = None) -> Path:
+    """Resolve ~/.config/corona/config.json respecting XDG_CONFIG_HOME."""
+    if override:
+        return Path(override).expanduser()
+    env_cfg = (
+        os.environ.get("CORONA_CONFIG", "").strip()
+        or os.environ.get("CORONA_CONFIG_FILE", "").strip()
+    )
+    if env_cfg:
+        return Path(env_cfg).expanduser()
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg_cfg).expanduser() if xdg_cfg else Path.home() / ".config"
+    return base / "corona" / "config.json"
+
+
+def load_config(override: str | None = None) -> dict[str, Any]:
+    """Load Corona config.json if present."""
+    cfg_path = get_config_path(override)
+    if not cfg_path.is_file():
+        if override:
+            raise WakeLaunchError(f"Config file not found: {cfg_path}")
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise WakeLaunchError(f"Failed to read config {cfg_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise WakeLaunchError(f"Config {cfg_path} must be a JSON object")
+    return data
+
+
+def get_state_dir(config: dict[str, Any]) -> Path:
+    """Resolve Corona cache/state directory without hardcoded usernames."""
+    env_dir = os.environ.get("CORONA_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    cfg_dir = config.get("state_dir")
+    if isinstance(cfg_dir, str) and cfg_dir.strip():
+        return Path(cfg_dir).expanduser()
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg_cache).expanduser() if xdg_cache else Path.home() / ".cache"
+    return base / "corona"
+
+
+def resolve_share_roots(
+    *,
+    cli_host_root: str | None,
+    cli_guest_root: str | None,
+    config: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    """Resolve virtiofs (host_root, guest_root) with precedence: CLI > env > config."""
+    cfg_host: str | None = None
+    cfg_guest: str | None = None
+
+    for section_key in ("virtiofs", "shared_folder", "share"):
+        section = config.get(section_key)
+        if isinstance(section, dict):
+            for k in ("host_root", "host_path", "host"):
+                val = section.get(k)
+                if isinstance(val, str) and val.strip() and cfg_host is None:
+                    cfg_host = val.strip()
+            for k in ("guest_root", "guest_path", "guest", "mount_point"):
+                val = section.get(k)
+                if isinstance(val, str) and val.strip() and cfg_guest is None:
+                    cfg_guest = val.strip()
+
+    for k in ("host_root", "shared_host_root", "virtiofs_host_root"):
+        val = config.get(k)
+        if isinstance(val, str) and val.strip() and cfg_host is None:
+            cfg_host = val.strip()
+    for k in ("guest_root", "shared_guest_root", "virtiofs_guest_root"):
+        val = config.get(k)
+        if isinstance(val, str) and val.strip() and cfg_guest is None:
+            cfg_guest = val.strip()
+
+    # Corona GUI writes `shared_folder_path` + `virtiofs_home` (bool).
+    if cfg_host is None and config.get("virtiofs_home") is not False:
+        val = config.get("shared_folder_path")
+        if isinstance(val, str) and val.strip():
+            cfg_host = val.strip()
+            if cfg_guest is None:
+                cfg_guest = "/Volumes/CoronaHost"
+
+    env_host = os.environ.get("CORONA_HOST_ROOT", "").strip() or None
+    env_guest = os.environ.get("CORONA_GUEST_ROOT", "").strip() or None
+
+    host_root = (cli_host_root or "").strip() or env_host or cfg_host
+    guest_root = (cli_guest_root or "").strip() or env_guest or cfg_guest
+    return host_root, guest_root
+
+
+def resolve_reims_ctl(cli_override: str | None, config: dict[str, Any]) -> str:
+    """Locate reims-ctl binary via CLI > env > config > PATH > local opt install."""
+    for candidate in (
+        cli_override,
+        os.environ.get("REIMS_CTL"),
+        config.get("reims_ctl") if isinstance(config.get("reims_ctl"), str) else None,
+    ):
+        if candidate and candidate.strip():
+            return os.path.expanduser(candidate.strip())
+
+    found = shutil.which("reims-ctl")
+    if found:
+        return found
+
+    opt_pattern = str(Path.home() / ".local" / "opt" / "reims" / "pkg" / "*" / "bin" / "reims-ctl")
+    matches = sorted(glob.glob(opt_pattern))
+    if matches:
+        return matches[-1]
+    return "reims-ctl"
+
+
+def resolve_corona_bin(cli_override: str | None, config: dict[str, Any]) -> str:
+    """Resolve corona launcher executable path."""
+    for candidate in (
+        cli_override,
+        os.environ.get("CORONA_BIN"),
+        config.get("corona_bin") if isinstance(config.get("corona_bin"), str) else None,
+    ):
+        if candidate and candidate.strip():
+            return os.path.expanduser(candidate.strip())
+    return "corona"
+
+
+def resolve_vm_name(cli_override: str | None, config: dict[str, Any]) -> str:
+    """Resolve target VM name."""
+    for candidate in (
+        cli_override,
+        os.environ.get("CORONA_VM"),
+        config.get("vm_name") if isinstance(config.get("vm_name"), str) else None,
+        config.get("vm") if isinstance(config.get("vm"), str) else None,
+    ):
+        if candidate and candidate.strip():
+            name = candidate.strip()
+            if CONTROL_CHAR_RE.search(name):
+                raise WakeLaunchError("VM name contains disallowed control characters")
+            return name
+    return "macos"
+
+
+def decode_local_file_arg(raw_arg: str) -> str:
+    """Accept a Linux path or local file:// URI and return a raw POSIX path string."""
+    if not raw_arg:
+        raise WakeLaunchError("File path must not be empty")
+    if CONTROL_CHAR_RE.search(raw_arg):
+        raise WakeLaunchError("File path contains disallowed control characters")
+
+    if raw_arg.startswith("file://"):
+        parsed = urllib.parse.urlsplit(raw_arg)
+        if parsed.scheme.lower() != "file":
+            raise WakeLaunchError("Invalid file URI scheme")
+        if parsed.netloc not in ("", "localhost"):
+            raise WakeLaunchError(f"Refusing non-local file URI host: {parsed.netloc!r}")
+        if parsed.query or parsed.fragment:
+            raise WakeLaunchError("File URI must not include query or fragment")
+        decoded = urllib.parse.unquote(parsed.path)
+        if CONTROL_CHAR_RE.search(decoded) or not decoded.startswith("/"):
+            raise WakeLaunchError("Decoded file URI path is invalid")
+        return decoded
+
+    return raw_arg
+
+
+def _validate_raw_path(label: str, value: str, *, require_abs: bool = False) -> None:
+    if not value:
+        raise WakeLaunchError(f"{label} must not be empty")
+    if CONTROL_CHAR_RE.search(value):
+        raise WakeLaunchError(f"{label} contains disallowed control characters")
+    if require_abs and not value.startswith("/"):
+        raise WakeLaunchError(f"{label} must be an absolute POSIX path")
+    if ".." in value.replace("\\", "/").split("/"):
+        raise WakeLaunchError(f"{label} contains disallowed '..' traversal segment")
+
+
+def translate_host_to_guest(host_path_raw: str, host_root: str, guest_root: str) -> str:
+    """Translate a Linux host file path under host_root to its virtiofs guest path."""
+    host_path = decode_local_file_arg(host_path_raw)
+    _validate_raw_path("host path", host_path, require_abs=False)
+    _validate_raw_path("host root", host_root, require_abs=False)
+    _validate_raw_path("guest root", guest_root, require_abs=True)
+
+    try:
+        host_root_real = os.path.realpath(os.path.expanduser(host_root))
+    except (OSError, RuntimeError) as exc:
+        raise WakeLaunchError(f"Failed to resolve host root: {exc}") from exc
+    if not os.path.isdir(host_root_real):
+        raise WakeLaunchError(f"Host root does not exist or is not a directory: {host_root_real!r}")
+
+    expanded = os.path.expanduser(host_path)
+    if not os.path.isabs(expanded):
+        expanded = os.path.abspath(expanded)
+
+    try:
+        host_path_real = os.path.realpath(expanded)
+    except (OSError, RuntimeError) as exc:
+        raise WakeLaunchError(f"Failed to resolve host path: {exc}") from exc
+
+    try:
+        common = os.path.commonpath([host_root_real, host_path_real])
+    except ValueError as exc:
+        raise WakeLaunchError(f"Path containment check failed: {exc}") from exc
+
+    if common != host_root_real:
+        raise WakeLaunchError("Host file escapes virtiofs shared root (symlink or traversal blocked)")
+
+    if not os.path.exists(host_path_real):
+        raise WakeLaunchError(f"Host file does not exist: {host_path_real!r}")
+
+    rel = os.path.relpath(host_path_real, host_root_real)
+    norm_guest_root = posixpath.normpath(guest_root)
+    if rel in (".", ""):
+        return norm_guest_root
+
+    rel_parts = rel.split(os.sep)
+    if any(part in ("", ".", "..") for part in rel_parts):
+        raise WakeLaunchError("Relative path contains disallowed segment")
+
+    guest_path = posixpath.normpath(posixpath.join(norm_guest_root, posixpath.join(*rel_parts)))
+    if CONTROL_CHAR_RE.search(guest_path):
+        raise WakeLaunchError("Translated guest path contains disallowed control characters")
+    if norm_guest_root != "/" and not (
+        guest_path == norm_guest_root or guest_path.startswith(norm_guest_root + "/")
+    ):
+        raise WakeLaunchError("Translated guest path escapes guest root")
+    return guest_path
+
+
+def _reims_subprocess_env() -> dict[str, str]:
+    """Prepare non-interactive environment for reims-ctl without clobbering test overrides."""
+    env = dict(os.environ)
+    uid = os.getuid()
+    if not env.get("XDG_RUNTIME_DIR"):
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{uid}"
+    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{uid}/bus"
+    return env
+
+
+def _normalize_vm_state(raw_state: str) -> str:
+    token = raw_state.strip().lower().replace(" ", "")
+    if token in PAUSED_STATES:
+        return "paused"
+    if token in RUNNING_STATES:
+        return "running"
+    if token in STOPPED_STATES:
+        return "stopped"
+    return "unknown"
+
+
+def parse_reims_list_output(output: str, vm_name: str) -> str | None:
+    """Parse `reims-ctl list` (JSON or whitespace table) for vm_name's state."""
+    stripped = output.strip()
+    if not stripped:
+        return None
+
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, dict) and item.get("name") == vm_name:
+                    st = item.get("state") or item.get("status")
+                    if isinstance(st, str):
+                        return _normalize_vm_state(st)
+        elif isinstance(parsed, dict):
+            if vm_name in parsed:
+                val = parsed[vm_name]
+                if isinstance(val, str):
+                    return _normalize_vm_state(val)
+                if isinstance(val, dict):
+                    st = val.get("state") or val.get("status")
+                    if isinstance(st, str):
+                        return _normalize_vm_state(st)
+            vms = parsed.get("vms")
+            if isinstance(vms, list):
+                for item in vms:
+                    if isinstance(item, dict) and item.get("name") == vm_name:
+                        st = item.get("state") or item.get("status")
+                        if isinstance(st, str):
+                            return _normalize_vm_state(st)
+
+    for line in output.splitlines():
+        parts = line.strip().split()
+        if not parts:
+            continue
+        if parts[0] != vm_name:
+            continue
+        for token in parts[1:]:
+            norm = _normalize_vm_state(token.strip(",:;()[]"))
+            if norm != "unknown":
+                return norm
+    return None
+
+
+def query_vm_state(reims_ctl: str, vm_name: str) -> str:
+    """Query VM state ('running', 'paused', 'stopped', or 'unknown') via reims-ctl."""
+    env = _reims_subprocess_env()
+    try:
+        proc = subprocess.run(
+            [reims_ctl, "list"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            shell=False,
+            env=env,
+            timeout=15,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+    if proc.returncode == 0:
+        state = parse_reims_list_output(proc.stdout, vm_name)
+        if state is not None:
+            return state
+
+    # Fallback: try `reims-ctl status <vm_name>`.
+    try:
+        proc_st = subprocess.run(
+            [reims_ctl, "status", vm_name],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            shell=False,
+            env=env,
+            timeout=15,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+    if proc_st.returncode == 0:
+        for token in re.split(r"[\s:=,]+", proc_st.stdout.strip()):
+            norm = _normalize_vm_state(token)
+            if norm != "unknown":
+                return norm
+
+    return "stopped"
+
+
+def resume_vm(reims_ctl: str, vm_name: str) -> None:
+    """Resume a paused VM via `reims-ctl resume <vm_name>`."""
+    env = _reims_subprocess_env()
+    try:
+        proc = subprocess.run(
+            [reims_ctl, "resume", vm_name],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+            shell=False,
+            env=env,
+            timeout=60,
+        )
+    except FileNotFoundError as exc:
+        raise WakeLaunchError(f"reims-ctl not found: {reims_ctl}") from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise WakeLaunchError(f"Failed to resume VM {vm_name!r}: {exc}") from exc
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise WakeLaunchError(
+            f"reims-ctl resume {vm_name} failed (exit {proc.returncode})"
+            + (f": {detail}" if detail else "")
+        )
+
+
+def touch_activity(state_dir: Path) -> None:
+    """Atomically record the latest launcher activity timestamp for corona-idle-daemon."""
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        dest = state_dir / "last-activity"
+        fd, tmp_name = tempfile.mkstemp(prefix=".last-activity.", dir=str(state_dir))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(f"{time.time():.3f}\n")
+            os.replace(tmp_path, dest)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    except OSError:
+        pass
+
+
+def build_corona_command(
+    *,
+    corona_bin: str,
+    desktop: bool,
+    app: str | None,
+    guest_file: str | None,
+) -> list[str]:
+    """Construct the argv list to invoke corona without a shell."""
+    if CONTROL_CHAR_RE.search(corona_bin):
+        raise WakeLaunchError("corona binary path contains disallowed control characters")
+    if desktop:
+        return [corona_bin, "desktop"]
+    if not app or CONTROL_CHAR_RE.search(app):
+        raise WakeLaunchError("Application name must be non-empty without control characters")
+    cmd = [corona_bin, "open", app]
+    if guest_file is not None:
+        cmd.extend(["--file", guest_file])
+    return cmd
+
+
+def launch_corona(cmd: list[str], *, detach: bool, state_dir: Path) -> int:
+    """Invoke corona seamlessly without popping a terminal or stealing focus."""
+    env = dict(os.environ)
+    env["CORONA_LAUNCH_MODE"] = "launcher"
+    env.setdefault("CORONA_NO_FOCUS_STEAL", "1")
+
+    if detach:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        log_path = state_dir / "wake-launch.log"
+        try:
+            with open(log_path, "ab") as log_handle:
+                subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_handle,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    close_fds=True,
+                    shell=False,
+                    env=env,
+                )
+        except FileNotFoundError:
+            print(f"corona-wake-launch: corona binary not found: {cmd[0]}", file=sys.stderr)
+            return 127
+        except OSError as exc:
+            print(f"corona-wake-launch: failed to spawn {cmd[0]}: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            check=False,
+            shell=False,
+            env=env,
+        )
+    except FileNotFoundError:
+        print(f"corona-wake-launch: corona binary not found: {cmd[0]}", file=sys.stderr)
+        return 127
+    except OSError as exc:
+        print(f"corona-wake-launch: failed to run {cmd[0]}: {exc}", file=sys.stderr)
+        return 1
+    return proc.returncode
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="corona-wake-launch",
+        description="Resume a paused Corona macOS VM if needed and launch a macOS app seamlessly.",
+    )
+    parser.add_argument(
+        "--app",
+        dest="app_opt",
+        default=None,
+        help="macOS application name to launch (alternative to positional APP).",
+    )
+    parser.add_argument(
+        "--desktop",
+        action="store_true",
+        help="Open the full macOS desktop session (`corona desktop`).",
+    )
+    parser.add_argument(
+        "--file",
+        dest="file_opt",
+        default=None,
+        help="Linux host file path (or local file:// URI) to translate into the guest share.",
+    )
+    parser.add_argument(
+        "--vm",
+        default=None,
+        help="Target VM name (overrides CORONA_VM and config.json; default: macos).",
+    )
+    parser.add_argument(
+        "--reims-ctl",
+        default=None,
+        help="Path to reims-ctl binary (overrides REIMS_CTL and config.json).",
+    )
+    parser.add_argument(
+        "--corona-bin",
+        default=None,
+        help="Path to corona binary (overrides CORONA_BIN and config.json).",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to Corona config.json (default: ${XDG_CONFIG_HOME:-$HOME/.config}/corona/config.json).",
+    )
+    parser.add_argument(
+        "--host-root",
+        default=None,
+        help="Host virtiofs shared root (overrides CORONA_HOST_ROOT and config.json).",
+    )
+    parser.add_argument(
+        "--guest-root",
+        default=None,
+        help="Guest virtiofs mount prefix (overrides CORONA_GUEST_ROOT and config.json).",
+    )
+    parser.add_argument(
+        "--detach",
+        action="store_true",
+        help="Detach corona in a new session logging to cache/corona/wake-launch.log.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Inspect VM state and print planned JSON action without modifying VM or launching.",
+    )
+    parser.add_argument(
+        "positional",
+        nargs="*",
+        help="Optional positional [APP] [HOST_FILE] (or [HOST_FILE] when --app is given).",
+    )
+    return parser
+
+
+def resolve_target_args(args: argparse.Namespace) -> tuple[bool, str | None, str | None]:
+    """Resolve (desktop, app_name, host_file) from flags and positionals."""
+    pos = list(args.positional)
+    desktop = bool(args.desktop)
+    app_name = args.app_opt
+    host_file = args.file_opt
+
+    if desktop:
+        if app_name is not None or host_file is not None or pos:
+            raise WakeLaunchError("--desktop cannot be combined with an app name or file path")
+        return True, None, None
+
+    if app_name is None:
+        if not pos:
+            raise WakeLaunchError("Specify an application via --app APP, positional APP, or --desktop")
+        app_name = pos.pop(0)
+
+    if pos:
+        if host_file is not None:
+            raise WakeLaunchError("File path specified both via --file and positional argument")
+        if len(pos) > 1:
+            raise WakeLaunchError(f"Unexpected extra arguments: {pos[1:]!r}")
+        host_file = pos[0]
+
+    return False, app_name, host_file
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        desktop, app_name, host_file = resolve_target_args(args)
+        config = load_config(args.config)
+        vm_name = resolve_vm_name(args.vm, config)
+        reims_ctl = resolve_reims_ctl(args.reims_ctl, config)
+        corona_bin = resolve_corona_bin(args.corona_bin, config)
+        state_dir = get_state_dir(config)
+
+        guest_file: str | None = None
+        if host_file is not None:
+            host_root, guest_root = resolve_share_roots(
+                cli_host_root=args.host_root,
+                cli_guest_root=args.guest_root,
+                config=config,
+            )
+            if not host_root or not guest_root:
+                raise WakeLaunchError(
+                    "Passing a host file requires host_root and guest_root "
+                    "(via --host-root/--guest-root, env, or config.json)"
+                )
+            guest_file = translate_host_to_guest(host_file, host_root, guest_root)
+
+        cmd = build_corona_command(
+            corona_bin=corona_bin,
+            desktop=desktop,
+            app=app_name,
+            guest_file=guest_file,
+        )
+
+        vm_state = query_vm_state(reims_ctl, vm_name)
+        will_resume = vm_state == "paused"
+
+        if args.dry_run:
+            summary = {
+                "vm": vm_name,
+                "state": vm_state,
+                "will_resume": will_resume,
+                "translated_file": guest_file,
+                "command": cmd,
+            }
+            print(json.dumps(summary))
+            return 0
+
+        if will_resume:
+            resume_vm(reims_ctl, vm_name)
+
+        touch_activity(state_dir)
+        return launch_corona(cmd, detach=args.detach, state_dir=state_dir)
+    except WakeLaunchError as exc:
+        print(f"corona-wake-launch: error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

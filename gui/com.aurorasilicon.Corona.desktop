@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Corona
+GenericName=macOS App Control Center
+Comment=Launch and configure macOS apps on Linux with Corona
+Exec=corona-gui
+Icon=computer
+Terminal=false
+Categories=System;Emulator;
+Keywords=macOS;VM;Reims;Wayland;
+StartupNotify=true
+StartupWMClass=com.aurorasilicon.Corona

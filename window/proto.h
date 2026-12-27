@@ -10,7 +10,9 @@
 #include <stdint.h>
 #define CW_VERSION 1
 enum { CW_HELLO = 1, CW_WIN_ADD, CW_WIN_TITLE, CW_WIN_GEOM, CW_WIN_FRAME, CW_WIN_REMOVE, CW_WIN_FOCUS, CW_PONG, CW_CLIP, CW_FULLSCREEN, CW_MOVE, CW_MENUS, CW_NC_RECT,   /* guest -> host */
-       CW_CONFIGURE = 100, CW_CLOSE, CW_FOCUS, CW_POINTER, CW_KEY, CW_POPUP_DONE, CW_PING, CW_CLIP_SET, CW_MENU, CW_ACK, CW_NC_OFF };                      /* host -> guest */
+       CW_CAPS, CW_MENU_TREE,
+       CW_CONFIGURE = 100, CW_CLOSE, CW_FOCUS, CW_POINTER, CW_KEY, CW_POPUP_DONE, CW_PING, CW_CLIP_SET, CW_MENU, CW_ACK, CW_NC_OFF,                                         /* host -> guest */
+       CW_MENU_GET, CW_MENU_ACT };
 enum { CW_KIND_TOPLEVEL = 0, CW_KIND_POPUP = 1 };
 enum { CW_FMT_ARGB8888 = 0 };          /* premultiplied alpha, as wl_shm ARGB8888 and macOS's BGRA8 premultiplied */
 enum { CW_PTR_ENTER = 0, CW_PTR_LEAVE, CW_PTR_MOTION, CW_PTR_BUTTON, CW_PTR_AXIS };
@@ -34,6 +36,25 @@ struct cw_configure { uint32_t id; int32_t w, h; };                             
 struct cw_close { uint32_t id; };
 struct cw_menus { uint32_t id, count, len; };                                     /* guest -> host: the names of the app's menus (File, Edit, ...; not the Apple menu), len bytes of UTF-8 after this struct, separated by newlines; menu number i here is item i + 1 of the menu bar for CW_MENU */
 struct cw_menu { uint32_t id, index; };                                           /* open the app's menu bar item number index (0 = Apple menu, 1 = the app's own menu, ...) */
+/* Host-drawn app menus (GH-14). Guest sends CW_CAPS right after CW_HELLO if it supports CW_MENU_GET/CW_MENU_ACT; an old guest never sends it, so the host falls back to CW_MENU.
+ * An old host ignores CW_CAPS and sends CW_MENU, which a new guest still handles by opening the macOS menu. */
+#define CW_CAP_MENU_TREE 1u
+struct cw_caps { uint32_t caps; };
+enum { CW_MI_ENABLED = 1u << 0, CW_MI_SEP = 1u << 1, CW_MI_SUBMENU = 1u << 2, CW_MI_TICKED = 1u << 3, CW_MI_MIXED = 1u << 4, CW_MI_HEADER = 1u << 5 };
+enum { CW_MT_FALLBACK = 1u << 0, CW_MT_PARTIAL = 1u << 1 };
+#define CW_MENU_MAX_ITEMS 512u
+#define CW_MENU_MAX_STR   65535u
+#define CW_MENU_MAX_DEPTH 6u
+struct cw_menu_get { uint32_t id, index, seq, flags; };                           /* host -> guest: read menu bar item index (1 = app menu, 2 = File, ...) through AX without opening it */
+struct cw_menu_item {
+	int32_t parent;                                                           /* -1 for top-level item, else index (0..i-1) of parent submenu item */
+	uint32_t ax_index;                                                        /* 0-based index in its AXMenu's AXChildren */
+	uint32_t flags;                                                           /* CW_MI_* */
+	uint16_t title_off, title_len;                                            /* UTF-8 title slice in string table */
+	uint16_t key_off, key_len;                                                /* UTF-8 shortcut slice in string table */
+};
+struct cw_menu_tree { uint32_t id, index, seq, flags, count, str_len; };          /* guest -> host: count x cw_menu_item, then str_len bytes of UTF-8 strings */
+struct cw_menu_act { uint32_t id, menu_index, depth, path[CW_MENU_MAX_DEPTH]; uint16_t title_len, pad; }; /* host -> guest: press item at path[0..depth-1] if its AXTitle still equals the title_len UTF-8 bytes that follow */
 struct cw_ack { uint32_t id; };                                                   /* the host has taken (shown) a frame of this window: the guest sends the next one only after this (at most one frame in flight) */
 struct cw_fullscreen { uint32_t id, on; };                                        /* guest -> host: the app asked for full screen (green button, Ctrl+Cmd+F); the guest has put its window back, the host shows the tile full screen (xdg_toplevel_set_fullscreen) or back (on = 0) */
 struct cw_move { uint32_t id; };                                                  /* guest -> host: the user is dragging the window by its title or tab bar; the guest has put the window back in its slot, the host starts xdg_toplevel_move */

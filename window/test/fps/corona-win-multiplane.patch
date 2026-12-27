@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] host: multi-plane dmabuf import for tiled/compressed ring modifiers (desk-8 F)
+
+Adds all memory planes (0..b.planes, up to 4) in PL_BUFFER so 2-plane
+modifiers such as DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED import cleanly
+instead of failing zwp_linux_dmabuf_v1 with `incomplete`. Also skips linear
+mmap probe hashing when b.modifier != 0 (tiled/compressed buffers are not
+linearly addressable by CPU).
+
+Do NOT apply/rebuild corona-win until the user finishes testing the VM.
+---
+ window/host/plane-client.inc | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/window/host/plane-client.inc b/window/host/plane-client.inc
+index 111111111..222222222 100644
+--- a/window/host/plane-client.inc
++++ b/window/host/plane-client.inc
+@@ -104,11 +104,13 @@ static void nc_message(char *m, ssize_t n, int *fds, int nfds) {
+ 	else if (tag == PL_BUFFER && nfds == 2 && n >= (ssize_t)sizeof(struct pl_buffer)) {
+ 		struct pl_buffer b; memcpy(&b, m, sizeof b); b.id %= NCB;
+ 		struct zwp_linux_buffer_params_v1 *p = zwp_linux_dmabuf_v1_create_params(dmabuf);
+-		zwp_linux_buffer_params_v1_add(p, fds[0], 0, b.parts[0], b.parts[1], b.modifier >> 32, (uint32_t)b.modifier);
++		uint32_t np = b.planes && b.planes <= 4 ? b.planes : 1;
++		for (uint32_t k = 0; k < np; k++)
++			zwp_linux_buffer_params_v1_add(p, fds[0], k, b.parts[k * 2], b.parts[k * 2 + 1], b.modifier >> 32, (uint32_t)b.modifier);
+ 		if (nbuf[b.id]) wl_buffer_destroy(nbuf[b.id]);
+ 		nbuf[b.id] = zwp_linux_buffer_params_v1_create_immed(p, b.width, b.height, b.fourcc, 0); zwp_linux_buffer_params_v1_destroy(p);
+ 		nbsz[b.id].w = b.width; nbsz[b.id].h = b.height; drmSyncobjFDToHandle(drmfd, fds[1], &bufrel_h[b.id]);
+-		if (probe_on) { void *mp = mmap(0, (size_t)b.parts[1] * b.height + b.parts[0], PROT_READ, MAP_SHARED, fds[0], 0); pmap[b.id] = mp == MAP_FAILED ? 0 : (volatile uint8_t *)mp + b.parts[0]; pstride[b.id] = b.parts[1]; }
++		if (probe_on && b.modifier == 0) { void *mp = mmap(0, (size_t)b.parts[1] * b.height + b.parts[0], PROT_READ, MAP_SHARED, fds[0], 0); pmap[b.id] = mp == MAP_FAILED ? 0 : (volatile uint8_t *)mp + b.parts[0]; pstride[b.id] = b.parts[1]; } else { pmap[b.id] = 0; pstride[b.id] = 0; }
+ 		fprintf(stderr, "corona-win: no-copy: buffer %u %ux%u modifier 0x%llx\n", b.id, b.width, b.height, (unsigned long long)b.modifier);
+ 	} else if (tag == PL_SHOW && n >= (ssize_t)sizeof(struct pl_show) && nc_have_tl) {
+ 		struct pl_show s; memcpy(&s, m, sizeof s); s.id %= NCB;

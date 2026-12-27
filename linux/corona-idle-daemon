@@ -1,0 +1,962 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+"""Idle auto-pause and systemd-logind sleep/shutdown safety daemon for Corona.
+
+Responsibilities:
+  1. Watches active Corona macOS window count and last activity timestamp; after
+     configurable `idle_pause_minutes` (from ~/.config/corona/config.json,
+     default 15, 0=off), cleanly triggers `reims-ctl pause <vm>` ONLY when:
+       - the VM is currently running,
+       - 0 Corona macOS windows are open, and
+       - no active VM test lock (~/.cache/corona-test.lock) is held.
+  2. Listens for systemd-logind PrepareForSleep and PrepareForShutdown signals
+     (via gdbus, busctl, dbus-monitor, or a configurable/mockable monitor hook)
+     and cleanly pauses/quiesces a running VM before host suspend or shutdown
+     so the macOS disk never corrupts.
+
+Pure Python 3 stdlib; zero external Python dependencies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+DEFAULT_IDLE_PAUSE_MINUTES = 15.0
+DEFAULT_POLL_SECONDS = 15.0
+
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+PAUSED_STATES = frozenset({"paused", "suspended", "pmsuspended"})
+RUNNING_STATES = frozenset({"running", "active", "started", "online"})
+STOPPED_STATES = frozenset({"stopped", "off", "shutoff", "inactive", "down", "halted"})
+
+# Single-line logind event patterns (gdbus monitor & simple hook format).
+SINGLE_LINE_EVENT_RE = re.compile(
+    r"\b(PrepareForSleep|PrepareForShutdown)\b[^a-zA-Z0-9]*(?:\(\s*)?(true|false)\b",
+    re.IGNORECASE,
+)
+MEMBER_HEADER_RE = re.compile(r"\b[Mm]ember=(PrepareForSleep|PrepareForShutdown)\b")
+BOOL_BODY_RE = re.compile(r"\b(?:boolean|bool|b)\s+(true|false)\b|^\s*(true|false)\s*$", re.IGNORECASE)
+
+
+class IdleDaemonError(Exception):
+    """Raised on fatal configuration errors."""
+
+
+def get_config_path(override: str | None = None) -> Path:
+    """Resolve ~/.config/corona/config.json respecting XDG_CONFIG_HOME."""
+    if override:
+        return Path(override).expanduser()
+    env_cfg = (
+        os.environ.get("CORONA_CONFIG", "").strip()
+        or os.environ.get("CORONA_CONFIG_FILE", "").strip()
+    )
+    if env_cfg:
+        return Path(env_cfg).expanduser()
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg_cfg).expanduser() if xdg_cfg else Path.home() / ".config"
+    return base / "corona" / "config.json"
+
+
+def load_config(override: str | None = None) -> dict[str, Any]:
+    """Load Corona config.json if present."""
+    cfg_path = get_config_path(override)
+    if not cfg_path.is_file():
+        if override:
+            raise IdleDaemonError(f"Config file not found: {cfg_path}")
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise IdleDaemonError(f"Failed to read config {cfg_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise IdleDaemonError(f"Config {cfg_path} must be a JSON object")
+    return data
+
+
+def get_cache_home() -> Path:
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    return Path(xdg_cache).expanduser() if xdg_cache else Path.home() / ".cache"
+
+
+def get_state_dir(config: dict[str, Any]) -> Path:
+    env_dir = os.environ.get("CORONA_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    cfg_dir = config.get("state_dir")
+    if isinstance(cfg_dir, str) and cfg_dir.strip():
+        return Path(cfg_dir).expanduser()
+    return get_cache_home() / "corona"
+
+
+def get_test_lock_path(cli_override: str | None, config: dict[str, Any]) -> Path:
+    for candidate in (
+        cli_override,
+        os.environ.get("CORONA_TEST_LOCK"),
+        config.get("test_lock_path") if isinstance(config.get("test_lock_path"), str) else None,
+    ):
+        if candidate and candidate.strip():
+            return Path(candidate.strip()).expanduser()
+    return get_cache_home() / "corona-test.lock"
+
+
+def resolve_reims_ctl(cli_override: str | None, config: dict[str, Any]) -> str:
+    for candidate in (
+        cli_override,
+        os.environ.get("REIMS_CTL"),
+        config.get("reims_ctl") if isinstance(config.get("reims_ctl"), str) else None,
+    ):
+        if candidate and candidate.strip():
+            return os.path.expanduser(candidate.strip())
+
+    found = shutil.which("reims-ctl")
+    if found:
+        return found
+
+    opt_pattern = str(Path.home() / ".local" / "opt" / "reims" / "pkg" / "*" / "bin" / "reims-ctl")
+    matches = sorted(glob.glob(opt_pattern))
+    if matches:
+        return matches[-1]
+    return "reims-ctl"
+
+
+def resolve_vm_name(cli_override: str | None, config: dict[str, Any]) -> str:
+    for candidate in (
+        cli_override,
+        os.environ.get("CORONA_VM"),
+        config.get("vm_name") if isinstance(config.get("vm_name"), str) else None,
+        config.get("vm") if isinstance(config.get("vm"), str) else None,
+    ):
+        if candidate and candidate.strip():
+            name = candidate.strip()
+            if CONTROL_CHAR_RE.search(name):
+                raise IdleDaemonError("VM name contains disallowed control characters")
+            return name
+    return "macos"
+
+
+def resolve_float(
+    cli_val: float | None,
+    env_key: str,
+    cfg: dict[str, Any],
+    cfg_keys: tuple[str, ...],
+    default: float,
+) -> float:
+    if cli_val is not None:
+        return float(cli_val)
+    env_raw = os.environ.get(env_key, "").strip()
+    if env_raw:
+        try:
+            return float(env_raw)
+        except ValueError as exc:
+            raise IdleDaemonError(f"Invalid float in {env_key}: {env_raw!r}") from exc
+    for key in cfg_keys:
+        if key in cfg and cfg[key] is not None:
+            try:
+                return float(cfg[key])
+            except (TypeError, ValueError) as exc:
+                raise IdleDaemonError(f"Invalid numeric config {key!r}: {cfg[key]!r}") from exc
+    return default
+
+
+def resolve_bool(cfg: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in cfg or cfg[key] is None:
+        return default
+    val = cfg[key]
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def _reims_subprocess_env() -> dict[str, str]:
+    env = dict(os.environ)
+    uid = os.getuid()
+    if not env.get("XDG_RUNTIME_DIR"):
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{uid}"
+    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{uid}/bus"
+    return env
+
+
+def _normalize_vm_state(raw_state: str) -> str:
+    token = raw_state.strip().lower().replace(" ", "")
+    if token in PAUSED_STATES:
+        return "paused"
+    if token in RUNNING_STATES:
+        return "running"
+    if token in STOPPED_STATES:
+        return "stopped"
+    return "unknown"
+
+
+def parse_reims_list_output(output: str, vm_name: str) -> str | None:
+    stripped = output.strip()
+    if not stripped:
+        return None
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, dict) and item.get("name") == vm_name:
+                    st = item.get("state") or item.get("status")
+                    if isinstance(st, str):
+                        return _normalize_vm_state(st)
+        elif isinstance(parsed, dict):
+            if vm_name in parsed:
+                val = parsed[vm_name]
+                if isinstance(val, str):
+                    return _normalize_vm_state(val)
+                if isinstance(val, dict):
+                    st = val.get("state") or val.get("status")
+                    if isinstance(st, str):
+                        return _normalize_vm_state(st)
+            vms = parsed.get("vms")
+            if isinstance(vms, list):
+                for item in vms:
+                    if isinstance(item, dict) and item.get("name") == vm_name:
+                        st = item.get("state") or item.get("status")
+                        if isinstance(st, str):
+                            return _normalize_vm_state(st)
+
+    for line in output.splitlines():
+        parts = line.strip().split()
+        if not parts or parts[0] != vm_name:
+            continue
+        for token in parts[1:]:
+            norm = _normalize_vm_state(token.strip(",:;()[]"))
+            if norm != "unknown":
+                return norm
+    return None
+
+
+def is_test_lock_held(lock_path: Path) -> bool:
+    """Return True if another process holds an flock on lock_path, without creating it."""
+    if not lock_path.exists():
+        return False
+    fd: int | None = None
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _count_sway_tree_corona_windows(node: Any) -> int:
+    if not isinstance(node, dict):
+        return 0
+    total = 0
+    app_id = str(node.get("app_id") or "").lower()
+    if app_id.startswith("corona."):
+        total += 1
+    for key in ("nodes", "floating_nodes"):
+        children = node.get(key)
+        if isinstance(children, list):
+            for child in children:
+                total += _count_sway_tree_corona_windows(child)
+    return total
+
+
+def detect_compositor_window_count() -> int | None:
+    """Query Hyprland, Sway, or Niri IPC for open Corona windows; None if unavailable."""
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+        try:
+            proc = subprocess.run(
+                ["hyprctl", "clients", "-j"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                check=False,
+                shell=False,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                clients = json.loads(proc.stdout)
+                if isinstance(clients, list):
+                    count = 0
+                    for c in clients:
+                        if not isinstance(c, dict):
+                            continue
+                        cls = str(c.get("class") or c.get("initialClass") or "").lower()
+                        if cls.startswith("corona."):
+                            count += 1
+                    return count
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+    if os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
+        try:
+            proc = subprocess.run(
+                ["swaymsg", "-t", "get_tree"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                check=False,
+                shell=False,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                tree = json.loads(proc.stdout)
+                return _count_sway_tree_corona_windows(tree)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+    if os.environ.get("NIRI_SOCKET") and shutil.which("niri"):
+        try:
+            proc = subprocess.run(
+                ["niri", "msg", "-j", "windows"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                check=False,
+                shell=False,
+                timeout=5,
+            )
+            if proc.returncode == 0:
+                wins = json.loads(proc.stdout)
+                if isinstance(wins, list):
+                    return sum(
+                        1
+                        for w in wins
+                        if isinstance(w, dict)
+                        and str(w.get("app_id") or "").lower().startswith("corona.")
+                    )
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+    return None
+
+
+def _pid_file_alive(pid_path: Path) -> bool:
+    if not pid_path.is_file():
+        return False
+    try:
+        pid = int(pid_path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+class LogindEventParser:
+    """Parse logind PrepareForSleep / PrepareForShutdown events from gdbus, busctl, or hooks."""
+
+    def __init__(self) -> None:
+        self._pending_member: str | None = None
+
+    def feed(self, line: str) -> tuple[str, bool] | None:
+        text = line.strip()
+        if not text:
+            return None
+
+        direct = SINGLE_LINE_EVENT_RE.search(text)
+        if direct:
+            member = direct.group(1)
+            active = direct.group(2).lower() == "true"
+            self._pending_member = None
+            return member, active
+
+        hdr = MEMBER_HEADER_RE.search(text)
+        if hdr:
+            self._pending_member = hdr.group(1)
+            return None
+
+        if self._pending_member is not None:
+            bool_match = BOOL_BODY_RE.search(text)
+            if bool_match:
+                val = (bool_match.group(1) or bool_match.group(2) or "").lower()
+                member = self._pending_member
+                self._pending_member = None
+                return member, val == "true"
+            if text.startswith("‣") or text.startswith("signal "):
+                self._pending_member = None
+
+        return None
+
+
+def default_logind_monitor_cmd(override: str | None) -> list[str] | None:
+    """Resolve the logind signal monitoring command (or None if disabled/unavailable)."""
+    raw = override if override is not None else os.environ.get("CORONA_LOGIND_MONITOR_CMD")
+    if raw is not None:
+        cleaned = raw.strip()
+        if not cleaned or cleaned.lower() == "none":
+            return None
+        return shlex.split(cleaned)
+
+    if shutil.which("gdbus"):
+        return [
+            "gdbus",
+            "monitor",
+            "--system",
+            "--dest",
+            "org.freedesktop.login1",
+            "--object-path",
+            "/org/freedesktop/login1",
+        ]
+    if shutil.which("busctl"):
+        return [
+            "busctl",
+            "monitor",
+            "--system",
+            "--match",
+            "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+            "--match",
+            "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForShutdown'",
+        ]
+    if shutil.which("dbus-monitor"):
+        return [
+            "dbus-monitor",
+            "--system",
+            "type='signal',interface='org.freedesktop.login1.Manager'",
+        ]
+    return None
+
+
+class CoronaIdleDaemon:
+    """Core state machine for idle auto-pause and logind sleep/shutdown safety."""
+
+    def __init__(
+        self,
+        *,
+        vm_name: str,
+        reims_ctl: str,
+        idle_pause_minutes: float,
+        poll_seconds: float,
+        test_lock_path: Path,
+        state_dir: Path,
+        window_state_file: Path | None = None,
+        window_count_cmd: list[str] | None = None,
+        pause_on_sleep: bool = True,
+        pause_on_shutdown: bool = True,
+        quiesce_cmd: list[str] | None = None,
+        logind_cmd: list[str] | None = None,
+        now_fn: Any = time.time,
+        initial_last_active: float | None = None,
+    ) -> None:
+        self.vm_name = vm_name
+        self.reims_ctl = reims_ctl
+        self.idle_pause_minutes = idle_pause_minutes
+        self.poll_seconds = max(0.05, poll_seconds)
+        self.test_lock_path = test_lock_path
+        self.state_dir = state_dir
+        self.window_state_file = window_state_file or (state_dir / "windows.json")
+        self.window_count_cmd = window_count_cmd
+        self.pause_on_sleep = pause_on_sleep
+        self.pause_on_shutdown = pause_on_shutdown
+        self.quiesce_cmd = quiesce_cmd
+        self.logind_cmd = logind_cmd
+        self._now = now_fn
+
+        self._action_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._monitor_proc: subprocess.Popen[str] | None = None
+        self._monitor_thread: threading.Thread | None = None
+
+        initial_now = float(self._now())
+        file_activity = self.read_last_activity()
+        if initial_last_active is not None:
+            self.last_active_ts = float(initial_last_active)
+        else:
+            self.last_active_ts = (
+                max(initial_now, file_activity) if file_activity is not None else initial_now
+            )
+
+    def log(self, message: str) -> None:
+        print(f"corona-idle-daemon: {message}", file=sys.stderr, flush=True)
+
+    def query_vm_state(self) -> str:
+        env = _reims_subprocess_env()
+        try:
+            proc = subprocess.run(
+                [self.reims_ctl, "list"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+                shell=False,
+                env=env,
+                timeout=15,
+            )
+            if proc.returncode == 0:
+                state = parse_reims_list_output(proc.stdout, self.vm_name)
+                if state is not None:
+                    return state
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            return "unknown"
+
+        try:
+            proc_st = subprocess.run(
+                [self.reims_ctl, "status", self.vm_name],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+                shell=False,
+                env=env,
+                timeout=15,
+            )
+            if proc_st.returncode == 0:
+                for token in re.split(r"[\s:=,]+", proc_st.stdout.strip()):
+                    norm = _normalize_vm_state(token)
+                    if norm != "unknown":
+                        return norm
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            return "unknown"
+        return "stopped"
+
+    def read_last_activity(self) -> float | None:
+        latest: float | None = None
+        act_file = self.state_dir / "last-activity"
+        if act_file.is_file():
+            try:
+                raw = act_file.read_text(encoding="utf-8").strip()
+                val = float(raw) if raw else act_file.stat().st_mtime
+                latest = val if latest is None else max(latest, val)
+            except (OSError, ValueError):
+                try:
+                    mtime = act_file.stat().st_mtime
+                    latest = mtime if latest is None else max(latest, mtime)
+                except OSError:
+                    pass
+
+        if self.window_state_file and self.window_state_file.is_file():
+            try:
+                data = json.loads(self.window_state_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("last_activity") is not None:
+                    val = float(data["last_activity"])
+                    latest = val if latest is None else max(latest, val)
+            except (OSError, ValueError, TypeError):
+                pass
+        return latest
+
+    def get_active_window_count(self) -> int:
+        if self.window_count_cmd:
+            try:
+                proc = subprocess.run(
+                    self.window_count_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=5,
+                )
+                if proc.returncode == 0:
+                    val = int(proc.stdout.strip())
+                    return max(0, val)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                return 1
+
+        if self.window_state_file and self.window_state_file.is_file():
+            try:
+                raw = self.window_state_file.read_text(encoding="utf-8").strip()
+                if raw.startswith("{"):
+                    data = json.loads(raw)
+                    if isinstance(data, dict) and "window_count" in data:
+                        return max(0, int(data["window_count"]))
+                else:
+                    return max(0, int(raw))
+            except (OSError, ValueError, TypeError):
+                return 1
+
+        comp_count = detect_compositor_window_count()
+        if comp_count is not None:
+            return max(0, comp_count)
+
+        if _pid_file_alive(self.state_dir / "win.pid"):
+            return 1
+
+        return 0
+
+    def pause_vm(self, reason: str) -> bool:
+        """Pause a running VM via `reims-ctl pause <vm_name>`."""
+        state = self.query_vm_state()
+        if state != "running":
+            self.log(f"skipping pause ({reason}): VM {self.vm_name} state is {state}")
+            return False
+
+        if reason in ("sleep", "shutdown") and self.quiesce_cmd:
+            try:
+                subprocess.run(
+                    self.quiesce_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=15,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                self.log(f"quiesce hook warning ({reason}): {exc}")
+
+        env = _reims_subprocess_env()
+        try:
+            proc = subprocess.run(
+                [self.reims_ctl, "pause", self.vm_name],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+                shell=False,
+                env=env,
+                timeout=60,
+            )
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired) as exc:
+            self.log(f"failed to pause VM {self.vm_name} ({reason}): {exc}")
+            return False
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            self.log(
+                f"reims-ctl pause {self.vm_name} failed ({reason}, exit {proc.returncode})"
+                + (f": {detail}" if detail else "")
+            )
+            return False
+
+        self.log(f"paused VM {self.vm_name} ({reason})")
+        return True
+
+    def tick(self, now: float | None = None) -> str:
+        """Evaluate idle state once; returns status code string."""
+        with self._action_lock:
+            current = float(self._now() if now is None else now)
+
+            file_activity = self.read_last_activity()
+            if file_activity is not None and file_activity > self.last_active_ts:
+                self.last_active_ts = file_activity
+
+            vm_state = self.query_vm_state()
+            if vm_state != "running":
+                self.last_active_ts = current
+                return f"vm_{vm_state}"
+
+            win_count = self.get_active_window_count()
+            if win_count > 0:
+                self.last_active_ts = current
+                return "active_windows"
+
+            if self.idle_pause_minutes <= 0:
+                return "idle_disabled"
+
+            threshold_sec = self.idle_pause_minutes * 60.0
+            idle_sec = current - self.last_active_ts
+            if idle_sec < threshold_sec:
+                return "waiting"
+
+            if is_test_lock_held(self.test_lock_path):
+                self.log(f"skipping idle pause: test lock held ({self.test_lock_path})")
+                return "test_lock_held"
+
+            # Re-check window count and activity right before pausing (TOCTOU guard).
+            latest_activity = self.read_last_activity()
+            if latest_activity is not None and latest_activity > self.last_active_ts:
+                self.last_active_ts = latest_activity
+                if (current - self.last_active_ts) < threshold_sec:
+                    return "waiting"
+            if self.get_active_window_count() > 0:
+                self.last_active_ts = current
+                return "active_windows"
+
+            if self.pause_vm("idle"):
+                return "paused"
+            return "pause_failed"
+
+    def handle_logind_event(self, member: str, active: bool) -> str:
+        """Handle a parsed systemd-logind PrepareForSleep / PrepareForShutdown event."""
+        if not active:
+            return "ignored_inactive"
+        if member == "PrepareForSleep" and not self.pause_on_sleep:
+            return "sleep_disabled"
+        if member == "PrepareForShutdown" and not self.pause_on_shutdown:
+            return "shutdown_disabled"
+
+        reason = "sleep" if member == "PrepareForSleep" else "shutdown"
+        with self._action_lock:
+            if self.pause_vm(reason):
+                return f"paused_for_{reason}"
+            return f"no_pause_for_{reason}"
+
+    def _run_logind_monitor(self) -> None:
+        if not self.logind_cmd:
+            return
+        parser = LogindEventParser()
+        try:
+            proc = subprocess.Popen(
+                self.logind_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                shell=False,
+            )
+            self._monitor_proc = proc
+        except (FileNotFoundError, OSError) as exc:
+            self.log(f"logind monitor unavailable ({self.logind_cmd[0]}): {exc}")
+            return
+
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                if self._stop_event.is_set():
+                    break
+                parsed = parser.feed(line)
+                if parsed is not None:
+                    member, active = parsed
+                    self.handle_logind_event(member, active)
+        except OSError:
+            pass
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            self._monitor_proc = None
+
+    def start_logind_monitor(self) -> None:
+        if not self.logind_cmd:
+            return
+        self._monitor_thread = threading.Thread(
+            target=self._run_logind_monitor,
+            name="corona-logind-monitor",
+            daemon=True,
+        )
+        self._monitor_thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        proc = self._monitor_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        if self._monitor_thread is not None:
+            self._monitor_thread.join(timeout=3)
+
+    def run_forever(self, max_ticks: int | None = None) -> int:
+        self.start_logind_monitor()
+        ticks = 0
+        try:
+            while not self._stop_event.is_set():
+                self.tick()
+                ticks += 1
+                if max_ticks is not None and ticks >= max_ticks:
+                    break
+                self._stop_event.wait(self.poll_seconds)
+        finally:
+            self.stop()
+        return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="corona-idle-daemon",
+        description="Idle auto-pause and systemd-logind suspend/shutdown safety daemon for Corona.",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to Corona config.json (default: ${XDG_CONFIG_HOME:-$HOME/.config}/corona/config.json).",
+    )
+    parser.add_argument(
+        "--vm",
+        default=None,
+        help="Target VM name (default: config vm_name or macos).",
+    )
+    parser.add_argument(
+        "--reims-ctl",
+        default=None,
+        help="Path to reims-ctl executable.",
+    )
+    parser.add_argument(
+        "--idle-minutes",
+        type=float,
+        default=None,
+        help="Minutes of 0-window idle before pausing VM (0 disables idle pause; default: 15).",
+    )
+    parser.add_argument(
+        "--poll-seconds",
+        type=float,
+        default=None,
+        help="Polling interval in seconds (default: 15).",
+    )
+    parser.add_argument(
+        "--test-lock",
+        default=None,
+        help="Path to VM test flock file (default: ${XDG_CACHE_HOME:-$HOME/.cache}/corona-test.lock).",
+    )
+    parser.add_argument(
+        "--window-state-file",
+        default=None,
+        help="Optional JSON/int file reporting active Corona window count.",
+    )
+    parser.add_argument(
+        "--window-count-cmd",
+        default=None,
+        help="Optional command printing active Corona window count (no shell).",
+    )
+    parser.add_argument(
+        "--logind-cmd",
+        default=None,
+        help="Override logind monitor command (or 'none' to disable).",
+    )
+    parser.add_argument(
+        "--no-logind",
+        action="store_true",
+        help="Disable systemd-logind PrepareForSleep/PrepareForShutdown monitoring.",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single idle evaluation tick and exit.",
+    )
+    parser.add_argument(
+        "--max-ticks",
+        type=int,
+        default=None,
+        help="Exit cleanly after N polling ticks (useful for testing).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        config = load_config(args.config)
+        vm_name = resolve_vm_name(args.vm, config)
+        reims_ctl = resolve_reims_ctl(args.reims_ctl, config)
+        idle_minutes = resolve_float(
+            args.idle_minutes,
+            "CORONA_IDLE_PAUSE_MINUTES",
+            config,
+            ("idle_pause_minutes",),
+            DEFAULT_IDLE_PAUSE_MINUTES,
+        )
+        poll_seconds = resolve_float(
+            args.poll_seconds,
+            "CORONA_IDLE_POLL_SECONDS",
+            config,
+            ("idle_poll_seconds", "poll_interval_seconds"),
+            DEFAULT_POLL_SECONDS,
+        )
+        test_lock = get_test_lock_path(args.test_lock, config)
+        state_dir = get_state_dir(config)
+
+        win_state_raw = (
+            args.window_state_file
+            or os.environ.get("CORONA_WINDOW_STATE_FILE")
+            or (config.get("window_state_file") if isinstance(config.get("window_state_file"), str) else None)
+        )
+        win_state_file = Path(win_state_raw).expanduser() if win_state_raw else None
+
+        win_cmd_raw = args.window_count_cmd or os.environ.get("CORONA_WINDOW_COUNT_CMD")
+        win_count_cmd = shlex.split(win_cmd_raw) if win_cmd_raw and win_cmd_raw.strip() else None
+
+        quiesce_raw = os.environ.get("CORONA_QUIESCE_CMD") or config.get("quiesce_command")
+        if isinstance(quiesce_raw, list) and all(isinstance(x, str) for x in quiesce_raw):
+            quiesce_cmd: list[str] | None = list(quiesce_raw)
+        elif isinstance(quiesce_raw, str) and quiesce_raw.strip():
+            quiesce_cmd = shlex.split(quiesce_raw)
+        else:
+            quiesce_cmd = None
+
+        logind_cmd = None if args.no_logind else default_logind_monitor_cmd(args.logind_cmd)
+        pause_on_sleep = resolve_bool(config, "pause_on_sleep", True)
+        pause_on_shutdown = resolve_bool(config, "pause_on_shutdown", True)
+
+        daemon = CoronaIdleDaemon(
+            vm_name=vm_name,
+            reims_ctl=reims_ctl,
+            idle_pause_minutes=idle_minutes,
+            poll_seconds=poll_seconds,
+            test_lock_path=test_lock,
+            state_dir=state_dir,
+            window_state_file=win_state_file,
+            window_count_cmd=win_count_cmd,
+            pause_on_sleep=pause_on_sleep,
+            pause_on_shutdown=pause_on_shutdown,
+            quiesce_cmd=quiesce_cmd,
+            logind_cmd=logind_cmd,
+        )
+
+        if args.once:
+            file_act = daemon.read_last_activity()
+            if file_act is not None:
+                daemon.last_active_ts = file_act
+            status = daemon.tick()
+            print(status)
+            return 0
+
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            daemon.stop()
+
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
+
+        return daemon.run_forever(max_ticks=args.max_ticks)
+    except IdleDaemonError as exc:
+        print(f"corona-idle-daemon: error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
