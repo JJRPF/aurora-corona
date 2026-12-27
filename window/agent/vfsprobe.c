@@ -9,6 +9,7 @@
  *
  * Usage:
  *   vfsprobe --nop          (prime code signing / syspolicy and exit 0)
+ *   vfsprobe --windows      (print display point/pixel size and on-screen windows)
  *   vfsprobe [CONFIG_PATH]  (default: /tmp/trackb-vfs-probe.cfg)
  */
 
@@ -46,10 +47,17 @@ static int vfs_closedir(void *d) { return closedir((DIR *)d); }
 static int vfs_rename(const char *a, const char *b) { return rename(a, b); }
 static int vfs_fsync(int fd) { return fsync(fd); }
 static int vfs_init_syms(void) { return 0; }
+static int cmd_windows(void) {
+    printf("SCREEN 1920 1080 1920 1080\n");
+    return 0;
+}
 #else
 /* Freestanding Darwin arm64 declarations (no Apple headers). */
 typedef unsigned long size_t;
 typedef long ssize_t;
+typedef long CFIndex;
+typedef const void *CFTypeRef;
+typedef unsigned char Boolean;
 typedef unsigned int u32;
 typedef unsigned long long u64;
 typedef unsigned char u8;
@@ -66,6 +74,7 @@ extern int close(int fd);
 extern int getpid(void);
 extern int *__error(void);
 extern char *strerror(int errnum);
+extern int printf(const char *fmt, ...);
 extern int snprintf(char *str, size_t size, const char *fmt, ...);
 extern size_t strlen(const char *s);
 extern int strcmp(const char *a, const char *b);
@@ -112,6 +121,95 @@ static void *vfs_readdir(void *d) { return fn_readdir(d); }
 static int vfs_closedir(void *d) { return fn_closedir(d); }
 static int vfs_rename(const char *a, const char *b) { return fn_rename ? fn_rename(a, b) : -1; }
 static int vfs_fsync(int fd) { return fn_fsync ? fn_fsync(fd) : 0; }
+
+/* List display logical/pixel dimensions and on-screen windows via CoreGraphics
+ * + CoreFoundation (same dlopen/dlsym approach proven in window/agent/winlist.c
+ * and winstream.c; works over SSH without JXA or Xcode CLT). */
+static int cmd_windows(void) {
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 2);
+    void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", 2);
+    if (!cf || !cg) return 1;
+
+    CFIndex (*CFArrayGetCount)(CFTypeRef) = dlsym(cf, "CFArrayGetCount");
+    CFTypeRef (*CFArrayGetValueAtIndex)(CFTypeRef, CFIndex) = dlsym(cf, "CFArrayGetValueAtIndex");
+    CFTypeRef (*CFDictionaryGetValue)(CFTypeRef, CFTypeRef) = dlsym(cf, "CFDictionaryGetValue");
+    Boolean (*CFStringGetCString)(CFTypeRef, char *, CFIndex, unsigned) = dlsym(cf, "CFStringGetCString");
+    Boolean (*CFNumberGetValue)(CFTypeRef, int, void *) = dlsym(cf, "CFNumberGetValue");
+    CFTypeRef (*CFStringCreateWithCString)(CFTypeRef, const char *, unsigned) = dlsym(cf, "CFStringCreateWithCString");
+    void (*CFRelease)(CFTypeRef) = dlsym(cf, "CFRelease");
+    CFTypeRef (*CGWindowListCopyWindowInfo)(unsigned, unsigned) = dlsym(cg, "CGWindowListCopyWindowInfo");
+    unsigned (*CGMainDisplayID)(void) = dlsym(cg, "CGMainDisplayID");
+    CFTypeRef (*CGDisplayCopyDisplayMode)(unsigned) = dlsym(cg, "CGDisplayCopyDisplayMode");
+    unsigned long (*CGDisplayModeGetWidth)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetWidth");
+    unsigned long (*CGDisplayModeGetHeight)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetHeight");
+    unsigned long (*CGDisplayModeGetPixelWidth)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetPixelWidth");
+    unsigned long (*CGDisplayModeGetPixelHeight)(CFTypeRef) = dlsym(cg, "CGDisplayModeGetPixelHeight");
+
+    if (!CFArrayGetCount || !CFArrayGetValueAtIndex || !CFDictionaryGetValue ||
+        !CFStringGetCString || !CFNumberGetValue || !CFStringCreateWithCString ||
+        !CFRelease || !CGWindowListCopyWindowInfo) {
+        return 1;
+    }
+
+    unsigned long pt_w = 1920, pt_h = 1080, px_w = 1920, px_h = 1080;
+    if (CGMainDisplayID && CGDisplayCopyDisplayMode && CGDisplayModeGetWidth && CGDisplayModeGetHeight) {
+        CFTypeRef mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        if (mode) {
+            unsigned long mw = CGDisplayModeGetWidth(mode);
+            unsigned long mh = CGDisplayModeGetHeight(mode);
+            if (mw > 0 && mh > 0) {
+                pt_w = mw;
+                pt_h = mh;
+                px_w = CGDisplayModeGetPixelWidth ? CGDisplayModeGetPixelWidth(mode) : mw;
+                px_h = CGDisplayModeGetPixelHeight ? CGDisplayModeGetPixelHeight(mode) : mh;
+            }
+            CFRelease(mode);
+        }
+    }
+    printf("SCREEN %lu %lu %lu %lu\n", pt_w, pt_h, px_w, px_h);
+
+    CFTypeRef *pOwner = dlsym(cg, "kCGWindowOwnerName");
+    CFTypeRef *pLayer = dlsym(cg, "kCGWindowLayer");
+    CFTypeRef *pBounds = dlsym(cg, "kCGWindowBounds");
+    if (!pOwner || !pLayer || !pBounds) return 1;
+    CFTypeRef kOwner = *pOwner, kLayer = *pLayer, kBounds = *pBounds;
+
+    CFTypeRef list = CGWindowListCopyWindowInfo(1 | 16 /* on screen only, exclude desktop */, 0);
+    if (!list) return 1;
+
+    CFTypeRef kx = CFStringCreateWithCString(0, "X", 0x08000100);
+    CFTypeRef ky = CFStringCreateWithCString(0, "Y", 0x08000100);
+    CFTypeRef kw = CFStringCreateWithCString(0, "Width", 0x08000100);
+    CFTypeRef kh = CFStringCreateWithCString(0, "Height", 0x08000100);
+
+    CFIndex n = CFArrayGetCount(list);
+    for (CFIndex i = 0; i < n; i++) {
+        CFTypeRef d = CFArrayGetValueAtIndex(list, i);
+        double layer = 0, x = 0, y = 0, w = 0, h = 0;
+        char owner[128];
+        owner[0] = '\0';
+
+        CFTypeRef v = CFDictionaryGetValue(d, kLayer);
+        if (v) CFNumberGetValue(v, 6 /* kCFNumberFloat64Type */, &layer);
+        v = CFDictionaryGetValue(d, kOwner);
+        if (v) CFStringGetCString(v, owner, (CFIndex)sizeof(owner), 0x08000100);
+        CFTypeRef b = CFDictionaryGetValue(d, kBounds);
+        if (b) {
+            v = CFDictionaryGetValue(b, kx); if (v) CFNumberGetValue(v, 6, &x);
+            v = CFDictionaryGetValue(b, ky); if (v) CFNumberGetValue(v, 6, &y);
+            v = CFDictionaryGetValue(b, kw); if (v) CFNumberGetValue(v, 6, &w);
+            v = CFDictionaryGetValue(b, kh); if (v) CFNumberGetValue(v, 6, &h);
+        }
+        printf("WIN %d %.1f %.1f %.1f %.1f %s\n", (int)layer, x, y, w, h, owner);
+    }
+
+    if (kx) CFRelease(kx);
+    if (ky) CFRelease(ky);
+    if (kw) CFRelease(kw);
+    if (kh) CFRelease(kh);
+    CFRelease(list);
+    return 0;
+}
 #endif
 
 /* ------------------------------------------------------------------------- */
@@ -315,6 +413,9 @@ int main(int argc, char **argv) {
         const char *msg = "vfsprobe nop ok\n";
         write_all(1, msg, strlen(msg));
         return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--windows")) {
+        return cmd_windows();
     }
 
     const char *cfg_path = (argc > 1 && argv[1][0] != '\0') ? argv[1] : "/tmp/trackb-vfs-probe.cfg";

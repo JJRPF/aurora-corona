@@ -351,9 +351,60 @@ sys.stdout.buffer.write(plistlib.dumps(doc))
 PY
 }
 
+# Parse `vfsprobe --windows` output on stdin and return the topmost macOS TCC
+# consent alert window as: "pt_w pt_h x y w h owner".
+parse_tcc_prompt_window() {
+    python3 -c '
+import sys
+
+pt_w, pt_h = 1920.0, 1080.0
+owners = {
+    "UserNotificationCenter": 0,
+    "CoreServicesUIAgent": 1,
+    "SecurityAgent": 2,
+    "tccd": 3,
+}
+candidates = []
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    if line.startswith("SCREEN "):
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                sw, sh = float(parts[1]), float(parts[2])
+                if sw > 0 and sh > 0:
+                    pt_w, pt_h = sw, sh
+            except ValueError:
+                pass
+        continue
+    if line.startswith("WIN "):
+        parts = line.split(None, 6)
+        if len(parts) < 7:
+            continue
+        try:
+            layer = int(parts[1])
+            x, y, w, h = map(float, parts[2:6])
+        except ValueError:
+            continue
+        owner = parts[6].strip()
+        if owner in owners and 180.0 <= w <= 700.0 and 80.0 <= h <= 600.0:
+            candidates.append((owners[owner], -layer, x, y, w, h, owner))
+
+if not candidates:
+    sys.exit(1)
+
+candidates.sort()
+_, _, x, y, w, h, owner = candidates[0]
+print(f"{pt_w:g} {pt_h:g} {x:g} {y:g} {w:g} {h:g} {owner}")
+'
+}
+
 # Locate the "Allow" button inside a macOS TCC alert window from a QMP P6 PPM
 # screendump and logical window bounds, returning "X Y mode" in vmin.py's
-# 1920x1080 coordinate space.
+# 1920x1080 coordinate space (matching vmin.py's 1919x1079 abs scaling).
 # Args: ppm_path screen_w screen_h win_x win_y win_w win_h
 find_tcc_allow_button() {
     python3 - "$1" "$2" "$3" "$4" "$5" "$6" "$7" <<'PY'
@@ -395,38 +446,61 @@ sy = ph / sh
 
 x0 = max(0, int(wx * sx))
 x1 = min(pw, int((wx + ww) * sx))
-# Scan only the lower 45% button band of the alert to ignore any blue top icon.
-y0 = max(0, int((wy + wh * 0.55) * sy))
+# Scan only the lower 38% button band of the alert to ignore any top icon.
+y0 = max(0, int((wy + wh * 0.62) * sy))
 y1 = min(ph, int((wy + wh) * sy))
 
-xs = []
-ys = []
+def to_vmin(cx_ppm, cy_ppm):
+    vx = int(round(cx_ppm * 1919.0 / max(1, pw - 1)))
+    vy = int(round(cy_ppm * 1079.0 / max(1, ph - 1)))
+    return vx, vy
+
+# 1. Accent-blue Allow button (macOS Sequoia/classic accent styling).
+bxs, bys = [], []
 for y in range(y0, y1):
     row_off = y * pw * 3
     for x in range(x0, x1):
         off = row_off + x * 3
-        r = pixels[off]
-        g = pixels[off + 1]
-        b = pixels[off + 2]
+        r, g, b = pixels[off], pixels[off + 1], pixels[off + 2]
         if b >= 150 and (b - r) >= 50 and (b - g) >= 15:
-            xs.append(x)
-            ys.append(y)
+            bxs.append(x)
+            bys.append(y)
 
-if len(xs) >= 100:
-    xs.sort()
-    ys.sort()
-    cx_ppm = xs[len(xs) // 2]
-    cy_ppm = ys[len(ys) // 2]
-    vx = int(round(cx_ppm * 1920.0 / pw))
-    vy = int(round(cy_ppm * 1080.0 / ph))
+if len(bxs) >= 100:
+    bxs.sort()
+    bys.sort()
+    vx, vy = to_vmin(bxs[len(bxs) // 2], bys[len(bys) // 2])
     print(f"{vx} {vy} blue")
-else:
-    # Fallback: macOS TCC binary alert places "Allow" on the bottom-right.
-    fx = wx + ww * 0.72
-    fy = wy + max(wh * 0.75, wh - 30.0)
-    vx = int(round(fx * 1920.0 / sw))
-    vy = int(round(fy * 1080.0 / sh))
-    print(f"{vx} {vy} fallback")
+    raise SystemExit(0)
+
+# 2. macOS 27 Liquid Glass right-hand Allow pill (light-gray pill on white card
+#    in right half of the lower 28% button row).
+gx0 = max(0, int((wx + ww * 0.50) * sx))
+gx1 = min(pw, int((wx + ww * 0.96) * sx))
+gy0 = max(0, int((wy + wh * 0.72) * sy))
+gy1 = min(ph, int((wy + wh * 0.97) * sy))
+gxs, gys = [], []
+for y in range(gy0, gy1):
+    row_off = y * pw * 3
+    for x in range(gx0, gx1):
+        off = row_off + x * 3
+        r, g, b = pixels[off], pixels[off + 1], pixels[off + 2]
+        if 175 <= r <= 225 and 175 <= g <= 225 and 175 <= b <= 225 and (max(r, g, b) - min(r, g, b)) <= 14:
+            gxs.append(x)
+            gys.append(y)
+
+if len(gxs) >= 200:
+    gxs.sort()
+    gys.sort()
+    vx, vy = to_vmin(gxs[len(gxs) // 2], gys[len(gys) // 2])
+    print(f"{vx} {vy} glass")
+    raise SystemExit(0)
+
+# 3. Geometric fallback: macOS TCC binary alert places "Allow" on the bottom-right.
+fx = wx + ww * 0.72
+fy = wy + max(wh * 0.80, wh - 30.0)
+vx, vy = to_vmin(fx * sx, fy * sy)
+print(f"{vx} {vy} fallback")
 PY
 }
 
@@ -613,40 +687,64 @@ PY
         echo "  [FAIL] TrackBVFSProbe.app emitters"; fail=$((fail + 1))
     fi
 
-    # 10. find_tcc_allow_button (accent-blue detection at 1x/2x + graphite fallback)
+    # 10. parse_tcc_prompt_window + find_tcc_allow_button (blue 2x, macOS 27 Liquid Glass 1888x1056, fallback)
+    local parsed_win
+    parsed_win=$(parse_tcc_prompt_window <<'EOF'
+SCREEN 1888 1056 1888 1056
+WIN 25 0.0 0.0 1888.0 25.0 Window Server
+WIN 0 120.0 190.0 1000.0 840.0 Gemini
+WIN 8 814.0 193.0 260.0 262.0 UserNotificationCenter
+EOF
+    )
+    if [ "$parsed_win" = "1888 1056 814 193 260 262 UserNotificationCenter" ] \
+        && ! printf 'SCREEN 1888 1056 1888 1056\nWIN 0 0 0 1888 1056 Finder\n' | parse_tcc_prompt_window >/dev/null 2>&1; then
+        echo "  [PASS] parse_tcc_prompt_window ($parsed_win)"; pass=$((pass + 1))
+    else
+        echo "  [FAIL] parse_tcc_prompt_window got: $parsed_win"; fail=$((fail + 1))
+    fi
+
     python3 - "$tmp" <<'PY'
 import pathlib, sys
 d = pathlib.Path(sys.argv[1])
-def make_alert_ppm(path, pw, ph, blue_rect=None):
-    buf = bytearray([235, 235, 235] * (pw * ph))
-    if blue_rect:
-        x0, y0, x1, y1 = blue_rect
+def make_alert_ppm(path, pw, ph, rects=()):
+    buf = bytearray([248, 248, 248] * (pw * ph))
+    for x0, y0, x1, y1, rgb in rects:
         for y in range(y0, y1):
             for x in range(x0, x1):
                 o = (y * pw + x) * 3
-                buf[o:o+3] = bytes((10, 125, 255))
+                buf[o:o+3] = bytes(rgb)
     path.write_bytes(f"P6\n{pw} {ph}\n255\n".encode() + bytes(buf))
-# 2x Retina (3840x2160) for logical 1920x1080, alert at (830, 420, 260, 220),
-# blue Allow pill at logical (965..1075, 585..615) -> PPM (1930..2150, 1170..1230)
-make_alert_ppm(d / "tcc-blue.ppm", 3840, 2160, (1930, 1170, 2150, 1230))
-make_alert_ppm(d / "tcc-gray.ppm", 1920, 1080, None)
+# 2x Retina (3840x2160) for logical 1920x1080, blue Allow pill at logical (965..1075, 585..615)
+make_alert_ppm(d / "tcc-blue.ppm", 3840, 2160, [(1930, 1170, 2150, 1230, (10, 125, 255))])
+# macOS 27 Liquid Glass (1888x1056) twin light-gray pills matching platform-trackb-11 tcc-timeout.ppm:
+# card (814, 193, 260, 262), Don't Allow (830..938, 413..437), Allow (948..1057, 413..437)
+make_alert_ppm(d / "tcc-glass.ppm", 1888, 1056, [
+    (830, 413, 938, 437, (206, 206, 206)),
+    (948, 413, 1057, 437, (206, 206, 206)),
+])
+make_alert_ppm(d / "tcc-blank.ppm", 1888, 1056, [])
 PY
-    local btn_blue btn_gray
+    local btn_blue btn_glass btn_fb
     btn_blue=$(find_tcc_allow_button "$tmp/tcc-blue.ppm" 1920 1080 830 420 260 220)
-    btn_gray=$(find_tcc_allow_button "$tmp/tcc-gray.ppm" 1920 1080 830 420 260 220)
-    if python3 - "$btn_blue" "$btn_gray" <<'PY'
+    btn_glass=$(find_tcc_allow_button "$tmp/tcc-glass.ppm" 1888 1056 814 193 260 262)
+    btn_fb=$(find_tcc_allow_button "$tmp/tcc-blank.ppm" 1888 1056 814 193 260 262)
+    if python3 - "$btn_blue" "$btn_glass" "$btn_fb" <<'PY'
 import sys
 bx, by, bm = sys.argv[1].split()
 gx, gy, gm = sys.argv[2].split()
+fx, fy, fm = sys.argv[3].split()
 assert bm == "blue", sys.argv[1]
 assert abs(int(bx) - 1020) <= 2 and abs(int(by) - 600) <= 2, sys.argv[1]
-assert gm == "fallback", sys.argv[2]
-assert 1000 <= int(gx) <= 1040 and 595 <= int(gy) <= 625, sys.argv[2]
+assert gm == "glass", sys.argv[2]
+# (1002, 425) on 1888x1056 -> (1019, 435) in 1920x1080 vmin.py coordinates
+assert abs(int(gx) - 1019) <= 2 and abs(int(gy) - 435) <= 2, sys.argv[2]
+assert fm == "fallback", sys.argv[3]
+assert abs(int(fx) - 1018) <= 4 and abs(int(fy) - 435) <= 4, sys.argv[3]
 PY
     then
-        echo "  [PASS] find_tcc_allow_button (blue=$btn_blue, gray=$btn_gray)"; pass=$((pass + 1))
+        echo "  [PASS] find_tcc_allow_button (blue=$btn_blue, glass=$btn_glass, fb=$btn_fb)"; pass=$((pass + 1))
     else
-        echo "  [FAIL] find_tcc_allow_button (blue=$btn_blue, gray=$btn_gray)"; fail=$((fail + 1))
+        echo "  [FAIL] find_tcc_allow_button (blue=$btn_blue, glass=$btn_glass, fb=$btn_fb)"; fail=$((fail + 1))
     fi
 
     # 11. Build arm64 Mach-O vfsprobe + run host-compiled vfsprobe end-to-end
@@ -669,13 +767,14 @@ PY
         emit_guest_vfs_probe_cfg "$tmp/mnt" "guest-selftest-payload" "$xkey_test" "$XATTR_VAL" \
             "$tmp/vfs.out" "$tmp/vfs.rc" > "$tmp/vfs.cfg"
         if "$tmp/vfsprobe-host" --nop >/dev/null \
+            && "$tmp/vfsprobe-host" --windows | grep -q '^SCREEN ' \
             && "$tmp/vfsprobe-host" "$tmp/vfs.cfg" \
             && [ "$(cat "$tmp/vfs.rc")" = "0" ] \
             && grep -q "^PROBE_STARTED " "$tmp/vfs.out" \
             && grep -q "^GUEST_READ_SHA=${want_sha}$" "$tmp/vfs.out" \
             && [ "$(cat "$tmp/mnt/guest-to-host.txt")" = "guest-selftest-payload" ] \
             && { [ -z "$xkey_test" ] || grep -q "^GUEST_XATTR=${XATTR_VAL}$" "$tmp/vfs.out"; }; then
-            echo "  [PASS] vfsprobe host end-to-end (sha256, read/write, xattr, atomic rc)"; pass=$((pass + 1))
+            echo "  [PASS] vfsprobe host end-to-end (--nop, --windows, sha256, read/write, xattr, atomic rc)"; pass=$((pass + 1))
         else
             echo "  [FAIL] vfsprobe host end-to-end"; cat "$tmp/vfs.out" 2>/dev/null || true; fail=$((fail + 1))
         fi
@@ -1074,16 +1173,13 @@ GUEST_INSTALL
         GUEST_HOME=${guest_env#* }
         GUEST_APP="$GUEST_HOME/.corona/TrackBVFSProbe.app"
 
-        # 2. Mount virtiofs share and launch TrackBVFSProbe.app in Aqua (gui/<uid>)
+        # 2. Mount virtiofs share and launch TrackBVFSProbe.app directly in Aqua (gui/<uid>)
         if [ "$vfs_ok" = 1 ] && [ -n "$GUEST_UID" ] && [ -n "$GUEST_HOME" ]; then
-            open_plist_b64=$(emit_guest_vfs_probe_plist "$PROBE_LABEL" "$GUEST_LAUNCH_LOG" \
-                "/usr/bin/open" "-n" "-a" "$GUEST_APP" \
-                | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
             direct_plist_b64=$(emit_guest_vfs_probe_plist "$PROBE_LABEL" "$GUEST_LAUNCH_LOG" \
                 "$GUEST_APP/Contents/MacOS/TrackBVFSProbe" "$GUEST_CFG" \
                 | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
 
-            mount_launch_out=$(gssh /bin/sh -s -- "$SHARE_TAG" "$GUEST_MNT" "$PROBE_LABEL" "$GUEST_UID" "$probe_cfg_b64" "$open_plist_b64" <<'GUEST_MOUNT_LAUNCH' 2>&1
+            mount_launch_out=$(gssh /bin/sh -s -- "$SHARE_TAG" "$GUEST_MNT" "$PROBE_LABEL" "$GUEST_UID" "$probe_cfg_b64" "$direct_plist_b64" <<'GUEST_MOUNT_LAUNCH' 2>&1
 set +e
 SHARE_TAG="$1"
 MNT="$2"
@@ -1121,7 +1217,7 @@ printf '%s' "$CFG_B64" | /usr/bin/base64 -D > /tmp/trackb-vfs-probe.cfg
 printf '%s' "$PLIST_B64" | /usr/bin/base64 -D > /tmp/com.corona.trackb-vfs-probe.plist
 /bin/chmod 644 /tmp/com.corona.trackb-vfs-probe.plist
 
-echo "--- bootstrapping Aqua LaunchAgent $DOMAIN/$LABEL (open -n -a TrackBVFSProbe.app) ---"
+echo "--- bootstrapping Aqua LaunchAgent $DOMAIN/$LABEL (TrackBVFSProbe.app) ---"
 /bin/launchctl bootstrap "$DOMAIN" /tmp/com.corona.trackb-vfs-probe.plist 2>&1
 brc=$?
 if [ "$brc" -ne 0 ]; then
@@ -1133,13 +1229,12 @@ GUEST_MOUNT_LAUNCH
             ) || vfs_ok=0
             printf '%s\n' "$mount_launch_out" >> "$guest_vfs_log"
 
-            # 3. Host-bounded poll loop (max 25s): waits for atomic PROBE_RC,
-            #    handles one-time TCC Network Volumes dialog via QMP if shown,
-            #    and falls back to direct .app binary launch if open didn't start it.
+            # 3. Host-bounded poll loop (max 25s): waits for atomic PROBE_RC and
+            #    handles the one-time Network Volumes TCC dialog via QMP using
+            #    CoreGraphics window bounds from TrackBVFSProbe --windows.
             probe_done=0
             probe_rc=""
             tcc_clicks=0
-            fallback_tried=0
             if [ "$vfs_ok" = 1 ]; then
                 for step in $(seq 1 50); do
                     state=$(gssh 'if [ -f /tmp/trackb-vfs-probe.rc ]; then echo "DONE $(/bin/cat /tmp/trackb-vfs-probe.rc)"; elif [ -f /tmp/trackb-vfs-probe.out ]; then echo "RUNNING"; else echo "PENDING"; fi' 2>/dev/null | tail -n 1 || echo "PENDING")
@@ -1149,45 +1244,11 @@ GUEST_MOUNT_LAUNCH
                             probe_rc=${state#DONE }
                             break
                             ;;
-                        PENDING)
-                            if [ "$step" -ge 8 ] && [ "$fallback_tried" = 0 ]; then
-                                fallback_tried=1
-                                say "TrackBVFSProbe did not start via open -n -a after 4s; trying direct Aqua LaunchAgent"
-                                printf 'FALLBACK_DIRECT_LAUNCH=1\n' >> "$guest_vfs_log"
-                                gssh /bin/sh -s -- "$PROBE_LABEL" "$GUEST_UID" "$direct_plist_b64" <<'GUEST_FALLBACK' >> "$guest_vfs_log" 2>&1 || true
-LABEL="$1"; UID_NUM="$2"; PLIST_B64="$3"; DOMAIN="gui/$UID_NUM"
-[ -f /tmp/trackb-vfs-probe.launch.log ] && { echo "--- open launch log ---"; /bin/cat /tmp/trackb-vfs-probe.launch.log; }
-/bin/launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
-printf '%s' "$PLIST_B64" | /usr/bin/base64 -D > /tmp/com.corona.trackb-vfs-probe.plist
-/bin/chmod 644 /tmp/com.corona.trackb-vfs-probe.plist
-/bin/launchctl bootstrap "$DOMAIN" /tmp/com.corona.trackb-vfs-probe.plist 2>&1
-GUEST_FALLBACK
-                            fi
-                            ;;
                         RUNNING)
                             # Probe entered main() and is blocked on opendir()/open() -> check for TCC prompt
                             if [ "$step" -ge 3 ] && [ "$tcc_clicks" -lt 2 ]; then
-                                win_info=$(gssh /usr/bin/osascript -l JavaScript - <<'JXA_PROMPT' 2>/dev/null | tail -n 1 || true
-ObjC.import("CoreGraphics");
-ObjC.import("AppKit");
-var s = $.NSScreen.mainScreen;
-var sw = s ? s.frame.size.width : 1920;
-var sh = s ? s.frame.size.height : 1080;
-var list = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(1 | 16, 0)) || [];
-var owners = ["UserNotificationCenter", "CoreServicesUIAgent", "SecurityAgent", "tccd"];
-var found = "";
-for (var i = 0; i < list.length; i++) {
-    var w = list[i];
-    var owner = w.kCGWindowOwnerName || "";
-    var b = w.kCGWindowBounds || {};
-    if (owners.indexOf(owner) >= 0 && (b.Width || 0) >= 180 && (b.Height || 0) >= 80) {
-        found = [sw, sh, b.X, b.Y, b.Width, b.Height, owner].join(" ");
-        break;
-    }
-}
-found;
-JXA_PROMPT
-                                )
+                                win_list=$(gssh "\"$GUEST_APP/Contents/MacOS/TrackBVFSProbe\" --windows" 2>/dev/null || true)
+                                win_info=$(printf '%s\n' "$win_list" | parse_tcc_prompt_window 2>/dev/null || true)
                                 if [ -n "$win_info" ]; then
                                     tcc_clicks=$((tcc_clicks + 1))
                                     read -r sw sh wx wy ww wh owner <<< "$win_info"
@@ -1199,8 +1260,8 @@ JXA_PROMPT
                                         if [ -n "$btn" ]; then
                                             read -r cx cy mode <<< "$btn"
                                             say "detected macOS TCC prompt ($owner ${ww}x${wh}+${wx}+${wy} on ${sw}x${sh}); clicking Allow at ${cx},${cy} (${mode})"
-                                            printf 'TCC_PROMPT_CLICK=%d owner=%s bounds=%sx%s+%s+%s click=%s,%s mode=%s\n' \
-                                                "$tcc_clicks" "$owner" "$ww" "$wh" "$wx" "$wy" "$cx" "$cy" "$mode" >> "$guest_vfs_log"
+                                            printf 'TCC_PROMPT_CLICK=%d owner=%s bounds=%sx%s+%s+%s screen=%sx%s click=%s,%s mode=%s\n' \
+                                                "$tcc_clicks" "$owner" "$ww" "$wh" "$wx" "$wy" "$sw" "$sh" "$cx" "$cy" "$mode" >> "$guest_vfs_log"
                                             python3 -I "$VMIN_PY" "$QMP_SOCK" click "$cx" "$cy" >/dev/null 2>&1 || true
                                             sleep 1.5
                                             continue
@@ -1239,6 +1300,7 @@ fi
 
 /bin/launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
 /usr/bin/pkill -9 -f 'TrackBVFSProbe' >/dev/null 2>&1 || true
+/bin/sleep 0.5
 if /sbin/mount | /usr/bin/grep -q "$MNT"; then
     /sbin/umount "$MNT" >/dev/null 2>&1 || /sbin/umount -f "$MNT" >/dev/null 2>&1
     urc=$?
@@ -1252,37 +1314,35 @@ GUEST_COLLECT_CLEANUP
             if [ "$probe_done" != 1 ] || [ "${probe_rc:-1}" != "0" ]; then
                 printf 'PROBE_RC=%s\n' "${probe_rc:-timeout}" >> "$guest_vfs_log"
                 vfs_ok=0
-                # Failure-only unified log collection AFTER probe exit & unmount,
-                # strictly bounded to 12s via python3 subprocess timeout.
+                # Failure-only diagnostics AFTER probe exit & unmount: capture
+                # window list via vfsprobe --windows and run /usr/bin/log show
+                # under a pure POSIX /bin/sh 12s timeout (guest has no CLT python3).
                 if [ "$probe_done" != 1 ]; then
                     qmp_cmd "$QMP_SOCK" screendump "{\"filename\":\"$OUT/tcc-timeout.ppm\"}" >/dev/null 2>&1 || true
-                    win_dump=$(gssh /usr/bin/osascript -l JavaScript - <<'JXA_DUMP' 2>&1 || true
-ObjC.import("CoreGraphics");
-var list = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(1 | 16, 0)) || [];
-list.map(function(w) {
-    var b = w.kCGWindowBounds || {};
-    return (w.kCGWindowOwnerName || "?") + " layer=" + w.kCGWindowLayer + " " + b.Width + "x" + b.Height + "+" + b.X + "+" + b.Y;
-}).join("\n");
-JXA_DUMP
-                    )
+                    win_dump=$(gssh "\"$GUEST_APP/Contents/MacOS/TrackBVFSProbe\" --windows" 2>&1 || true)
                     printf -- '--- on-screen windows at timeout ---\n%s\n' "$win_dump" >> "$guest_vfs_log"
                 fi
-                fail_logs=$(gssh /usr/bin/python3 - <<'GUEST_FAIL_LOGS' 2>&1 || true
-import subprocess
-pred = 'subsystem == "com.apple.TCC" OR eventMessage CONTAINS[c] "virtiofs" OR eventMessage CONTAINS[c] "trackb-vfs" OR eventMessage CONTAINS[c] "TrackBVFSProbe"'
-print("--- bounded failure unified log (last 45s, timeout 12s) ---")
-try:
-    p = subprocess.run(
-        ["/usr/bin/log", "show", "--last", "45s", "--style", "compact", "--predicate", pred],
-        capture_output=True, text=True, timeout=12,
-    )
-    lines = (p.stdout + p.stderr).splitlines()
-    for ln in lines[-60:]:
-        print(ln)
-except subprocess.TimeoutExpired:
-    print("UNIFIED_LOG_TIMEOUT=12s")
-except Exception as exc:
-    print(f"UNIFIED_LOG_ERR={exc}")
+                fail_logs=$(gssh /bin/sh <<'GUEST_FAIL_LOGS' 2>&1 || true
+set +e
+TMP_LOG="/tmp/trackb-vfs-fail.log"
+/bin/rm -f "$TMP_LOG"
+echo "--- bounded failure unified log (last 45s, timeout 12s) ---"
+/usr/bin/log show --last 45s --style compact --predicate 'subsystem == "com.apple.TCC" OR eventMessage CONTAINS[c] "virtiofs" OR eventMessage CONTAINS[c] "trackb-vfs" OR eventMessage CONTAINS[c] "TrackBVFSProbe"' > "$TMP_LOG" 2>&1 &
+lpid=$!
+waited=0
+while /bin/kill -0 "$lpid" 2>/dev/null && [ "$waited" -lt 24 ]; do
+    /bin/sleep 0.5
+    waited=$((waited + 1))
+done
+if /bin/kill -0 "$lpid" 2>/dev/null; then
+    /bin/kill "$lpid" 2>/dev/null || true
+    /bin/sleep 0.5
+    /bin/kill -9 "$lpid" 2>/dev/null || true
+    echo "UNIFIED_LOG_TIMEOUT=12s"
+fi
+wait "$lpid" 2>/dev/null || true
+[ -f "$TMP_LOG" ] && /usr/bin/tail -n 60 "$TMP_LOG"
+/bin/rm -f "$TMP_LOG"
 GUEST_FAIL_LOGS
                 )
                 printf '%s\n' "$fail_logs" >> "$guest_vfs_log"
