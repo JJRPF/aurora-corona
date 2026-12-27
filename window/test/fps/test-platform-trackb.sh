@@ -286,127 +286,148 @@ restore_vm_toml() {
     mv -f "${vm_toml}.trackb-restore" "$vm_toml"
 }
 
-# Emit the POSIX /bin/sh guest probe script executed inside macOS launchd's
-# Aqua session (gui/<uid>) so mount_virtiofs, read, write, xattr, and umount
-# run outside sshd-keygen-wrapper's TCC boundary.
-emit_guest_vfs_probe_script() {
-    local share_tag=$1 guest_payload=$2 xattr_key=$3 xattr_val=$4
-    cat <<'PROBE_HEAD'
-#!/bin/sh
-set +e
-MNT=/tmp/trackb-vfs-mnt
-PROBE_RC=/tmp/trackb-vfs-probe.rc
-MOUNTED=0
-FINAL_RC=1
-PROBE_HEAD
-    printf "SHARE_TAG='%s'\n" "${share_tag//\'/\'\\\'\'}"
-    printf "GUEST_PAYLOAD='%s'\n" "${guest_payload//\'/\'\\\'\'}"
-    printf "XATTR_KEY='%s'\n" "${xattr_key//\'/\'\\\'\'}"
-    printf "XATTR_VAL='%s'\n" "${xattr_val//\'/\'\\\'\'}"
-    cat <<'PROBE_BODY'
-
-finish() {
-    if [ "$MOUNTED" = 1 ]; then
-        /sbin/umount "$MNT" >/dev/null 2>&1 || true
-    fi
-    printf '%s\n' "$FINAL_RC" > "${PROBE_RC}.tmp"
-    /bin/mv -f "${PROBE_RC}.tmp" "$PROBE_RC"
-}
-trap finish EXIT
-
-/bin/mkdir -p "$MNT"
-if /sbin/mount | /usr/bin/grep -q "$MNT"; then
-    /sbin/umount "$MNT" >/dev/null 2>&1 || true
-fi
-
-/sbin/mount_virtiofs "$SHARE_TAG" "$MNT"
-mrc=$?
-if [ "$mrc" -ne 0 ]; then
-    echo "MOUNT_VIRTIOFS_RC=$mrc"
-    /usr/bin/log show --last 2m --style compact --predicate 'subsystem == "com.apple.TCC" OR eventMessage CONTAINS[c] "virtiofs" OR eventMessage CONTAINS[c] "trackb-vfs"' 2>&1 | /usr/bin/tail -n 60 || true
-    FINAL_RC=$mrc
-    exit "$FINAL_RC"
-fi
-MOUNTED=1
-
-echo "--- guest virtiofs diagnostics (Aqua launchd) ---"
-/usr/bin/id
-/sbin/mount -v | /usr/bin/grep -i virtiofs || /sbin/mount | /usr/bin/grep -i virtiofs || true
-/usr/bin/stat "$MNT" || true
-/bin/ls -la "$MNT" || true
-/usr/bin/stat "$MNT/host-to-guest.txt" || true
-echo "--- end diagnostics ---"
-
-probe_fail=0
-GOT_SHA=$(/usr/bin/shasum -a 256 "$MNT/host-to-guest.txt" | /usr/bin/awk '{print $1}')
-echo "GUEST_READ_SHA=$GOT_SHA"
-if [ -z "$GOT_SHA" ]; then
-    probe_fail=1
-fi
-
-if printf '%s\n' "$GUEST_PAYLOAD" > "$MNT/guest-to-host.txt"; then
-    if /usr/bin/xattr -w "$XATTR_KEY" "$XATTR_VAL" "$MNT/guest-to-host.txt"; then
-        GOT_XATTR=$(/usr/bin/xattr -p "$XATTR_KEY" "$MNT/guest-to-host.txt")
-        echo "GUEST_XATTR=$GOT_XATTR"
-    else
-        probe_fail=1
-    fi
-else
-    probe_fail=1
-fi
-
-if [ "$probe_fail" -ne 0 ]; then
-    echo "--- guest failure diagnostics (before unmount) ---"
-    echo "xattr -l root and host-to-guest.txt:"
-    /usr/bin/xattr -l "$MNT" "$MNT/host-to-guest.txt" 2>&1 || true
-    echo "head probe:"
-    /usr/bin/head -c 32 "$MNT/host-to-guest.txt" 2>&1 || true
-    echo ""
-    echo "unified log (TCC / virtiofs / trackb-vfs, last 2m):"
-    /usr/bin/log show --last 2m --style compact --predicate 'subsystem == "com.apple.TCC" OR eventMessage CONTAINS[c] "virtiofs" OR eventMessage CONTAINS[c] "trackb-vfs"' 2>&1 | /usr/bin/tail -n 60 || true
-    echo "--- end failure diagnostics ---"
-fi
-
-/sbin/umount "$MNT"
-urc=$?
-if [ "$urc" -eq 0 ]; then
-    MOUNTED=0
-else
-    echo "UMOUNT_RC=$urc"
-    probe_fail=1
-fi
-
-FINAL_RC=$probe_fail
-exit "$FINAL_RC"
-PROBE_BODY
-}
-
-# Emit the one-shot LaunchAgent plist for macOS Aqua domain (gui/<uid>).
-emit_guest_vfs_probe_plist() {
-    local label=$1 script_path=$2 out_path=$3
+# Emit Contents/Info.plist for TrackBVFSProbe.app so macOS TCC evaluates a
+# signed user application bundle (type 0, CFBundleIdentifier) rather than an
+# Apple platform binary (/bin/sh or sshd-keygen-wrapper).
+emit_vfsprobe_app_info_plist() {
+    local bundle_id=${1:-com.corona.trackb-vfs-probe}
     cat <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key>
-  <string>${label}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/bin/sh</string>
-    <string>${script_path}</string>
-  </array>
-  <key>RunAtLoad</key>
+  <key>CFBundleIdentifier</key>
+  <string>${bundle_id}</string>
+  <key>CFBundleName</key>
+  <string>TrackBVFSProbe</string>
+  <key>CFBundleDisplayName</key>
+  <string>TrackBVFSProbe</string>
+  <key>CFBundleExecutable</key>
+  <string>TrackBVFSProbe</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>LSUIElement</key>
   <true/>
-  <key>LimitLoadToSessionType</key>
-  <string>Aqua</string>
-  <key>StandardOutPath</key>
-  <string>${out_path}</string>
-  <key>StandardErrorPath</key>
-  <string>${out_path}</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>Verify virtiofs shared folder access on macOS.</string>
 </dict>
 </plist>
 PLIST
+}
+
+# Emit key=value config consumed by TrackBVFSProbe.app (zero /usr/bin/log show
+# or slow diagnostic commands run inside the timed guest probe).
+emit_guest_vfs_probe_cfg() {
+    local mnt=$1 guest_payload=$2 xattr_key=$3 xattr_val=$4 out_path=$5 rc_path=$6
+    printf 'MNT=%s\nGUEST_PAYLOAD=%s\nXATTR_KEY=%s\nXATTR_VAL=%s\nOUT=%s\nRC=%s\n' \
+        "$mnt" "$guest_payload" "$xattr_key" "$xattr_val" "$out_path" "$rc_path"
+}
+
+# Emit a one-shot LaunchAgent plist for macOS Aqua domain (gui/<uid>).
+# Args: label out_path prog [arg ...]
+emit_guest_vfs_probe_plist() {
+    local label=$1 out_path=$2
+    shift 2
+    python3 - "$label" "$out_path" "$@" <<'PY'
+import plistlib, sys
+label, out_path, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
+if not argv:
+    raise SystemExit("emit_guest_vfs_probe_plist requires ProgramArguments")
+doc = {
+    "Label": label,
+    "ProgramArguments": argv,
+    "RunAtLoad": True,
+    "LimitLoadToSessionType": "Aqua",
+    "StandardOutPath": out_path,
+    "StandardErrorPath": out_path,
+}
+sys.stdout.buffer.write(plistlib.dumps(doc))
+PY
+}
+
+# Locate the "Allow" button inside a macOS TCC alert window from a QMP P6 PPM
+# screendump and logical window bounds, returning "X Y mode" in vmin.py's
+# 1920x1080 coordinate space.
+# Args: ppm_path screen_w screen_h win_x win_y win_w win_h
+find_tcc_allow_button() {
+    python3 - "$1" "$2" "$3" "$4" "$5" "$6" "$7" <<'PY'
+import sys
+
+ppm_path = sys.argv[1]
+sw, sh = float(sys.argv[2]), float(sys.argv[3])
+wx, wy, ww, wh = map(float, sys.argv[4:8])
+
+def read_ppm(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    if not data.startswith(b"P6"):
+        raise ValueError(f"{path} is not binary P6 PPM")
+    i = 2
+    tokens = []
+    n = len(data)
+    while len(tokens) < 3 and i < n:
+        while i < n and data[i] in b" \t\r\n":
+            i += 1
+        if i < n and data[i] == ord("#"):
+            while i < n and data[i] != ord("\n"):
+                i += 1
+            continue
+        start = i
+        while i < n and data[i] not in b" \t\r\n#":
+            i += 1
+        tokens.append(int(data[start:i]))
+    while i < n and data[i] in b" \t\r\n":
+        i += 1
+    return tokens[0], tokens[1], memoryview(data)[i:]
+
+pw, ph, pixels = read_ppm(ppm_path)
+if sw <= 0 or sh <= 0 or pw <= 0 or ph <= 0:
+    raise SystemExit("invalid screen or ppm dimensions")
+
+sx = pw / sw
+sy = ph / sh
+
+x0 = max(0, int(wx * sx))
+x1 = min(pw, int((wx + ww) * sx))
+# Scan only the lower 45% button band of the alert to ignore any blue top icon.
+y0 = max(0, int((wy + wh * 0.55) * sy))
+y1 = min(ph, int((wy + wh) * sy))
+
+xs = []
+ys = []
+for y in range(y0, y1):
+    row_off = y * pw * 3
+    for x in range(x0, x1):
+        off = row_off + x * 3
+        r = pixels[off]
+        g = pixels[off + 1]
+        b = pixels[off + 2]
+        if b >= 150 and (b - r) >= 50 and (b - g) >= 15:
+            xs.append(x)
+            ys.append(y)
+
+if len(xs) >= 100:
+    xs.sort()
+    ys.sort()
+    cx_ppm = xs[len(xs) // 2]
+    cy_ppm = ys[len(ys) // 2]
+    vx = int(round(cx_ppm * 1920.0 / pw))
+    vy = int(round(cy_ppm * 1080.0 / ph))
+    print(f"{vx} {vy} blue")
+else:
+    # Fallback: macOS TCC binary alert places "Allow" on the bottom-right.
+    fx = wx + ww * 0.72
+    fy = wy + max(wh * 0.75, wh - 30.0)
+    vx = int(round(fx * 1920.0 / sw))
+    vy = int(round(fy * 1080.0 / sh))
+    print(f"{vx} {vy} fallback")
+PY
 }
 
 # ---------------------------------------------------------------------------
@@ -550,27 +571,116 @@ PY
         echo "  [FAIL] find_virtiofsd"; fail=$((fail + 1))
     fi
 
-    # 9. Aqua LaunchAgent probe script & plist emitters
-    emit_guest_vfs_probe_script "$SHARE_TAG" "payload-1" "$XATTR_KEY" "$XATTR_VAL" > "$tmp/probe.sh"
-    emit_guest_vfs_probe_plist "com.corona.trackb-vfs-probe" "/tmp/trackb-vfs-probe.sh" "/tmp/trackb-vfs-probe.out" > "$tmp/probe.plist"
-    if sh -n "$tmp/probe.sh" \
-        && grep -q '/usr/bin/log show' "$tmp/probe.sh" \
-        && ! grep -Eq '(^|[[:space:]])log show' "$tmp/probe.sh" \
-        && python3 - "$tmp/probe.plist" <<'PY'
+    # 9. TrackBVFSProbe.app plist, config, and LaunchAgent emitters (no log show inside probe)
+    emit_vfsprobe_app_info_plist "com.corona.trackb-vfs-probe" > "$tmp/Info.plist"
+    emit_guest_vfs_probe_cfg "/tmp/trackb-vfs-mnt" "payload-1" "$XATTR_KEY" "$XATTR_VAL" \
+        "/tmp/trackb-vfs-probe.out" "/tmp/trackb-vfs-probe.rc" > "$tmp/probe.cfg"
+    emit_guest_vfs_probe_plist "com.corona.trackb-vfs-probe" "/tmp/trackb-vfs-probe.launch.log" \
+        "/usr/bin/open" "-n" "-a" "/Users/testtesttest/.corona/TrackBVFSProbe.app" > "$tmp/probe-open.plist"
+    emit_guest_vfs_probe_plist "com.corona.trackb-vfs-probe" "/tmp/trackb-vfs-probe.launch.log" \
+        "/Users/testtesttest/.corona/TrackBVFSProbe.app/Contents/MacOS/TrackBVFSProbe" \
+        "/tmp/trackb-vfs-probe.cfg" > "$tmp/probe-direct.plist"
+    if ! grep -q 'log show' "$tmp/probe.cfg" "$tmp/probe-open.plist" "$tmp/probe-direct.plist" \
+        && python3 - "$tmp/Info.plist" "$tmp/probe-open.plist" "$tmp/probe-direct.plist" <<'PY'
 import plistlib, sys
 with open(sys.argv[1], "rb") as f:
-    d = plistlib.load(f)
-assert d["Label"] == "com.corona.trackb-vfs-probe"
-assert d["RunAtLoad"] is True
-assert d["LimitLoadToSessionType"] == "Aqua"
-assert d["ProgramArguments"] == ["/bin/sh", "/tmp/trackb-vfs-probe.sh"]
-assert d["StandardOutPath"] == "/tmp/trackb-vfs-probe.out"
-assert d["StandardErrorPath"] == "/tmp/trackb-vfs-probe.out"
+    info = plistlib.load(f)
+assert info["CFBundleIdentifier"] == "com.corona.trackb-vfs-probe"
+assert info["CFBundleExecutable"] == "TrackBVFSProbe"
+assert info["CFBundlePackageType"] == "APPL"
+assert info["LSUIElement"] is True
+assert "virtiofs" in info["NSNetworkVolumesUsageDescription"]
+
+with open(sys.argv[2], "rb") as f:
+    po = plistlib.load(f)
+assert po["Label"] == "com.corona.trackb-vfs-probe"
+assert po["RunAtLoad"] is True
+assert po["LimitLoadToSessionType"] == "Aqua"
+assert po["ProgramArguments"] == [
+    "/usr/bin/open", "-n", "-a", "/Users/testtesttest/.corona/TrackBVFSProbe.app"
+]
+
+with open(sys.argv[3], "rb") as f:
+    pd = plistlib.load(f)
+assert pd["ProgramArguments"] == [
+    "/Users/testtesttest/.corona/TrackBVFSProbe.app/Contents/MacOS/TrackBVFSProbe",
+    "/tmp/trackb-vfs-probe.cfg",
+]
 PY
     then
-        echo "  [PASS] Aqua LaunchAgent probe script & plist emitters"; pass=$((pass + 1))
+        echo "  [PASS] TrackBVFSProbe.app Info.plist, cfg, and Aqua LaunchAgent emitters"; pass=$((pass + 1))
     else
-        echo "  [FAIL] Aqua LaunchAgent probe script & plist emitters"; fail=$((fail + 1))
+        echo "  [FAIL] TrackBVFSProbe.app emitters"; fail=$((fail + 1))
+    fi
+
+    # 10. find_tcc_allow_button (accent-blue detection at 1x/2x + graphite fallback)
+    python3 - "$tmp" <<'PY'
+import pathlib, sys
+d = pathlib.Path(sys.argv[1])
+def make_alert_ppm(path, pw, ph, blue_rect=None):
+    buf = bytearray([235, 235, 235] * (pw * ph))
+    if blue_rect:
+        x0, y0, x1, y1 = blue_rect
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                o = (y * pw + x) * 3
+                buf[o:o+3] = bytes((10, 125, 255))
+    path.write_bytes(f"P6\n{pw} {ph}\n255\n".encode() + bytes(buf))
+# 2x Retina (3840x2160) for logical 1920x1080, alert at (830, 420, 260, 220),
+# blue Allow pill at logical (965..1075, 585..615) -> PPM (1930..2150, 1170..1230)
+make_alert_ppm(d / "tcc-blue.ppm", 3840, 2160, (1930, 1170, 2150, 1230))
+make_alert_ppm(d / "tcc-gray.ppm", 1920, 1080, None)
+PY
+    local btn_blue btn_gray
+    btn_blue=$(find_tcc_allow_button "$tmp/tcc-blue.ppm" 1920 1080 830 420 260 220)
+    btn_gray=$(find_tcc_allow_button "$tmp/tcc-gray.ppm" 1920 1080 830 420 260 220)
+    if python3 - "$btn_blue" "$btn_gray" <<'PY'
+import sys
+bx, by, bm = sys.argv[1].split()
+gx, gy, gm = sys.argv[2].split()
+assert bm == "blue", sys.argv[1]
+assert abs(int(bx) - 1020) <= 2 and abs(int(by) - 600) <= 2, sys.argv[1]
+assert gm == "fallback", sys.argv[2]
+assert 1000 <= int(gx) <= 1040 and 595 <= int(gy) <= 625, sys.argv[2]
+PY
+    then
+        echo "  [PASS] find_tcc_allow_button (blue=$btn_blue, gray=$btn_gray)"; pass=$((pass + 1))
+    else
+        echo "  [FAIL] find_tcc_allow_button (blue=$btn_blue, gray=$btn_gray)"; fail=$((fail + 1))
+    fi
+
+    # 11. Build arm64 Mach-O vfsprobe + run host-compiled vfsprobe end-to-end
+    if "$ROOT/window/agent/build.sh" vfsprobe >/dev/null 2>&1 \
+        && llvm-otool -l "$ROOT/window/agent/out/vfsprobe" 2>/dev/null | grep -q LC_CODE_SIGNATURE; then
+        echo "  [PASS] build.sh vfsprobe produces signed arm64 Mach-O"; pass=$((pass + 1))
+    else
+        echo "  [FAIL] build.sh vfsprobe"; fail=$((fail + 1))
+    fi
+
+    if clang -DHOST_SELFTEST -O2 -Wall -Werror "$ROOT/window/agent/vfsprobe.c" -o "$tmp/vfsprobe-host" 2>/dev/null; then
+        mkdir -p "$tmp/mnt"
+        printf 'host-selftest-payload\n' > "$tmp/mnt/host-to-guest.txt"
+        local want_sha
+        want_sha=$(sha256sum "$tmp/mnt/host-to-guest.txt" | awk '{print $1}')
+        local xkey_test=""
+        if python3 -c "import os,sys; os.setxattr(sys.argv[1], 'user.virtiofs.$XATTR_KEY', b'$XATTR_VAL')" "$tmp/mnt/host-to-guest.txt" 2>/dev/null; then
+            xkey_test="$XATTR_KEY"
+        fi
+        emit_guest_vfs_probe_cfg "$tmp/mnt" "guest-selftest-payload" "$xkey_test" "$XATTR_VAL" \
+            "$tmp/vfs.out" "$tmp/vfs.rc" > "$tmp/vfs.cfg"
+        if "$tmp/vfsprobe-host" --nop >/dev/null \
+            && "$tmp/vfsprobe-host" "$tmp/vfs.cfg" \
+            && [ "$(cat "$tmp/vfs.rc")" = "0" ] \
+            && grep -q "^PROBE_STARTED " "$tmp/vfs.out" \
+            && grep -q "^GUEST_READ_SHA=${want_sha}$" "$tmp/vfs.out" \
+            && [ "$(cat "$tmp/mnt/guest-to-host.txt")" = "guest-selftest-payload" ] \
+            && { [ -z "$xkey_test" ] || grep -q "^GUEST_XATTR=${XATTR_VAL}$" "$tmp/vfs.out"; }; then
+            echo "  [PASS] vfsprobe host end-to-end (sha256, read/write, xattr, atomic rc)"; pass=$((pass + 1))
+        else
+            echo "  [FAIL] vfsprobe host end-to-end"; cat "$tmp/vfs.out" 2>/dev/null || true; fail=$((fail + 1))
+        fi
+    else
+        echo "  [FAIL] host clang compile of vfsprobe.c"; fail=$((fail + 1))
     fi
 
     echo "== self-test result: $pass passed, $fail failed =="
@@ -635,6 +745,14 @@ if [ "$DRY_RUN" = 1 ]; then
     else
         echo "  virtiofsd: MISSING (install with: sudo pacman -S virtiofsd, or pass --skip-virtiofs)"
     fi
+    if [ "$SKIP_VIRTIOFS" = 0 ]; then
+        if [ -f "$ROOT/window/agent/vfsprobe.c" ] && [ -x "$ROOT/window/agent/build.sh" ] \
+            && command -v clang >/dev/null 2>&1 && command -v ld64.lld >/dev/null 2>&1; then
+            echo "  vfsprobe:  window/agent/vfsprobe.c + build.sh (clang + ld64.lld) OK"
+        else
+            die "vfsprobe build prerequisites missing (need window/agent/vfsprobe.c, build.sh, clang, ld64.lld)"
+        fi
+    fi
     echo "  devices:   vhost-user-fs-pci, virtio-balloon-pci, reims-graphics-pci (x-balloon-safe, x-ascending-capabilities) OK"
     echo "  cli:       pause, resume, set --add-share/--remove-share/--balloon/--memory-high/--memory-max OK"
     echo "DRY-RUN OK"
@@ -644,8 +762,12 @@ fi
 # ---------------------------------------------------------------------------
 # Live VM preflight checks
 # ---------------------------------------------------------------------------
-if [ "$SKIP_VIRTIOFS" = 0 ] && [ -z "$VIRTIOFSD_BIN" ]; then
-    die "virtiofsd not found (install with: sudo pacman -S virtiofsd, set REIMS_VIRTIOFSD, or pass --skip-virtiofs)"
+if [ "$SKIP_VIRTIOFS" = 0 ]; then
+    [ -n "$VIRTIOFSD_BIN" ] \
+        || die "virtiofsd not found (install with: sudo pacman -S virtiofsd, set REIMS_VIRTIOFSD, or pass --skip-virtiofs)"
+    for tool in clang ld64.lld; do
+        command -v "$tool" >/dev/null 2>&1 || die "missing host tool for vfsprobe: $tool"
+    done
 fi
 
 avail_mb=$(free -m | awk '/^Mem:/{print $7}')
@@ -862,76 +984,316 @@ if [ "$SKIP_VIRTIOFS" = 0 ]; then
         > "$OUT/virtiofs-ioreg.txt" 2>&1 || true
     say "guest virtiofs ioreg matches: $(wc -l < "$OUT/virtiofs-ioreg.txt")"
 
-    # Mount share and verify host->guest read, guest->host write + xattr, and unmount
-    # from a one-shot LaunchAgent in the logged-in Aqua session (gui/<uid>) so the
-    # operations run outside sshd-keygen-wrapper's macOS TCC removable-volume boundary.
+    # Mount share on guest and run read/write/xattr round-trip inside a signed
+    # Mach-O .app bundle (TrackBVFSProbe.app) in the logged-in Aqua session so
+    # macOS TCC evaluates a user app bundle (type 0) rather than an Apple
+    # platform binary (/bin/sh or sshd-keygen-wrapper). On first run, if macOS
+    # shows the one-time Network Volumes consent alert, click "Allow" via QMP.
+    VFSPROBE_BIN="$ROOT/window/agent/out/vfsprobe"
+    if [ ! -x "$VFSPROBE_BIN" ] || [ "$ROOT/window/agent/vfsprobe.c" -nt "$VFSPROBE_BIN" ]; then
+        say "building guest arm64 Mach-O helper window/agent/out/vfsprobe"
+        "$ROOT/window/agent/build.sh" vfsprobe || { say "FAIL (a): build.sh vfsprobe failed"; vfs_ok=0; }
+    fi
+
     GUEST_PAYLOAD="trackb-guest-to-host-$(date +%s)-sip-on"
     PROBE_LABEL="com.corona.trackb-vfs-probe"
-    probe_sh_b64=$(emit_guest_vfs_probe_script "$SHARE_TAG" "$GUEST_PAYLOAD" "$XATTR_KEY" "$XATTR_VAL" \
-        | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
-    probe_plist_b64=$(emit_guest_vfs_probe_plist "$PROBE_LABEL" "/tmp/trackb-vfs-probe.sh" "/tmp/trackb-vfs-probe.out" \
-        | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
+    PROBE_BUNDLE_ID="com.corona.trackb-vfs-probe"
+    GUEST_MNT="/tmp/trackb-vfs-mnt"
+    GUEST_CFG="/tmp/trackb-vfs-probe.cfg"
+    GUEST_OUT="/tmp/trackb-vfs-probe.out"
+    GUEST_RC="/tmp/trackb-vfs-probe.rc"
+    GUEST_LAUNCH_LOG="/tmp/trackb-vfs-probe.launch.log"
+    GUEST_PLIST="/tmp/com.corona.trackb-vfs-probe.plist"
 
-    guest_vfs_out=$(gssh /bin/sh -s -- "$PROBE_LABEL" "$probe_sh_b64" "$probe_plist_b64" <<'GUEST_LAUNCHER' 2>&1
+    guest_vfs_log="$OUT/virtiofs-guest.log"
+    : > "$guest_vfs_log"
+
+    if [ "$vfs_ok" = 1 ]; then
+        info_plist_raw=$(emit_vfsprobe_app_info_plist "$PROBE_BUNDLE_ID")
+        vfsprobe_md5=$( (cat "$VFSPROBE_BIN"; printf '%s' "$info_plist_raw") | md5sum | awk '{print $1}' )
+        info_plist_b64=$(printf '%s' "$info_plist_raw" \
+            | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
+        vfsprobe_b64=$(python3 -c 'import base64,sys; print(base64.b64encode(open(sys.argv[1],"rb").read()).decode())' "$VFSPROBE_BIN")
+        probe_cfg_b64=$(emit_guest_vfs_probe_cfg "$GUEST_MNT" "$GUEST_PAYLOAD" "$XATTR_KEY" "$XATTR_VAL" "$GUEST_OUT" "$GUEST_RC" \
+            | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
+
+        # 1. Install/verify TrackBVFSProbe.app in guest ~/.corona/ (preserves TCC grant when unchanged)
+        install_out=$(gssh /bin/sh -s -- "$vfsprobe_md5" "$PROBE_BUNDLE_ID" "$info_plist_b64" "$vfsprobe_b64" <<'GUEST_INSTALL' 2>&1
+set -eu
+WANT_MD5="$1"
+BUNDLE_ID="$2"
+INFO_B64="$3"
+BIN_B64="$4"
+APP="$HOME/.corona/TrackBVFSProbe.app"
+BIN="$APP/Contents/MacOS/TrackBVFSProbe"
+MD5_FILE="$HOME/.corona/vfsprobe.md5"
+
+/bin/mkdir -p "$HOME/.corona"
+HAVE_MD5=$(/bin/cat "$MD5_FILE" 2>/dev/null || true)
+if [ "$HAVE_MD5" = "$WANT_MD5" ] && [ -x "$BIN" ] && /usr/bin/codesign --verify --deep --strict "$APP" >/dev/null 2>&1; then
+    echo "APP_INSTALL=cached ($APP)"
+    exit 0
+fi
+
+TMP_APP="$HOME/.corona/.TrackBVFSProbe.app.new"
+/bin/rm -rf "$TMP_APP"
+/bin/mkdir -p "$TMP_APP/Contents/MacOS"
+printf '%s' "$INFO_B64" | /usr/bin/base64 -D > "$TMP_APP/Contents/Info.plist"
+printf '%s' "$BIN_B64" | /usr/bin/base64 -D > "$TMP_APP/Contents/MacOS/TrackBVFSProbe"
+/bin/chmod 755 "$TMP_APP/Contents/MacOS/TrackBVFSProbe"
+/usr/bin/xattr -dr com.apple.quarantine "$TMP_APP" >/dev/null 2>&1 || true
+
+SIGN_MODE="adhoc"
+KC="$HOME/Library/Keychains/corona-dev.keychain-db"
+if [ -f "$KC" ] && /usr/bin/security unlock-keychain -p corona corona-dev.keychain >/dev/null 2>&1; then
+    HASH=$(/usr/bin/security find-identity corona-dev.keychain 2>/dev/null | /usr/bin/awk '/corona-dev/{print $2; exit}')
+    if [ -n "$HASH" ]; then
+        /usr/bin/codesign --force --deep --sign "$HASH" --identifier "$BUNDLE_ID" --keychain "$KC" "$TMP_APP" 2>&1
+        SIGN_MODE="corona-dev"
+    fi
+fi
+if [ "$SIGN_MODE" = "adhoc" ]; then
+    /usr/bin/codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$TMP_APP" 2>&1
+fi
+/usr/bin/codesign --verify --deep --strict "$TMP_APP" 2>&1
+/bin/rm -rf "$APP"
+/bin/mv "$TMP_APP" "$APP"
+printf '%s\n' "$WANT_MD5" > "$MD5_FILE"
+
+# Prime syspolicy/amfid on the freshly signed binary before Aqua launch
+"$BIN" --nop >/dev/null 2>&1 || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" >/dev/null 2>&1 || true
+echo "APP_INSTALL=installed sign=$SIGN_MODE ($APP)"
+GUEST_INSTALL
+        ) || { vfs_ok=0; }
+        printf '%s\n' "$install_out" >> "$guest_vfs_log"
+
+        # Resolve guest home + uid for Aqua domain and app path
+        guest_env=$(gssh '/bin/echo "$(/usr/bin/id -u) $HOME"' 2>/dev/null | tail -n 1 || true)
+        GUEST_UID=${guest_env%% *}
+        GUEST_HOME=${guest_env#* }
+        GUEST_APP="$GUEST_HOME/.corona/TrackBVFSProbe.app"
+
+        # 2. Mount virtiofs share and launch TrackBVFSProbe.app in Aqua (gui/<uid>)
+        if [ "$vfs_ok" = 1 ] && [ -n "$GUEST_UID" ] && [ -n "$GUEST_HOME" ]; then
+            open_plist_b64=$(emit_guest_vfs_probe_plist "$PROBE_LABEL" "$GUEST_LAUNCH_LOG" \
+                "/usr/bin/open" "-n" "-a" "$GUEST_APP" \
+                | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
+            direct_plist_b64=$(emit_guest_vfs_probe_plist "$PROBE_LABEL" "$GUEST_LAUNCH_LOG" \
+                "$GUEST_APP/Contents/MacOS/TrackBVFSProbe" "$GUEST_CFG" \
+                | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')
+
+            mount_launch_out=$(gssh /bin/sh -s -- "$SHARE_TAG" "$GUEST_MNT" "$PROBE_LABEL" "$GUEST_UID" "$probe_cfg_b64" "$open_plist_b64" <<'GUEST_MOUNT_LAUNCH' 2>&1
 set +e
-LABEL="$1"
-PROBE_SH_B64="$2"
-PROBE_PLIST_B64="$3"
-UID_NUM=$(/usr/bin/id -u)
+SHARE_TAG="$1"
+MNT="$2"
+LABEL="$3"
+UID_NUM="$4"
+CFG_B64="$5"
+PLIST_B64="$6"
 DOMAIN="gui/$UID_NUM"
-PROBE_SH="/tmp/trackb-vfs-probe.sh"
-PROBE_PLIST="/tmp/com.corona.trackb-vfs-probe.plist"
-PROBE_OUT="/tmp/trackb-vfs-probe.out"
-PROBE_RC="/tmp/trackb-vfs-probe.rc"
-
-cleanup_probe() {
-    /bin/launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
-    /bin/rm -f "$PROBE_SH" "$PROBE_PLIST" "$PROBE_OUT" "$PROBE_RC" "${PROBE_RC}.tmp"
-}
-trap cleanup_probe EXIT
 
 /bin/launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
-/bin/rm -f "$PROBE_SH" "$PROBE_PLIST" "$PROBE_OUT" "$PROBE_RC" "${PROBE_RC}.tmp"
+/usr/bin/pkill -9 -f 'TrackBVFSProbe' >/dev/null 2>&1 || true
+/bin/rm -f /tmp/trackb-vfs-probe.cfg /tmp/trackb-vfs-probe.out /tmp/trackb-vfs-probe.rc /tmp/trackb-vfs-probe.rc.tmp /tmp/trackb-vfs-probe.launch.log /tmp/com.corona.trackb-vfs-probe.plist
 
-printf '%s' "$PROBE_SH_B64" | /usr/bin/base64 -D > "$PROBE_SH"
-/bin/chmod 755 "$PROBE_SH"
-printf '%s' "$PROBE_PLIST_B64" | /usr/bin/base64 -D > "$PROBE_PLIST"
-/bin/chmod 644 "$PROBE_PLIST"
+/bin/mkdir -p "$MNT"
+if /sbin/mount | /usr/bin/grep -q "$MNT"; then
+    /sbin/umount "$MNT" >/dev/null 2>&1 || /sbin/umount -f "$MNT" >/dev/null 2>&1 || true
+fi
 
-echo "--- bootstrapping Aqua LaunchAgent $DOMAIN/$LABEL ---"
-/bin/launchctl bootstrap "$DOMAIN" "$PROBE_PLIST" 2>&1
+/sbin/mount_virtiofs "$SHARE_TAG" "$MNT"
+mrc=$?
+if [ "$mrc" -ne 0 ]; then
+    echo "MOUNT_VIRTIOFS_RC=$mrc"
+    exit "$mrc"
+fi
+
+echo "--- guest virtiofs mount diagnostics ---"
+/usr/bin/id
+/sbin/mount -v | /usr/bin/grep -i virtiofs || /sbin/mount | /usr/bin/grep -i virtiofs || true
+/usr/bin/stat "$MNT" || true
+/usr/bin/stat "$MNT/host-to-guest.txt" || true
+echo "--- end mount diagnostics ---"
+
+printf '%s' "$CFG_B64" | /usr/bin/base64 -D > /tmp/trackb-vfs-probe.cfg
+/bin/chmod 644 /tmp/trackb-vfs-probe.cfg
+printf '%s' "$PLIST_B64" | /usr/bin/base64 -D > /tmp/com.corona.trackb-vfs-probe.plist
+/bin/chmod 644 /tmp/com.corona.trackb-vfs-probe.plist
+
+echo "--- bootstrapping Aqua LaunchAgent $DOMAIN/$LABEL (open -n -a TrackBVFSProbe.app) ---"
+/bin/launchctl bootstrap "$DOMAIN" /tmp/com.corona.trackb-vfs-probe.plist 2>&1
 brc=$?
 if [ "$brc" -ne 0 ]; then
     echo "LAUNCHCTL_BOOTSTRAP_RC=$brc"
-    /bin/launchctl print "$DOMAIN" 2>&1 | /usr/bin/head -n 30 || true
     exit "$brc"
 fi
+exit 0
+GUEST_MOUNT_LAUNCH
+            ) || vfs_ok=0
+            printf '%s\n' "$mount_launch_out" >> "$guest_vfs_log"
 
-waited=0
-while [ ! -f "$PROBE_RC" ] && [ "$waited" -lt 40 ]; do
-    /bin/sleep 0.5
-    waited=$((waited + 1))
-done
+            # 3. Host-bounded poll loop (max 25s): waits for atomic PROBE_RC,
+            #    handles one-time TCC Network Volumes dialog via QMP if shown,
+            #    and falls back to direct .app binary launch if open didn't start it.
+            probe_done=0
+            probe_rc=""
+            tcc_clicks=0
+            fallback_tried=0
+            if [ "$vfs_ok" = 1 ]; then
+                for step in $(seq 1 50); do
+                    state=$(gssh 'if [ -f /tmp/trackb-vfs-probe.rc ]; then echo "DONE $(/bin/cat /tmp/trackb-vfs-probe.rc)"; elif [ -f /tmp/trackb-vfs-probe.out ]; then echo "RUNNING"; else echo "PENDING"; fi' 2>/dev/null | tail -n 1 || echo "PENDING")
+                    case "$state" in
+                        DONE*)
+                            probe_done=1
+                            probe_rc=${state#DONE }
+                            break
+                            ;;
+                        PENDING)
+                            if [ "$step" -ge 8 ] && [ "$fallback_tried" = 0 ]; then
+                                fallback_tried=1
+                                say "TrackBVFSProbe did not start via open -n -a after 4s; trying direct Aqua LaunchAgent"
+                                printf 'FALLBACK_DIRECT_LAUNCH=1\n' >> "$guest_vfs_log"
+                                gssh /bin/sh -s -- "$PROBE_LABEL" "$GUEST_UID" "$direct_plist_b64" <<'GUEST_FALLBACK' >> "$guest_vfs_log" 2>&1 || true
+LABEL="$1"; UID_NUM="$2"; PLIST_B64="$3"; DOMAIN="gui/$UID_NUM"
+[ -f /tmp/trackb-vfs-probe.launch.log ] && { echo "--- open launch log ---"; /bin/cat /tmp/trackb-vfs-probe.launch.log; }
+/bin/launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+printf '%s' "$PLIST_B64" | /usr/bin/base64 -D > /tmp/com.corona.trackb-vfs-probe.plist
+/bin/chmod 644 /tmp/com.corona.trackb-vfs-probe.plist
+/bin/launchctl bootstrap "$DOMAIN" /tmp/com.corona.trackb-vfs-probe.plist 2>&1
+GUEST_FALLBACK
+                            fi
+                            ;;
+                        RUNNING)
+                            # Probe entered main() and is blocked on opendir()/open() -> check for TCC prompt
+                            if [ "$step" -ge 3 ] && [ "$tcc_clicks" -lt 2 ]; then
+                                win_info=$(gssh /usr/bin/osascript -l JavaScript - <<'JXA_PROMPT' 2>/dev/null | tail -n 1 || true
+ObjC.import("CoreGraphics");
+ObjC.import("AppKit");
+var s = $.NSScreen.mainScreen;
+var sw = s ? s.frame.size.width : 1920;
+var sh = s ? s.frame.size.height : 1080;
+var list = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(1 | 16, 0)) || [];
+var owners = ["UserNotificationCenter", "CoreServicesUIAgent", "SecurityAgent", "tccd"];
+var found = "";
+for (var i = 0; i < list.length; i++) {
+    var w = list[i];
+    var owner = w.kCGWindowOwnerName || "";
+    var b = w.kCGWindowBounds || {};
+    if (owners.indexOf(owner) >= 0 && (b.Width || 0) >= 180 && (b.Height || 0) >= 80) {
+        found = [sw, sh, b.X, b.Y, b.Width, b.Height, owner].join(" ");
+        break;
+    }
+}
+found;
+JXA_PROMPT
+                                )
+                                if [ -n "$win_info" ]; then
+                                    tcc_clicks=$((tcc_clicks + 1))
+                                    read -r sw sh wx wy ww wh owner <<< "$win_info"
+                                    tcc_ppm="$OUT/tcc-prompt-${tcc_clicks}.ppm"
+                                    qmp_cmd "$QMP_SOCK" screendump "{\"filename\":\"$tcc_ppm\"}" >/dev/null 2>&1 || true
+                                    sleep 0.3
+                                    if [ -s "$tcc_ppm" ]; then
+                                        btn=$(find_tcc_allow_button "$tcc_ppm" "$sw" "$sh" "$wx" "$wy" "$ww" "$wh" 2>/dev/null || true)
+                                        if [ -n "$btn" ]; then
+                                            read -r cx cy mode <<< "$btn"
+                                            say "detected macOS TCC prompt ($owner ${ww}x${wh}+${wx}+${wy} on ${sw}x${sh}); clicking Allow at ${cx},${cy} (${mode})"
+                                            printf 'TCC_PROMPT_CLICK=%d owner=%s bounds=%sx%s+%s+%s click=%s,%s mode=%s\n' \
+                                                "$tcc_clicks" "$owner" "$ww" "$wh" "$wx" "$wy" "$cx" "$cy" "$mode" >> "$guest_vfs_log"
+                                            python3 -I "$VMIN_PY" "$QMP_SOCK" click "$cx" "$cy" >/dev/null 2>&1 || true
+                                            sleep 1.5
+                                            continue
+                                        fi
+                                    fi
+                                fi
+                            fi
+                            ;;
+                    esac
+                    sleep 0.5
+                done
+            fi
 
-if [ -f "$PROBE_OUT" ]; then
-    /bin/cat "$PROBE_OUT"
+            # 4. Always collect probe output, stop probe, unmount share, and clean temp files
+            collect_out=$(gssh /bin/sh -s -- "$GUEST_MNT" "$PROBE_LABEL" "$GUEST_UID" "$probe_done" <<'GUEST_COLLECT_CLEANUP' 2>&1
+set +e
+MNT="$1"
+LABEL="$2"
+UID_NUM="$3"
+PROBE_DONE="$4"
+DOMAIN="gui/$UID_NUM"
+
+if [ -f /tmp/trackb-vfs-probe.out ]; then
+    /bin/cat /tmp/trackb-vfs-probe.out
 else
     echo "PROBE_OUT_MISSING=1"
 fi
-
-if [ ! -f "$PROBE_RC" ]; then
+if [ -f /tmp/trackb-vfs-probe.launch.log ] && [ -s /tmp/trackb-vfs-probe.launch.log ]; then
+    echo "--- Aqua LaunchAgent log ---"
+    /bin/cat /tmp/trackb-vfs-probe.launch.log
+fi
+if [ "$PROBE_DONE" != 1 ]; then
     echo "PROBE_TIMEOUT=1"
-    /bin/launchctl print "$DOMAIN/$LABEL" 2>&1 | /usr/bin/head -n 40 || true
-    /usr/bin/log show --last 2m --style compact --predicate 'subsystem == "com.apple.TCC" OR eventMessage CONTAINS[c] "virtiofs" OR eventMessage CONTAINS[c] "trackb-vfs"' 2>&1 | /usr/bin/tail -n 60 || true
-    exit 1
+    /bin/launchctl print "$DOMAIN/$LABEL" 2>&1 | /usr/bin/head -n 30 || true
 fi
 
-rc=$(/bin/cat "$PROBE_RC")
-echo "PROBE_RC=$rc"
-exit "${rc:-1}"
-GUEST_LAUNCHER
-    ) || vfs_ok=0
-    printf '%s\n' "$guest_vfs_out" | tee "$OUT/virtiofs-guest.log"
+/bin/launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+/usr/bin/pkill -9 -f 'TrackBVFSProbe' >/dev/null 2>&1 || true
+if /sbin/mount | /usr/bin/grep -q "$MNT"; then
+    /sbin/umount "$MNT" >/dev/null 2>&1 || /sbin/umount -f "$MNT" >/dev/null 2>&1
+    urc=$?
+    [ "$urc" -eq 0 ] || echo "UMOUNT_RC=$urc"
+fi
+/bin/rm -f /tmp/trackb-vfs-probe.cfg /tmp/trackb-vfs-probe.out /tmp/trackb-vfs-probe.rc /tmp/trackb-vfs-probe.rc.tmp /tmp/trackb-vfs-probe.launch.log /tmp/com.corona.trackb-vfs-probe.plist
+GUEST_COLLECT_CLEANUP
+            )
+            printf '%s\n' "$collect_out" >> "$guest_vfs_log"
+
+            if [ "$probe_done" != 1 ] || [ "${probe_rc:-1}" != "0" ]; then
+                printf 'PROBE_RC=%s\n' "${probe_rc:-timeout}" >> "$guest_vfs_log"
+                vfs_ok=0
+                # Failure-only unified log collection AFTER probe exit & unmount,
+                # strictly bounded to 12s via python3 subprocess timeout.
+                if [ "$probe_done" != 1 ]; then
+                    qmp_cmd "$QMP_SOCK" screendump "{\"filename\":\"$OUT/tcc-timeout.ppm\"}" >/dev/null 2>&1 || true
+                    win_dump=$(gssh /usr/bin/osascript -l JavaScript - <<'JXA_DUMP' 2>&1 || true
+ObjC.import("CoreGraphics");
+var list = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(1 | 16, 0)) || [];
+list.map(function(w) {
+    var b = w.kCGWindowBounds || {};
+    return (w.kCGWindowOwnerName || "?") + " layer=" + w.kCGWindowLayer + " " + b.Width + "x" + b.Height + "+" + b.X + "+" + b.Y;
+}).join("\n");
+JXA_DUMP
+                    )
+                    printf -- '--- on-screen windows at timeout ---\n%s\n' "$win_dump" >> "$guest_vfs_log"
+                fi
+                fail_logs=$(gssh /usr/bin/python3 - <<'GUEST_FAIL_LOGS' 2>&1 || true
+import subprocess
+pred = 'subsystem == "com.apple.TCC" OR eventMessage CONTAINS[c] "virtiofs" OR eventMessage CONTAINS[c] "trackb-vfs" OR eventMessage CONTAINS[c] "TrackBVFSProbe"'
+print("--- bounded failure unified log (last 45s, timeout 12s) ---")
+try:
+    p = subprocess.run(
+        ["/usr/bin/log", "show", "--last", "45s", "--style", "compact", "--predicate", pred],
+        capture_output=True, text=True, timeout=12,
+    )
+    lines = (p.stdout + p.stderr).splitlines()
+    for ln in lines[-60:]:
+        print(ln)
+except subprocess.TimeoutExpired:
+    print("UNIFIED_LOG_TIMEOUT=12s")
+except Exception as exc:
+    print(f"UNIFIED_LOG_ERR={exc}")
+GUEST_FAIL_LOGS
+                )
+                printf '%s\n' "$fail_logs" >> "$guest_vfs_log"
+            else
+                printf 'PROBE_RC=0\n' >> "$guest_vfs_log"
+            fi
+        fi
+    fi
+
+    guest_vfs_out=$(cat "$guest_vfs_log")
+    printf '%s\n' "$guest_vfs_out"
 
     # Extract virtiofsd debug log lines from qemu.log right after Check (a)
     if [ -f "$QEMU_LOG" ]; then
