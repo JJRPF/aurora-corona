@@ -686,6 +686,9 @@ bar = delta_any("rt-pass-barriers", "rt-in-pass-barriers")
 sc_unp = delta_any("rt-shadow-copy-multi-mip-unproven")
 p_hoist = delta_any("passes-hoisted")
 p_merge = delta_any("passes-merged")
+fills_cv = delta_any("rt-fills-cache-view")
+cursor_skip = delta_any("window-ring-cursor-skipped")
+shows_pres = (shows_avg / presents) if presents > 0.0 else 0.0
 oom = delta_any("rt-refused-vulkan")
 cb_fail = delta_prefix("command-buffers-failed-")
 
@@ -706,10 +709,10 @@ vk_err = len(err_lines)
 
 print(
     f"  [{arm}/{page}] fps={page_fps:.1f} gap(p90={gap_p90:.0f}ms worst={gap_worst:.0f}ms) "
-    f"pres={presents:.1f}/s shows={shows_avg:.1f}/s intv(p50={ip50:.1f}ms p99={ip99:.1f}ms) "
+    f"pres={presents:.1f}/s shows={shows_avg:.1f}/s ({shows_pres:.2f}x) intv(p50={ip50:.1f}ms p99={ip99:.1f}ms) "
     f"gpu(p50={gp50:.1f}ms p99={gp99:.1f}ms busy={busy}%) frc={forced_n} drp={drops_w}/{drops_a} | "
     f"rcp={rcp} loop={loop_rd} inp={inp_rd} int={int_n} bar={bar} sc_unp={sc_unp} | "
-    f"hoist={p_hoist} merge={p_merge} | oom={oom} cbfail={cb_fail} vkerr={vk_err}"
+    f"hoist={p_hoist} merge={p_merge} | cfill={fills_cv} cskip={cursor_skip} | oom={oom} cbfail={cb_fail} vkerr={vk_err}"
 )
 
 with open(tsv, "a") as out:
@@ -718,7 +721,8 @@ with open(tsv, "a") as out:
         f"{presents:.2f}\t{shows_avg:.2f}\t{ip50:.2f}\t{ip99:.2f}\t"
         f"{gp50:.2f}\t{gp99:.2f}\t{busy}\t{forced_n}\t{drops_w}/{drops_a}\t"
         f"{rcp}\t{loop_rd}\t{inp_rd}\t{int_n}\t{bar}\t{sc_unp}\t"
-        f"{p_hoist}\t{p_merge}\t{oom}\t{cb_fail}\t{vk_err}\n"
+        f"{p_hoist}\t{p_merge}\t{oom}\t{cb_fail}\t{vk_err}\t"
+        f"{shows_pres:.2f}\t{fills_cv}\t{cursor_skip}\n"
     )
 PY
 }
@@ -726,7 +730,7 @@ PY
 METRICS_TSV="$OUT/metrics.tsv"
 VISUAL_TSV="$OUT/visual.tsv"
 MODE_TSV="$OUT/modes.tsv"
-printf 'arm\tpage\tpage_fps\tgap_p90_ms\tgap_worst_ms\tpresents_fps\tshows_fps\tintv_p50_ms\tintv_p99_ms\tgpu_p50_ms\tgpu_p99_ms\tgpu_busy_pct\tforced\tdrops\trcp\tloop_rd\tinp_rd\tint\tbar\tsc_unp\tp_hoist\tp_merge\toom\tcb_fail\tvk_err\n' > "$METRICS_TSV"
+printf 'arm\tpage\tpage_fps\tgap_p90_ms\tgap_worst_ms\tpresents_fps\tshows_fps\tintv_p50_ms\tintv_p99_ms\tgpu_p50_ms\tgpu_p99_ms\tgpu_busy_pct\tforced\tdrops\trcp\tloop_rd\tinp_rd\tint\tbar\tsc_unp\tp_hoist\tp_merge\toom\tcb_fail\tvk_err\tshows_pres\tfills_cv\tcursor_skip\n' > "$METRICS_TSV"
 printf 'arm\tstatus\tdims\tscroll_mean\tscroll_var\tfull_mean\tfull_var\tdiff_pct\tscroll_shot\tfull_shot\n' > "$VISUAL_TSV"
 printf 'arm\ttier\tmaxpx\tqemu_tag\tpass_hoist\thalf_hold\topen_sec\tsck_starts\traw_frames\trt_nsws\ttile_geom\tarm_vk_err\tdisplay_line\n' > "$MODE_TSV"
 
@@ -1002,10 +1006,10 @@ lines.append("")
 lines.append("== Performance, Frame Gaps, Shadow Copies, Pass Hoist & Errors ==")
 hdr = (
     f"{'arm':<15} {'page':<6} | "
-    f"{'fps':>5} {'g_p90':>5} {'g_max':>5} {'pres/s':>6} {'shows':>6} {'i_p50':>5} {'i_p99':>6} "
+    f"{'fps':>5} {'g_p90':>5} {'g_max':>5} {'pres/s':>6} {'shows':>6} {'sh/pr':>5} {'i_p50':>5} {'i_p99':>6} "
     f"{'gpu50':>5} {'gpu99':>5} {'busy':>4} {'frc':>3} {'drp':>5} | "
     f"{'rcp':>5} {'loop':>5} {'inp':>5} {'int':>5} {'bar':>5} {'sc_u':>4} | "
-    f"{'hoist':>5} {'merge':>5} | {'oom':>3} {'cbf':>3} {'vke':>3}"
+    f"{'hoist':>5} {'merge':>5} | {'cfill':>5} {'cskip':>5} | {'oom':>3} {'cbf':>3} {'vke':>3}"
 )
 lines.append(hdr)
 lines.append("-" * len(hdr))
@@ -1013,20 +1017,21 @@ for r in mrows:
     lines.append(
         f"{r['arm']:<15} {r['page']:<6} | "
         f"{float(r['page_fps']):>5.1f} {float(r['gap_p90_ms']):>5.0f} {float(r['gap_worst_ms']):>5.0f} "
-        f"{float(r['presents_fps']):>6.1f} {float(r['shows_fps']):>6.1f} "
+        f"{float(r['presents_fps']):>6.1f} {float(r['shows_fps']):>6.1f} {float(r['shows_pres']):>4.2f}x "
         f"{float(r['intv_p50_ms']):>5.1f} {float(r['intv_p99_ms']):>6.1f} "
         f"{float(r['gpu_p50_ms']):>5.1f} {float(r['gpu_p99_ms']):>5.1f} "
         f"{int(r['gpu_busy_pct']):>3d}% {int(r['forced']):>3d} {r['drops']:>5} | "
         f"{int(r['rcp']):>5d} {int(r['loop_rd']):>5d} {int(r['inp_rd']):>5d} "
         f"{int(r['int']):>5d} {int(r['bar']):>5d} {int(r['sc_unp']):>4d} | "
         f"{int(r['p_hoist']):>5d} {int(r['p_merge']):>5d} | "
+        f"{int(r['fills_cv']):>5d} {int(r['cursor_skip']):>5d} | "
         f"{int(r['oom']):>3d} {int(r['cb_fail']):>3d} {int(r['vk_err']):>3d}"
     )
 
 lines.append("")
 lines.append("== Scroll Deltas vs Tier Baseline ==")
 by_key = {(r["arm"], r["page"]): r for r in mrows}
-dhdr = f"{'arm':<15} {'d_fps':>7} {'d_shows':>8} {'d_gmax':>7} {'d_ip99':>8} {'d_gpu50':>8} {'d_rcp':>7} {'hoist':>6} {'merge':>6} {'errs':>5}"
+dhdr = f"{'arm':<15} {'d_fps':>7} {'d_pres':>7} {'d_shows':>8} {'sh/pr':>6} {'cfill':>6} {'d_gmax':>7} {'d_ip99':>8} {'d_gpu50':>8} {'d_rcp':>7} {'hoist':>6} {'merge':>6} {'errs':>5}"
 lines.append(dhdr)
 lines.append("-" * len(dhdr))
 for tier in ("1440", "3k"):
@@ -1038,6 +1043,7 @@ for tier in ("1440", "3k"):
         if not cur:
             continue
         dfps = float(cur["page_fps"]) - float(base["page_fps"])
+        dpres = float(cur["presents_fps"]) - float(base["presents_fps"])
         dsh = float(cur["shows_fps"]) - float(base["shows_fps"])
         dgmax = float(cur["gap_worst_ms"]) - float(base["gap_worst_ms"])
         dip99 = float(cur["intv_p99_ms"]) - float(base["intv_p99_ms"])
@@ -1045,7 +1051,8 @@ for tier in ("1440", "3k"):
         drcp = int(cur["rcp"]) - int(base["rcp"])
         errs = int(cur["oom"]) + int(cur["cb_fail"]) + int(cur["vk_err"])
         lines.append(
-            f"{tier + '_' + variant:<15} {dfps:>+7.1f} {dsh:>+8.1f} {dgmax:>+7.0f} "
+            f"{tier + '_' + variant:<15} {dfps:>+7.1f} {dpres:>+7.1f} {dsh:>+8.1f} "
+            f"{float(cur['shows_pres']):>5.2f}x {int(cur['fills_cv']):>6d} {dgmax:>+7.0f} "
             f"{dip99:>+8.1f} {dgpu:>+8.1f} {drcp:>+7d} "
             f"{int(cur['p_hoist']):>6d} {int(cur['p_merge']):>6d} {errs:>5d}"
         )
