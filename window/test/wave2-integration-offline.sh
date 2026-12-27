@@ -32,8 +32,8 @@ check() {
 
 echo "=== 0. Syntax and SPDX checks ==="
 check "bash -n scripts/corona" 'bash -n "$CORONA"'
-check "scripts/corona FAST_QEMU points to promoted Track 4 fix2-passhoist build" '
-  grep -q "^FAST_QEMU=\$HOME/.local/share/corona-reims-fps-out/qemu/20261227-130116-fix2-passhoist-2dda93f98/bin/qemu-system-aarch64$" "$CORONA"
+check "scripts/corona FAST_QEMU points to promoted Track 5 track5-mrt-clean build" '
+  grep -q "^FAST_QEMU=\$HOME/.local/share/corona-reims-fps-out/qemu/20261227-182049-track5-mrt-clean-7a01d2171-54a35f733/bin/qemu-system-aarch64$" "$CORONA"
 '
 check "bash -n scripts/corona-mode.sh" 'bash -n "$MODE_SH"'
 check "bash -n linux/compositor.sh" 'bash -n "$root/linux/compositor.sh"'
@@ -389,11 +389,13 @@ check "3a: config.json sets CORONA_STATS=1, CORONA_CLIPBOARD=1, CORONA_BAR=alway
   grep -qx "CORONA_MAX_PX=3200" "$tmp/e2e/win.env" &&
   grep -qx "CORONA_IDLE_STOP_MIN=30" "$tmp/e2e/win.env"
 '
-check "3a: config.json speed=fast + scale=2 sets Track 4 fast VM env and HiDPI=1" '
+check "3a: config.json speed=fast + scale=2 sets Track 5 fast VM env and HiDPI=1" '
   grep -qx "M2V_NO_FEEDBACK_LOOP=1" "$tmp/e2e/vm.env" &&
   grep -qx "M2V_MULTIMIP_FEEDBACK_LOOP=1" "$tmp/e2e/vm.env" &&
   grep -qx "M2V_HALF_HOLD_EXT=1" "$tmp/e2e/vm.env" &&
   grep -qx "REIMS_PASS_HOIST=1" "$tmp/e2e/vm.env" &&
+  grep -qx "M2V_SMALL_PASS_MRT=1" "$tmp/e2e/vm.env" &&
+  grep -qx "REIMS_SMALL_PASS_MRT=1" "$tmp/e2e/vm.env" &&
   grep -qx "REIMS_VGPU_WINDOW_BAR=1" "$tmp/e2e/vm.env" &&
   grep -qx "REIMS_VGPU_WINDOW_HIDPI=1" "$tmp/e2e/vm.env" &&
   ! grep -qE "^M2V_INLINE_RENDER_AREA=" "$tmp/e2e/vm.env" &&
@@ -477,6 +479,8 @@ check "3c: CLI flags beat env and config.json on every option" '
   grep -qx "M2V_NO_FEEDBACK_LOOP=1" "$tmp/e2e/vm.env" &&
   grep -qx "REIMS_PASS_HOIST=1" "$tmp/e2e/vm.env" &&
   grep -qx "M2V_HALF_HOLD_EXT=1" "$tmp/e2e/vm.env" &&
+  grep -qx "M2V_SMALL_PASS_MRT=1" "$tmp/e2e/vm.env" &&
+  grep -qx "REIMS_SMALL_PASS_MRT=1" "$tmp/e2e/vm.env" &&
   grep -qx "REIMS_VGPU_WINDOW_BAR=1" "$tmp/e2e/vm.env" &&
   grep -qx "REIMS_VGPU_WINDOW_HIDPI=1" "$tmp/e2e/vm.env" &&
   ! grep -qE "^M2V_INLINE_RENDER_AREA=" "$tmp/e2e/vm.env" &&
@@ -485,17 +489,21 @@ check "3c: CLI flags beat env and config.json on every option" '
   grep -q "clip=1" "$tmp/e2e/last.args"
 '
 
-# (3d) Explicit =0 overrides for Track 4 flags under nocopy=fast
+# (3d) Explicit =0 overrides for Track 4/5 flags under nocopy=fast
 run_e2e_open \
   CORONA_CONFIG_FILE="$tmp/gui-schema.json" \
   REIMS_PASS_HOIST=0 \
   M2V_HALF_HOLD_EXT=0 \
+  M2V_SMALL_PASS_MRT=0 \
+  REIMS_SMALL_PASS_MRT=0 \
   M2V_MULTIMIP_FEEDBACK_LOOP=0 >/dev/null 2>&1
 rc_3d=$?
-check "3d: nocopy=fast honors explicit =0 overrides for REIMS_PASS_HOIST, M2V_HALF_HOLD_EXT, M2V_MULTIMIP_FEEDBACK_LOOP" '
+check "3d: nocopy=fast honors explicit =0 overrides for REIMS_PASS_HOIST, M2V_HALF_HOLD_EXT, M2V_SMALL_PASS_MRT, REIMS_SMALL_PASS_MRT, M2V_MULTIMIP_FEEDBACK_LOOP" '
   [ "$rc_3d" = "0" ] &&
   grep -qx "REIMS_PASS_HOIST=0" "$tmp/e2e/vm.env" &&
   grep -qx "M2V_HALF_HOLD_EXT=0" "$tmp/e2e/vm.env" &&
+  grep -qx "M2V_SMALL_PASS_MRT=0" "$tmp/e2e/vm.env" &&
+  grep -qx "REIMS_SMALL_PASS_MRT=0" "$tmp/e2e/vm.env" &&
   grep -qx "M2V_MULTIMIP_FEEDBACK_LOOP=0" "$tmp/e2e/vm.env" &&
   grep -qx "M2V_NO_FEEDBACK_LOOP=1" "$tmp/e2e/vm.env" &&
   grep -qx "REIMS_VGPU_WINDOW_BAR=1" "$tmp/e2e/vm.env" &&

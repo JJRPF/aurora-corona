@@ -50,10 +50,11 @@ QL="$HOME/.local/share/reims-ctl/vms/macos-nocopy/logs/qemu.log"
 QMP="$HOME/.local/share/reims-ctl/vms/macos-nocopy/qmp.sock"
 INJ="$ROOT/window/host/inject"
 
-# Explicitly clear display/scaling overrides and diagnostic probes so pure default `auto` + promoted Track 4 defaults run.
+# Explicitly clear display/scaling overrides and diagnostic probes so pure default `auto` + promoted Track 5 defaults run.
 unset CORONA_MAX_PX CORONA_GUEST_ZOOM CORONA_DISPLAY REIMS_VGPU_WINDOW_HIDPI REIMS_VGPU_WINDOW_BAR \
       M2V_NO_FEEDBACK_LOOP M2V_MULTIMIP_FEEDBACK_LOOP M2V_SUBMIT_DEEP M2V_LOCAL_READ \
-      M2V_HALF_HOLD_EXT M2V_INLINE_RENDER_AREA REIMS_PASS_HOIST REIMS_RING_ASYNC_FENCE \
+      M2V_HALF_HOLD_EXT M2V_INLINE_RENDER_AREA REIMS_PASS_HOIST M2V_SMALL_PASS_MRT \
+      REIMS_SMALL_PASS_MRT REIMS_RING_ASYNC_FENCE \
       REIMS_RING_TILED_MOD REIMS_ANSWER_EARLY REIMS_RING_SLOTS \
       M2V_STALL_TRACE M2V_PASS_SCISSOR_LOG REIMS_PASS_DEPS_LOG REIMS_PASS_DEPS_ALWAYS \
       M2V_PASS_TIMES REIMS_VGPU_TRACE REIMS_VGPU_WINDOW_EXPORT_STAMP
@@ -77,7 +78,7 @@ if [ "$DRY_RUN" = 1 ]; then
   else
     say "  FAIL: missing executable QEMU: ${eff_qemu:-<empty>}"; dfail=1
   fi
-  for kv in REIMS_PASS_HOIST=1 M2V_HALF_HOLD_EXT=1 REIMS_VGPU_WINDOW_BAR=1 M2V_MULTIMIP_FEEDBACK_LOOP=1; do
+  for kv in REIMS_PASS_HOIST=1 M2V_HALF_HOLD_EXT=1 M2V_SMALL_PASS_MRT=1 REIMS_SMALL_PASS_MRT=1 REIMS_VGPU_WINDOW_BAR=1 M2V_MULTIMIP_FEEDBACK_LOOP=1; do
     k="${kv%%=*}"; v="${kv#*=}"
     if grep -q "${k}=\${${k}:-${v}}" "$ROOT/scripts/corona"; then
       say "  OK: scripts/corona default ${k}=${v}"
@@ -367,6 +368,8 @@ ring_full = delta("window-ring-full")
 tiled_slots = c1.get("window-ring-tiled-slots", 0)
 read_copies = delta("rt-attachment-read-copies")
 rc_per_f = (read_copies / (presents * dur)) if (presents > 0 and dur > 0) else 0.0
+mrt_rt = delta("rt-mrt-passes-batched")
+mrt_rm = delta("passes-mrt-batched")
 
 page_fs = sorted(float(x) for x in re.findall(r"\bfps=([\d.]+)", rtxt))
 page_fps = page_fs[len(page_fs) // 2] if page_fs else 0.0
@@ -376,14 +379,14 @@ print(
     f"  [open/{phase}] presents={presents:.1f}/s ring_copies={ring_copy_fps:.1f}/s shows={shows_avg:.1f}/s | "
     f"int_p50={ip50:.1f}ms gpu_p50={gp50:.1f}ms busy={busy}% | "
     f"ring_gpu={ring_gpu_ms:.2f}ms tiled_slots={tiled_slots} full={ring_full} forced={forced_n} | "
-    f"read_copies={read_copies} ({rc_per_f:.1f}/f) | "
+    f"read_copies={read_copies} ({rc_per_f:.1f}/f) mrt={mrt_rt}/{mrt_rm} | "
     f"page_fps={page_fps:.1f} dpr={','.join(dprs) or '-'} drops={drops_w}/{drops_a}"
 )
 with open(fps_tsv, "a") as out:
     out.write(
         f"{phase}\t{presents:.2f}\t{shows_avg:.2f}\t{back_avg:.2f}\t{ring_copy_fps:.2f}\t"
         f"{ip50:.2f}\t{gp50:.2f}\t{busy}\t{ring_gpu_ms:.3f}\t{tiled_slots}\t{ring_full}\t{forced_n}\t"
-        f"{read_copies}\t{page_fps:.1f}\t{','.join(dprs) or '-'}\t{drops_w}/{drops_a}\n"
+        f"{read_copies}\t{mrt_rt}\t{mrt_rm}\t{page_fps:.1f}\t{','.join(dprs) or '-'}\t{drops_w}/{drops_a}\n"
     )
 PY
 }
@@ -550,7 +553,7 @@ rep_log="$OUT/rep.log"
 (setsid "$INJ" key hold >/dev/null 2>&1 < /dev/null & echo $! > "$OUT/pids/khld.pid")
 sleep 1
 
-printf 'phase\tpresents_fps\tshows_fps\tback_fps\tring_copies_fps\tint_p50_ms\tgpu_p50_ms\tgpu_busy_pct\tring_gpu_ms\ttiled_slots\tring_full\tforced\tread_copies\tpage_fps\tdpr\tdrops\n' > "$OUT/fps.tsv"
+printf 'phase\tpresents_fps\tshows_fps\tback_fps\tring_copies_fps\tint_p50_ms\tgpu_p50_ms\tgpu_busy_pct\tring_gpu_ms\ttiled_slots\tring_full\tforced\tread_copies\tmrt_rt\tmrt_rm\tpage_fps\tdpr\tdrops\n' > "$OUT/fps.tsv"
 
 # =========================================================================
 # PHASE A: `corona open Safari nocopy=fast --stats` (NO maxpx arg!)
@@ -586,12 +589,14 @@ read -r tx ty tw th on_hl < <(tile_geom)
 cx=$((tx + tw / 2)); cy=$((ty + th / 2))
 say "  Phase A tile_geom: x=$tx y=$ty w=$tw h=$th on_hl=$on_hl"
 
-# Verify QEMU PID & /proc/environ REIMS_VGPU_WINDOW_HIDPI=0, REIMS_VGPU_WINDOW_BAR=1, and Track 4 defaults
+# Verify QEMU PID & /proc/environ REIMS_VGPU_WINDOW_HIDPI=0, REIMS_VGPU_WINDOW_BAR=1, and Track 4/5 defaults
 QPID=$(pgrep -f "qemu-system-aarch64.*macos-nocopy" | head -n 1 || true)
 hidpi_env="<missing>"
 bar_env="<missing>"
 hoist_env="<missing>"
 halfhold_env="<missing>"
+mrt_m2v_env="<missing>"
+mrt_reims_env="<missing>"
 ira_env="<unset>"
 qbin_live="<missing>"
 if [ -n "$QPID" ] && [ -r "/proc/$QPID/environ" ]; then
@@ -606,6 +611,10 @@ if [ -n "$QPID" ] && [ -r "/proc/$QPID/environ" ]; then
   [ -z "$hoist_env" ] && hoist_env="<missing>"
   halfhold_env=$(grep '^M2V_HALF_HOLD_EXT=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1)
   [ -z "$halfhold_env" ] && halfhold_env="<missing>"
+  mrt_m2v_env=$(grep '^M2V_SMALL_PASS_MRT=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1)
+  [ -z "$mrt_m2v_env" ] && mrt_m2v_env="<missing>"
+  mrt_reims_env=$(grep '^REIMS_SMALL_PASS_MRT=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1)
+  [ -z "$mrt_reims_env" ] && mrt_reims_env="<missing>"
   ira_env=$(grep '^M2V_INLINE_RENDER_AREA=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1)
   [ -z "$ira_env" ] && ira_env="<unset>"
 fi
@@ -613,6 +622,7 @@ exp_qemu="${QEMU:-$FAST_QEMU_DEFAULT}"
 rec_check "$([ "$hidpi_env" = "REIMS_VGPU_WINDOW_HIDPI=0" ] && echo 1 || echo 0)" "phase_a_qemu_hidpi_0" "pid=${QPID:-none} $hidpi_env"
 rec_check "$([ "$bar_env" = "REIMS_VGPU_WINDOW_BAR=1" ] && echo 1 || echo 0)" "phase_a_qemu_bar_1" "pid=${QPID:-none} $bar_env"
 rec_check "$([ "$qbin_live" = "$exp_qemu" ] && [ "$hoist_env" = "REIMS_PASS_HOIST=1" ] && [ "$halfhold_env" = "M2V_HALF_HOLD_EXT=1" ] && { [ "$ira_env" = "<unset>" ] || [ "$ira_env" = "M2V_INLINE_RENDER_AREA=0" ]; } && echo 1 || echo 0)" "phase_a_track4_defaults" "bin=$qbin_live $hoist_env $halfhold_env $ira_env"
+rec_check "$([ "$mrt_m2v_env" = "M2V_SMALL_PASS_MRT=1" ] && [ "$mrt_reims_env" = "REIMS_SMALL_PASS_MRT=1" ] && echo 1 || echo 0)" "phase_a_track5_mrt_defaults" "$mrt_m2v_env $mrt_reims_env"
 
 # Verify corona-win has NO CORONA_GUEST_ZOOM and HAS CORONA_STATS=1
 cwin_pid=$(cat "$HOME/.cache/corona/win.pid" 2>/dev/null || true)
@@ -710,6 +720,33 @@ gssh "sed -n '$((a0 + 1)),${a1}p' ~/.corona/agent.log" > "$OUT/agent-full.log" 2
 sed -n "$((r0 + 1)),${r1}p" "$rep_log" > "$OUT/rep-full.log" 2>/dev/null || true
 parse_phase "full" "$OUT/win-full.log" "$OUT/agent-full.log" "$OUT/rep-full.log" \
   "$OUT/counts-full-start.txt" "$OUT/counts-full-end.txt" "$OUT/pace-full.txt" "$OUT/fps.tsv"
+
+# Verify Track 5 exact-size MRT pass batching is active in both runtime and Reims
+mrt_summary=$(python3 - "$OUT/counts-scroll-start.txt" "$OUT/counts-scroll-end.txt" "$OUT/counts-full-start.txt" "$OUT/counts-full-end.txt" <<'PY'
+import re, sys
+def parse(p):
+    txt = open(p, errors="replace").read()
+    m = re.search(r"degradation counts:\s*(.*)$", txt)
+    if not m:
+        return {}
+    out = {}
+    for part in m.group(1).split(","):
+        kv = part.strip().rsplit(" ", 1)
+        if len(kv) == 2 and kv[1].isdigit():
+            out[kv[0].strip()] = int(kv[1])
+    return out
+s0, s1, f0, f1 = (parse(p) for p in sys.argv[1:5])
+srt = max(0, s1.get("rt-mrt-passes-batched", 0) - s0.get("rt-mrt-passes-batched", 0))
+srm = max(0, s1.get("passes-mrt-batched", 0) - s0.get("passes-mrt-batched", 0))
+frt = max(0, f1.get("rt-mrt-passes-batched", 0) - f0.get("rt-mrt-passes-batched", 0))
+frm = max(0, f1.get("passes-mrt-batched", 0) - f0.get("passes-mrt-batched", 0))
+ok = 1 if (srt + frt > 0 and srm + frm > 0) else 0
+print(f"{ok}|scroll={srt}/{srm} full={frt}/{frm} total_rt={srt+frt} total_rm={srm+frm}")
+PY
+)
+mrt_ok="${mrt_summary%%|*}"
+mrt_detail="${mrt_summary#*|}"
+rec_check "$([ "$mrt_ok" = 1 ] && echo 1 || echo 0)" "phase_a_mrt_batches_active" "$mrt_detail"
 
 # Screenshots + top-30pt light->dark check
 say "  Phase A3: screenshots (shot-open-scroll.png -> shot-open-full.png)"

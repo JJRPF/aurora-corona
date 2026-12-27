@@ -6,7 +6,7 @@
 #   corona open APP nocopy=on    the same, with the pixels of the macOS windows shown without a copy (GH-11, opt in, off by default): see window/README.md.
 #                             It runs the changed Reims (the VM "macos-nocopy", a copy of the macOS disk) instead of the installed one (the VM "macos"),
 #                             stops the other VM first (one macOS VM at a time), and keeps Reims' own window on a hidden workspace.
-#   corona open APP nocopy=fast  the same, on the fix2-passhoist build with M2V_NO_FEEDBACK_LOOP=1, M2V_MULTIMIP_FEEDBACK_LOOP=1, M2V_SUBMIT_DEEP=1, M2V_LOCAL_READ=1, M2V_HALF_HOLD_EXT=1, REIMS_PASS_HOIST=1, REIMS_RING_ASYNC_FENCE=1, REIMS_RING_TILED_MOD=1, REIMS_ANSWER_EARLY=late, REIMS_RING_SLOTS=8 and sckidle=stop.
+#   corona open APP nocopy=fast  the same, on the track5-mrt-clean build with M2V_NO_FEEDBACK_LOOP=1, M2V_MULTIMIP_FEEDBACK_LOOP=1, M2V_SUBMIT_DEEP=1, M2V_LOCAL_READ=1, M2V_HALF_HOLD_EXT=1, REIMS_PASS_HOIST=1, M2V_SMALL_PASS_MRT=1, REIMS_SMALL_PASS_MRT=1, REIMS_RING_ASYNC_FENCE=1, REIMS_RING_TILED_MOD=1, REIMS_ANSWER_EARLY=late, REIMS_RING_SLOTS=8 and sckidle=stop.
 #   corona desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2] [nocopy=fast|on|off]   show the full macOS desktop in Reims' window, sharing the VM.
 #   corona gui [...] | corona sync-apps [...] | corona handoff [...] | corona apfs-disk [...] | corona idle [...]
 #   corona status [--json] | corona stop     (stop = shut the VM down cleanly from any state)
@@ -89,7 +89,7 @@ reims_env() { XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:p
 guest_up() { G ssh true 2>/dev/null; }
 # shut a VM down cleanly (guest first, then reims-ctl); $1 = VM name, $2 = its ssh port
 stop_vm() { say "stopping the VM $1 (one macOS VM at a time)"; CORONA_SSH_PORT=$2 "$GS" ssh "sudo -S shutdown -h now" < "$PWF" >/dev/null 2>&1; for i in $(seq 25); do vm_running "$1" || break; sleep 1; done; reims_env stop "$1"; }
-FAST_QEMU=$HOME/.local/share/corona-reims-fps-out/qemu/20261227-130116-fix2-passhoist-2dda93f98/bin/qemu-system-aarch64
+FAST_QEMU=$HOME/.local/share/corona-reims-fps-out/qemu/20261227-182049-track5-mrt-clean-7a01d2171-54a35f733/bin/qemu-system-aarch64
 nocopy_qemu() {
   if [ "${fast:-0}" = 1 ]; then
     q=${CORONA_NOCOPY_QEMU:-$FAST_QEMU}
@@ -123,6 +123,8 @@ ensure_vm() {
         M2V_LOCAL_READ=${M2V_LOCAL_READ:-1} \
         M2V_HALF_HOLD_EXT=${M2V_HALF_HOLD_EXT:-1} \
         REIMS_PASS_HOIST=${REIMS_PASS_HOIST:-1} \
+        M2V_SMALL_PASS_MRT=${M2V_SMALL_PASS_MRT:-1} \
+        REIMS_SMALL_PASS_MRT=${REIMS_SMALL_PASS_MRT:-1} \
         REIMS_RING_ASYNC_FENCE=${REIMS_RING_ASYNC_FENCE:-1} \
         REIMS_RING_TILED_MOD=${REIMS_RING_TILED_MOD:-1} \
         REIMS_ANSWER_EARLY=${REIMS_ANSWER_EARLY:-late} \

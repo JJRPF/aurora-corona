@@ -368,6 +368,8 @@ check "nocopy=fast sets proven M2V/REIMS env defaults" '
   grep -qx "M2V_LOCAL_READ=1" "$tmp/vm_start.env" &&
   grep -qx "M2V_HALF_HOLD_EXT=1" "$tmp/vm_start.env" &&
   grep -qx "REIMS_PASS_HOIST=1" "$tmp/vm_start.env" &&
+  grep -qx "M2V_SMALL_PASS_MRT=1" "$tmp/vm_start.env" &&
+  grep -qx "REIMS_SMALL_PASS_MRT=1" "$tmp/vm_start.env" &&
   grep -qx "REIMS_VGPU_WINDOW_BAR=1" "$tmp/vm_start.env" &&
   grep -qx "REIMS_RING_ASYNC_FENCE=1" "$tmp/vm_start.env" &&
   grep -qx "REIMS_RING_TILED_MOD=1" "$tmp/vm_start.env" &&
@@ -633,17 +635,19 @@ check "sync_desktop_display invokes set-display 2560x1440@1 when stuck at 1920x1
 '
 "$CORONA" stop >/dev/null 2>&1
 
-echo "=== 17. nocopy=fast Track 4 explicit =0 env overrides & FAST_QEMU default ==="
-check "scripts/corona FAST_QEMU points to fix2-passhoist-2dda93f98 build" '
-  grep -q "^FAST_QEMU=\$HOME/.local/share/corona-reims-fps-out/qemu/20261227-130116-fix2-passhoist-2dda93f98/bin/qemu-system-aarch64$" "$CORONA"
+echo "=== 17. nocopy=fast Track 5 explicit =0 env overrides & FAST_QEMU default ==="
+check "scripts/corona FAST_QEMU points to track5-mrt-clean-7a01d2171-54a35f733 build" '
+  grep -q "^FAST_QEMU=\$HOME/.local/share/corona-reims-fps-out/qemu/20261227-182049-track5-mrt-clean-7a01d2171-54a35f733/bin/qemu-system-aarch64$" "$CORONA"
 '
-M2V_MULTIMIP_FEEDBACK_LOOP=0 REIMS_PASS_HOIST=0 M2V_HALF_HOLD_EXT=0 "$CORONA" open Safari nocopy=fast >"$tmp/open17.log" 2>&1
+M2V_MULTIMIP_FEEDBACK_LOOP=0 REIMS_PASS_HOIST=0 M2V_HALF_HOLD_EXT=0 M2V_SMALL_PASS_MRT=0 REIMS_SMALL_PASS_MRT=0 "$CORONA" open Safari nocopy=fast >"$tmp/open17.log" 2>&1
 rc17=$?
-check "nocopy=fast respects explicit =0 env overrides (MULTIMIP, PASS_HOIST, HALF_HOLD_EXT)" '
+check "nocopy=fast respects explicit =0 env overrides (MULTIMIP, PASS_HOIST, HALF_HOLD_EXT, SMALL_PASS_MRT)" '
   [ "$rc17" = "0" ] &&
   grep -qx "M2V_MULTIMIP_FEEDBACK_LOOP=0" "$tmp/vm_start.env" &&
   grep -qx "REIMS_PASS_HOIST=0" "$tmp/vm_start.env" &&
   grep -qx "M2V_HALF_HOLD_EXT=0" "$tmp/vm_start.env" &&
+  grep -qx "M2V_SMALL_PASS_MRT=0" "$tmp/vm_start.env" &&
+  grep -qx "REIMS_SMALL_PASS_MRT=0" "$tmp/vm_start.env" &&
   grep -qx "M2V_NO_FEEDBACK_LOOP=1" "$tmp/vm_start.env" &&
   grep -qx "REIMS_VGPU_WINDOW_BAR=1" "$tmp/vm_start.env" &&
   ! grep -qE "^M2V_INLINE_RENDER_AREA=" "$tmp/vm_start.env"
