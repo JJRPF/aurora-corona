@@ -595,13 +595,19 @@ halfhold_env="<missing>"
 ira_env="<unset>"
 qbin_live="<missing>"
 if [ -n "$QPID" ] && [ -r "/proc/$QPID/environ" ]; then
-  qbin_live=$(tr '\0' '\n' < "/proc/$QPID/cmdline" 2>/dev/null | head -n 1 || echo "<missing>")
+  qbin_live=$(tr '\0' '\n' < "/proc/$QPID/cmdline" 2>/dev/null | head -n 1)
+  [ -z "$qbin_live" ] && qbin_live="<missing>"
   tr '\0' '\n' < "/proc/$QPID/environ" 2>/dev/null | grep -E '^(M2V_|REIMS_)' | sort > "$OUT/qemu-env.txt" || true
-  hidpi_env=$(grep '^REIMS_VGPU_WINDOW_HIDPI=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1 || echo "<missing>")
-  bar_env=$(grep '^REIMS_VGPU_WINDOW_BAR=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1 || echo "<missing>")
-  hoist_env=$(grep '^REIMS_PASS_HOIST=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1 || echo "<missing>")
-  halfhold_env=$(grep '^M2V_HALF_HOLD_EXT=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1 || echo "<missing>")
-  ira_env=$(grep '^M2V_INLINE_RENDER_AREA=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1 || echo "<unset>")
+  hidpi_env=$(grep '^REIMS_VGPU_WINDOW_HIDPI=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1)
+  [ -z "$hidpi_env" ] && hidpi_env="<missing>"
+  bar_env=$(grep '^REIMS_VGPU_WINDOW_BAR=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1)
+  [ -z "$bar_env" ] && bar_env="<missing>"
+  hoist_env=$(grep '^REIMS_PASS_HOIST=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1)
+  [ -z "$hoist_env" ] && hoist_env="<missing>"
+  halfhold_env=$(grep '^M2V_HALF_HOLD_EXT=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1)
+  [ -z "$halfhold_env" ] && halfhold_env="<missing>"
+  ira_env=$(grep '^M2V_INLINE_RENDER_AREA=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1)
+  [ -z "$ira_env" ] && ira_env="<unset>"
 fi
 exp_qemu="${QEMU:-$FAST_QEMU_DEFAULT}"
 rec_check "$([ "$hidpi_env" = "REIMS_VGPU_WINDOW_HIDPI=0" ] && echo 1 || echo 0)" "phase_a_qemu_hidpi_0" "pid=${QPID:-none} $hidpi_env"
