@@ -16,27 +16,92 @@ set -u
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 B="$HOME/.local/share/corona-reims-fps-out"
 DEFAULT_TAG="verify-5k-1440p-default-$(date +%Y%m%d-%H%M)"
-case "${1:-$DEFAULT_TAG}" in
-  /*) OUT="$1" ;;
-  *)  OUT="$B/${1:-$DEFAULT_TAG}" ;;
+DRY_RUN=0
+POS_OUT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run|-n) DRY_RUN=1 ;;
+    -h|--help)
+      sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
+      echo "Usage: $0 [--dry-run] [OUTDIR|TAG]"
+      exit 0
+      ;;
+    -*)
+      echo "REFUSING: unknown option '$1'" >&2
+      exit 2
+      ;;
+    *)
+      POS_OUT="$1"
+      ;;
+  esac
+  shift
+done
+case "${POS_OUT:-$DEFAULT_TAG}" in
+  /*) OUT="$POS_OUT" ;;
+  *)  OUT="$B/${POS_OUT:-$DEFAULT_TAG}" ;;
 esac
 
-QEMU="${CORONA_NOCOPY_QEMU:-$(cat "$B/qemu-path-speed2.txt" 2>/dev/null || true)}"
+QEMU="${CORONA_NOCOPY_QEMU:-}"
+FAST_QEMU_DEFAULT=$(sed -n 's/^FAST_QEMU=//p' "$ROOT/scripts/corona" | head -n 1)
+FAST_QEMU_DEFAULT="${FAST_QEMU_DEFAULT//\$HOME/$HOME}"
+FAST_QEMU_DEFAULT="${FAST_QEMU_DEFAULT//\$\{HOME\}/$HOME}"
 WL="$HOME/.cache/corona/win.log"
 QL="$HOME/.local/share/reims-ctl/vms/macos-nocopy/logs/qemu.log"
 QMP="$HOME/.local/share/reims-ctl/vms/macos-nocopy/qmp.sock"
 INJ="$ROOT/window/host/inject"
 
-# Explicitly clear display/scaling overrides and diagnostic probes so pure default `auto` runs.
+# Explicitly clear display/scaling overrides and diagnostic probes so pure default `auto` + promoted Track 4 defaults run.
 unset CORONA_MAX_PX CORONA_GUEST_ZOOM CORONA_DISPLAY REIMS_VGPU_WINDOW_HIDPI REIMS_VGPU_WINDOW_BAR \
+      M2V_NO_FEEDBACK_LOOP M2V_MULTIMIP_FEEDBACK_LOOP M2V_SUBMIT_DEEP M2V_LOCAL_READ \
+      M2V_HALF_HOLD_EXT M2V_INLINE_RENDER_AREA REIMS_PASS_HOIST REIMS_RING_ASYNC_FENCE \
+      REIMS_RING_TILED_MOD REIMS_ANSWER_EARLY REIMS_RING_SLOTS \
       M2V_STALL_TRACE M2V_PASS_SCISSOR_LOG REIMS_PASS_DEPS_LOG REIMS_PASS_DEPS_ALWAYS \
       M2V_PASS_TIMES REIMS_VGPU_TRACE REIMS_VGPU_WINDOW_EXPORT_STAMP
+
+say() { echo "[$(date +%T)] $*"; }
+
+if [ "$DRY_RUN" = 1 ]; then
+  dfail=0
+  eff_qemu="${QEMU:-$FAST_QEMU_DEFAULT}"
+  say "dry-run: verify-5k-1440p-default (OUT=$OUT)"
+  if bash -n "$ROOT/scripts/corona" && bash -n "$0"; then
+    say "  OK: bash -n scripts/corona and verify-5k-1440p-default.sh"
+  else
+    say "  FAIL: bash -n failed"; dfail=1
+  fi
+  if [ -n "$eff_qemu" ] && [ -x "$eff_qemu" ]; then
+    case "$eff_qemu" in
+      "$HOME/.local/opt/reims/"*) say "  FAIL: QEMU inside ~/.local/opt/reims ($eff_qemu)"; dfail=1 ;;
+      *) say "  OK: QEMU=$eff_qemu" ;;
+    esac
+  else
+    say "  FAIL: missing executable QEMU: ${eff_qemu:-<empty>}"; dfail=1
+  fi
+  for kv in REIMS_PASS_HOIST=1 M2V_HALF_HOLD_EXT=1 REIMS_VGPU_WINDOW_BAR=1 M2V_MULTIMIP_FEEDBACK_LOOP=1; do
+    k="${kv%%=*}"; v="${kv#*=}"
+    if grep -q "${k}=\${${k}:-${v}}" "$ROOT/scripts/corona"; then
+      say "  OK: scripts/corona default ${k}=${v}"
+    else
+      say "  FAIL: scripts/corona missing default ${k}=${v}"; dfail=1
+    fi
+  done
+  avail=$(free -m | awk '/^Mem:/{print $7}')
+  if [ "${avail:-0}" -ge 9500 ]; then
+    say "  OK: free RAM ${avail} MB >= 9500 MB"
+  else
+    say "  FAIL: free RAM ${avail:-0} MB < 9500 MB"; dfail=1
+  fi
+  if pgrep -f "[s]cripts/corona (open|start|_watch)|[c]orona-win|[q]emu-system-aarch64" >/dev/null; then
+    say "  FAIL: active corona or QEMU session detected"; dfail=1
+  else
+    say "  OK: no active corona or QEMU session"
+  fi
+  [ "$dfail" = 0 ] && { say "DRY-RUN PASS"; exit 0; } || { say "DRY-RUN FAIL"; exit 1; }
+fi
 
 mkdir -p "$OUT/pids"
 exec > >(tee -a "$OUT/run.log") 2>&1
 cd "$ROOT"
-
-say() { echo "[$(date +%T)] $*"; }
 gssh() { CORONA_SSH_PORT=2223 "$ROOT/scripts/guest.sh" ssh "$@"; }
 
 cur_pos() {
@@ -521,17 +586,27 @@ read -r tx ty tw th on_hl < <(tile_geom)
 cx=$((tx + tw / 2)); cy=$((ty + th / 2))
 say "  Phase A tile_geom: x=$tx y=$ty w=$tw h=$th on_hl=$on_hl"
 
-# Verify QEMU PID & /proc/environ REIMS_VGPU_WINDOW_HIDPI=0 and REIMS_VGPU_WINDOW_BAR=1
+# Verify QEMU PID & /proc/environ REIMS_VGPU_WINDOW_HIDPI=0, REIMS_VGPU_WINDOW_BAR=1, and Track 4 defaults
 QPID=$(pgrep -f "qemu-system-aarch64.*macos-nocopy" | head -n 1 || true)
 hidpi_env="<missing>"
 bar_env="<missing>"
+hoist_env="<missing>"
+halfhold_env="<missing>"
+ira_env="<unset>"
+qbin_live="<missing>"
 if [ -n "$QPID" ] && [ -r "/proc/$QPID/environ" ]; then
+  qbin_live=$(tr '\0' '\n' < "/proc/$QPID/cmdline" 2>/dev/null | head -n 1 || echo "<missing>")
   tr '\0' '\n' < "/proc/$QPID/environ" 2>/dev/null | grep -E '^(M2V_|REIMS_)' | sort > "$OUT/qemu-env.txt" || true
   hidpi_env=$(grep '^REIMS_VGPU_WINDOW_HIDPI=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1 || echo "<missing>")
   bar_env=$(grep '^REIMS_VGPU_WINDOW_BAR=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1 || echo "<missing>")
+  hoist_env=$(grep '^REIMS_PASS_HOIST=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1 || echo "<missing>")
+  halfhold_env=$(grep '^M2V_HALF_HOLD_EXT=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1 || echo "<missing>")
+  ira_env=$(grep '^M2V_INLINE_RENDER_AREA=' "$OUT/qemu-env.txt" 2>/dev/null | head -n 1 || echo "<unset>")
 fi
+exp_qemu="${QEMU:-$FAST_QEMU_DEFAULT}"
 rec_check "$([ "$hidpi_env" = "REIMS_VGPU_WINDOW_HIDPI=0" ] && echo 1 || echo 0)" "phase_a_qemu_hidpi_0" "pid=${QPID:-none} $hidpi_env"
 rec_check "$([ "$bar_env" = "REIMS_VGPU_WINDOW_BAR=1" ] && echo 1 || echo 0)" "phase_a_qemu_bar_1" "pid=${QPID:-none} $bar_env"
+rec_check "$([ "$qbin_live" = "$exp_qemu" ] && [ "$hoist_env" = "REIMS_PASS_HOIST=1" ] && [ "$halfhold_env" = "M2V_HALF_HOLD_EXT=1" ] && { [ "$ira_env" = "<unset>" ] || [ "$ira_env" = "M2V_INLINE_RENDER_AREA=0" ]; } && echo 1 || echo 0)" "phase_a_track4_defaults" "bin=$qbin_live $hoist_env $halfhold_env $ira_env"
 
 # Verify corona-win has NO CORONA_GUEST_ZOOM and HAS CORONA_STATS=1
 cwin_pid=$(cat "$HOME/.cache/corona/win.pid" 2>/dev/null || true)
