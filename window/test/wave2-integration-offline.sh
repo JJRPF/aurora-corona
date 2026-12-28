@@ -32,8 +32,8 @@ check() {
 
 echo "=== 0. Syntax and SPDX checks ==="
 check "bash -n scripts/corona" 'bash -n "$CORONA"'
-check "scripts/corona FAST_QEMU points to promoted Track 5 track5-mrt-clean build" '
-  grep -q "^FAST_QEMU=\$HOME/.local/share/corona-reims-fps-out/qemu/20261227-182049-track5-mrt-clean-7a01d2171-54a35f733/bin/qemu-system-aarch64$" "$CORONA"
+check "scripts/corona FAST_QEMU points to promoted desktop-reims-fix build" '
+  grep -q "^FAST_QEMU=\$HOME/.local/share/corona-reims-fps-out/qemu/20261227-235655-desktop-reims-fix-7a01d2171-4b8c293c3/bin/qemu-system-aarch64$" "$CORONA"
 '
 check "bash -n scripts/corona-mode.sh" 'bash -n "$MODE_SH"'
 check "bash -n linux/compositor.sh" 'bash -n "$root/linux/compositor.sh"'

@@ -34,11 +34,14 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <wayland-cursor.h>
 #include "../proto.h"
 #include "../agent-app/handoff-proto.h"
 #include "win_policy.h"
 #include "viewporter-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
+#include "tablet-v2-client-protocol.h"
+#include "cursor-shape-client-protocol.h"
 
 #define MAXWIN 32
 #define NBUF 4
@@ -76,6 +79,12 @@ static struct wl_display *dpy; static struct wl_compositor *comp; static struct 
 static struct xdg_wm_base *wm; static uint32_t wm_ver; static int wm_ssd;
 static struct wp_viewporter *vpr; static struct wl_seat *seat;
 static struct wl_pointer *ptr; static struct wl_keyboard *kbd;
+static struct wp_cursor_shape_manager_v1 *cshape_mgr;
+static struct wp_cursor_shape_device_v1 *cshape_dev;
+static struct wl_cursor_theme *cur_theme;
+static struct wl_cursor *cur_default;
+static struct wl_surface *cur_surf;
+static int cur_scale = 1;
 static int clip_on;                                    /* CORONA_CLIPBOARD=1: text clipboard both ways, off by default; contents are never logged */
 static struct wl_data_device_manager *ddm; static struct wl_data_device *ddev; static struct wl_data_source *clip_src;
 static char *clip_text; static size_t clip_len;       /* what we last exchanged: also stops echoes */
@@ -414,8 +423,46 @@ static const struct xdg_popup_listener pop_l = { pop_configure, pop_done, pop_re
 
 /* ---- seat ---- */
 static uint32_t btn_serial; static int last_py;      /* pointer height in the tile, in points */
+static void set_default_cursor(struct wl_pointer *p, uint32_t serial) {
+	if (!p) return;
+	if (cshape_mgr) {
+		if (!cshape_dev) cshape_dev = wp_cursor_shape_manager_v1_get_pointer(cshape_mgr, p);
+		if (cshape_dev) {
+			wp_cursor_shape_device_v1_set_shape(cshape_dev, serial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
+			return;
+		}
+	}
+	if (!comp || !shm) return;
+	int sc = out_scale > 0 ? out_scale : 1;
+	if (!cur_theme || cur_scale != sc) {
+		if (cur_theme) { wl_cursor_theme_destroy(cur_theme); cur_theme = NULL; cur_default = NULL; }
+		int sz = 24;
+		const char *es = getenv("XCURSOR_SIZE");
+		if (es && atoi(es) > 0) sz = atoi(es);
+		cur_theme = wl_cursor_theme_load(getenv("XCURSOR_THEME"), sz * sc, shm);
+		cur_scale = sc;
+		if (cur_theme) {
+			cur_default = wl_cursor_theme_get_cursor(cur_theme, "left_ptr");
+			if (!cur_default) cur_default = wl_cursor_theme_get_cursor(cur_theme, "default");
+		}
+	}
+	if (!cur_default || cur_default->image_count == 0) return;
+	if (!cur_surf) cur_surf = wl_compositor_create_surface(comp);
+	if (!cur_surf) return;
+	struct wl_cursor_image *img = cur_default->images[0];
+	struct wl_buffer *buf = wl_cursor_image_get_buffer(img);
+	if (!buf) return;
+	if (cur_scale > 1) wl_surface_set_buffer_scale(cur_surf, cur_scale);
+	wl_surface_attach(cur_surf, buf, 0, 0);
+	wl_surface_damage_buffer(cur_surf, 0, 0, (int32_t)img->width, (int32_t)img->height);
+	wl_surface_commit(cur_surf);
+	wl_pointer_set_cursor(p, serial, cur_surf,
+		(int32_t)(img->hotspot_x / (uint32_t)cur_scale),
+		(int32_t)(img->hotspot_y / (uint32_t)cur_scale));
+}
 static void p_enter(void *d, struct wl_pointer *p, uint32_t s, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-	(void)d; (void)p; last_serial = s;
+	(void)d; last_serial = s;
+	set_default_cursor(p, s);
 	int mp = menu_of_surface(sf); if (mp >= 0) { ptr_win = NULL; bar_ptr = NULL; menu_ptr_enter(mp, wl_fixed_to_int(x), wl_fixed_to_int(y)); return; }
 	struct win *bw = win_of_bar_surface(sf); if (bw) { ptr_win = NULL; bar_ptr = bar_of(bw); bar_motion(bar_ptr, wl_fixed_to_int(x)); return; }
 	ptr_win = by_surface(sf); if (!ptr_win) return; use(ptr_win);
@@ -512,7 +559,7 @@ static const struct wl_keyboard_listener k_l = { k_keymap, k_enter, k_leave, k_k
 static void seat_caps(void *d, struct wl_seat *s, uint32_t caps) {
 	(void)d;
 	/* a device can go away and come back (a mouse unplugged, a KVM switch, the test driver's virtual pointer): drop the dead wl_pointer / wl_keyboard and ask again when the capability returns */
-	if (!(caps & WL_SEAT_CAPABILITY_POINTER) && ptr) { wl_pointer_release(ptr); ptr = NULL; ptr_win = NULL; bar_ptr = NULL; m_ptr_pop = -1; m_scroll_dir = 0; }
+	if (!(caps & WL_SEAT_CAPABILITY_POINTER) && ptr) { if (cshape_dev) { wp_cursor_shape_device_v1_destroy(cshape_dev); cshape_dev = NULL; } wl_pointer_release(ptr); ptr = NULL; ptr_win = NULL; bar_ptr = NULL; m_ptr_pop = -1; m_scroll_dir = 0; }
 	if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && kbd) { wl_keyboard_release(kbd); kbd = NULL; kbd_win = NULL; m_kbd = 0; }
 	if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) { ptr = wl_seat_get_pointer(s); wl_pointer_add_listener(ptr, &p_l, NULL); }
 	if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !kbd) { kbd = wl_seat_get_keyboard(s); wl_keyboard_add_listener(kbd, &k_l, NULL); }
@@ -587,6 +634,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
 	else if (!strcmp(iface, "wl_data_device_manager")) ddm = wl_registry_bind(r, name, &wl_data_device_manager_interface, ver < 3 ? ver : 3);
 	else if (!strcmp(iface, "wl_subcompositor")) subc = wl_registry_bind(r, name, &wl_subcompositor_interface, 1);
 	else if (!strcmp(iface, "wp_viewporter")) vpr = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
+	else if (!strcmp(iface, "wp_cursor_shape_manager_v1")) cshape_mgr = wl_registry_bind(r, name, &wp_cursor_shape_manager_v1_interface, 1);
 	else if (!strcmp(iface, "zwp_linux_dmabuf_v1")) dmabuf = wl_registry_bind(r, name, &zwp_linux_dmabuf_v1_interface, ver < 4 ? ver : 4);
 	else if (!strcmp(iface, "wp_linux_drm_syncobj_manager_v1")) smgr = wl_registry_bind(r, name, &wp_linux_drm_syncobj_manager_v1_interface, 1);
 	else if (!strcmp(iface, "wl_output")) { struct wl_output *o = wl_registry_bind(r, name, &wl_output_interface, ver < 2 ? ver : 2); wl_output_add_listener(o, &out_l, NULL); }
@@ -897,5 +945,9 @@ int main(int argc, char **argv) {
 		if (t - last_stats >= 2000000000ull) { for (int i = 0; i < NCONN; i++) if (conns[i].fd >= 0 && conns[i].have_off) fprintf(stderr, "corona-win: clock connection %d: guest - host = %.3f s, best round trip %.2f ms\n", i, conns[i].off / 1e9, conns[i].best_rtt / 1e6);
 			print_stats((t - last_stats) / 1e9); last_stats = t; }
 	}
+	if (cshape_dev) { wp_cursor_shape_device_v1_destroy(cshape_dev); cshape_dev = NULL; }
+	if (cshape_mgr) { wp_cursor_shape_manager_v1_destroy(cshape_mgr); cshape_mgr = NULL; }
+	if (cur_surf) { wl_surface_destroy(cur_surf); cur_surf = NULL; }
+	if (cur_theme) { wl_cursor_theme_destroy(cur_theme); cur_theme = NULL; cur_default = NULL; }
 	hypr_fini(); ctl_fini(); nc_stats(); drop_all(); wl_display_roundtrip(dpy); return 0;
 }
