@@ -335,8 +335,10 @@ elif mode == "split":
     w1, h1, b1, buf1 = load_png(sys.argv[2])
     w2, h2, b2, buf2 = load_png(sys.argv[3])
     exp_w, exp_h = int(sys.argv[4]), int(sys.argv[5])
-    ml, vl = region_stats(w2, h2, b2, buf2, w2 // 16, (w2 * 7) // 16, h2 // 12, (h2 * 11) // 12)
-    mr, vr = region_stats(w2, h2, b2, buf2, (w2 * 9) // 16, (w2 * 15) // 16, h2 // 12, (h2 * 11) // 12)
+    # Include the top window/text band (y from h/60) so documents with text near the top
+    # (e.g. TextEdit's titlebar and first lines) are sampled instead of only lower whitespace.
+    ml, vl = region_stats(w2, h2, b2, buf2, w2 // 16, (w2 * 7) // 16, h2 // 60, (h2 * 11) // 12, step=4)
+    mr, vr = region_stats(w2, h2, b2, buf2, (w2 * 9) // 16, (w2 * 15) // 16, h2 // 60, (h2 * 11) // 12, step=4)
     diff_cnt = tot_cnt = 0
     if (w1, h1) == (w2, h2):
         s1, s2 = w1 * b1, w2 * b2
