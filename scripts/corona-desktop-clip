@@ -130,7 +130,7 @@ def build_guest_loop_script(
     max_b64_len = ((max_bytes + 2) // 3) * 4
     return (
         "set -u\n"
-        "if printf 'QQ==' | base64 -D >/dev/null 2>&1; then B64D='base64 -D'; else B64D='base64 -d'; fi\n"
+        "if printf 'QQ==' | base64 -D >/dev/null 2>&1; then b64d() { base64 -D; }; else b64d() { base64 -d; }; fi\n"
         "printf 'READY\\n'\n"
         "(\n"
         "  /usr/bin/osascript -l JavaScript -e '\n"
@@ -163,7 +163,7 @@ def build_guest_loop_script(
         "  case \"$line\" in\n"
         "    SET\\ *)\n"
         "      b64=${line#SET }\n"
-        "      printf '%s' \"$b64\" | $B64D 2>/dev/null | LANG=en_US.UTF-8 LC_CTYPE=UTF-8 pbcopy 2>/dev/null || true\n"
+        "      printf '%s' \"$b64\" | b64d 2>/dev/null | LANG=en_US.UTF-8 LC_CTYPE=UTF-8 pbcopy 2>/dev/null || true\n"
         "      ;;\n"
         "    QUIT)\n"
         "      break\n"

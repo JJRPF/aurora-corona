@@ -139,9 +139,85 @@ assert "NSPasteboard.generalPasteboard" in script
 assert "changeCount" in script
 assert "pbpaste" in script
 assert "pbcopy" in script
+assert "b64d() { base64 -D; }" in script
+assert "b64d() { base64 -d; }" in script
+assert "| b64d " in script
+assert "$B64D" not in script
+assert "B64D=" not in script
 assert "head -c 1048579" in script
 assert "/tmp/" not in script
 PY
+'
+
+check "generated guest script executes SET cleanly without SH_WORD_SPLIT (bash IFS='' and zsh if installed)" '
+mkdir -p "$tmp/guest-script/bin-bsd" "$tmp/guest-script/bin-gnu"
+python3 - "$CLIP_HELPER" "$tmp/guest-script/loop.sh" <<'\''PY'\''
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("corona_desktop_clip", sys.argv[1])
+spec = importlib.util.spec_from_loader("corona_desktop_clip", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+open(sys.argv[2], "w", encoding="utf-8").write(mod.build_guest_loop_script(poll_interval=0.2))
+PY
+
+for variant in bsd gnu; do
+  vbin="$tmp/guest-script/bin-$variant"
+  cat > "$vbin/pbcopy" <<'\''EOF'\''
+#!/usr/bin/env bash
+cat > "$GUEST_PBCOPY_OUT"
+EOF
+  cat > "$vbin/pbpaste" <<'\''EOF'\''
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$vbin/pbcopy" "$vbin/pbpaste"
+done
+
+# Emulate macOS BSD base64 (accepts -D, rejects -d) to exercise the primary b64d() branch
+REAL_BASE64=$(command -v base64)
+cat > "$tmp/guest-script/bin-bsd/base64" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-D" ]; then
+  shift
+  exec "$REAL_BASE64" -d "\$@"
+fi
+if [ "\${1:-}" = "-d" ]; then
+  exit 1
+fi
+exec "$REAL_BASE64" "\$@"
+EOF
+chmod +x "$tmp/guest-script/bin-bsd/base64"
+
+PAYLOAD=$(printf "zsh-no-word-split café 🚀\nsecond-line")
+PAYLOAD_B64=$(printf "%s" "$PAYLOAD" | base64 | tr -d "\r\n")
+
+run_guest_set_check() {
+  local sh_kind=$1 variant=$2
+  local out_file="$tmp/guest-script/out-${sh_kind}-${variant}"
+  local stdout_file="$tmp/guest-script/stdout-${sh_kind}-${variant}"
+  rm -f "$out_file" "$stdout_file"
+  if [ "$sh_kind" = "zsh" ]; then
+    printf "SET %s\nQUIT\n" "$PAYLOAD_B64" | \
+      PATH="$tmp/guest-script/bin-$variant:$PATH" \
+      GUEST_PBCOPY_OUT="$out_file" \
+      zsh -f "$tmp/guest-script/loop.sh" >"$stdout_file" 2>/dev/null
+  else
+    # Setting IFS="" inside bash disables word splitting on unquoted $VAR, matching zsh default NO_SH_WORD_SPLIT.
+    printf "SET %s\nQUIT\n" "$PAYLOAD_B64" | \
+      PATH="$tmp/guest-script/bin-$variant:$PATH" \
+      GUEST_PBCOPY_OUT="$out_file" \
+      bash -c '\''IFS=""; . "$1"'\'' _ "$tmp/guest-script/loop.sh" >"$stdout_file" 2>/dev/null
+  fi
+  grep -qx "READY" "$stdout_file" && [ "$(cat "$out_file" 2>/dev/null)" = "$PAYLOAD" ]
+}
+
+run_guest_set_check bash bsd &&
+run_guest_set_check bash gnu &&
+if command -v zsh >/dev/null 2>&1; then
+  run_guest_set_check zsh bsd && run_guest_set_check zsh gnu
+else
+  true
+fi
 '
 
 echo "=== 3. Live subprocess test of scripts/corona-desktop-clip (bidirectional, dedup, cap, privacy, SIGTERM) ==="

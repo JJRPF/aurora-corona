@@ -16,7 +16,8 @@
 #      marker tokens and confirms tokens never appear in desktop-clip.log.
 #   5. Captures a `grim` screenshot of the Desktop window and checks it is non-black.
 #   6. Runs a 15s Fusion diagnostic capture collecting
-#      `log show --predicate 'subsystem == "ai.aneesiqbal.reims-graphics"' --last 2m --style compact`
+#      `log show --info --predicate 'subsystem == "ai.aneesiqbal.reims-graphics"' --last 2m --style compact`
+#      (falling back to `log show --last 2m` if needed, capturing stderr to fusion-diag/reims-graphics.err)
 #      and any new `~/Library/Logs/DiagnosticReports/Fusion*.ips` files into the output dir.
 #   7. Stops the VM and nested Hyprland cleanly via trap on EXIT.
 #
@@ -72,6 +73,7 @@ export CORONA_SSH_OPTS="-F /dev/null"
 
 say() { echo "[$(date +%T)] $*"; }
 gssh() { CORONA_SSH_PORT=2223 "$GS" ssh "$@" 2>/dev/null; }
+gssh_raw() { CORONA_SSH_PORT=2223 "$GS" ssh "$@"; }
 gscp() { CORONA_SSH_PORT=2223 "$GS" scp "$@" 2>/dev/null; }
 
 resolve_fast_qemu() {
@@ -389,7 +391,7 @@ say "step 3: collecting qemu.log degradation counters"
 sleep 3
 qmp_write_counts
 sleep 1
-deg_line=$(grep 'degradation counts:' "$QL" 2>/dev/null | tail -n 1 || true)
+deg_line=$(grep -a 'degradation counts:' "$QL" 2>/dev/null | tail -n 1 || true)
 printf '%s\n' "$deg_line" > "$OUT/degradation-counts.txt"
 if [ -n "$deg_line" ]; then
   read -r no_peer ring_copies < <(
@@ -406,7 +408,8 @@ if m:
         kv = part.rsplit(" ", 1)
         if len(kv) == 2 and kv[1].isdigit():
             counts[kv[0].strip()] = int(kv[1])
-print(counts.get("window-ring-no-peer", -1), counts.get("window-ring-copies", -1))
+# reims-vgpu omits zero counters, so an absent window-ring-copies means 0.
+print(counts.get("window-ring-no-peer", -1), counts.get("window-ring-copies", 0))
 PY
   )
   if [ "${no_peer:-0}" -gt 0 ] && [ "${ring_copies:--1}" = "0" ]; then
@@ -493,12 +496,31 @@ fi
 say "  Fusion launch status: $fusion_launched"
 sleep "$FUSION_DIAG_SECS"
 
-# Collect unified log for ai.aneesiqbal.reims-graphics
-if gssh "log show --predicate 'subsystem == \"ai.aneesiqbal.reims-graphics\"' --last 2m --style compact" > "$OUT/fusion-diag/reims-graphics.log"; then
-  log_lines=$(wc -l < "$OUT/fusion-diag/reims-graphics.log" | tr -d ' ')
+# Collect unified log for ai.aneesiqbal.reims-graphics (feed script via stdin to avoid SSH quote stripping)
+reims_log="$OUT/fusion-diag/reims-graphics.log"
+reims_err="$OUT/fusion-diag/reims-graphics.err"
+if gssh_raw 'sh -s' <<'EOF' > "$reims_log" 2> "$reims_err"
+log show --info --predicate 'subsystem == "ai.aneesiqbal.reims-graphics"' --last 2m --style compact
+EOF
+then
+  log_lines=$(wc -l < "$reims_log" | tr -d ' ')
   rec_check 1 "fusion_reims_log" "captured $log_lines lines into fusion-diag/reims-graphics.log"
 else
-  rec_check 0 "fusion_reims_log" "failed to run log show for ai.aneesiqbal.reims-graphics"
+  primary_rc=$?
+  primary_err=$(tr '\n' ' ' < "$reims_err" | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')
+  say "  WARN: predicate log show failed (rc=$primary_rc): ${primary_err:-<empty stderr>}; trying fallback 'log show --last 2m'"
+  printf '\n--- fallback: log show --last 2m ---\n' >> "$reims_err"
+  if gssh_raw 'sh -s' <<'EOF' > "$reims_log" 2>> "$reims_err"
+log show --last 2m
+EOF
+  then
+    log_lines=$(wc -l < "$reims_log" | tr -d ' ')
+    rec_check 1 "fusion_reims_log" "fallback 'log show --last 2m' captured $log_lines lines into fusion-diag/reims-graphics.log (primary rc=$primary_rc: ${primary_err:-no stderr})"
+  else
+    fb_rc=$?
+    all_err=$(tr '\n' ' ' < "$reims_err" | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')
+    rec_check 0 "fusion_reims_log" "log show failed (primary rc=$primary_rc, fallback rc=$fb_rc): ${all_err:-<empty stderr>}"
+  fi
 fi
 
 # Collect any new ~/Library/Logs/DiagnosticReports/Fusion*.ips
