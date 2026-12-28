@@ -436,7 +436,7 @@ class TestCLIArgvGeneration(unittest.TestCase):
         )
 
     def test_desktop_argv(self) -> None:
-        cfg = CoronaConfig(maxpx="0", scale="1", hud_enabled=True)
+        cfg = CoronaConfig(maxpx="0", scale="1", hud_enabled=True, clipboard_sync=True)
         argv = build_desktop_argv(cfg, corona_bin="corona", fullscreen=True, nocopy="fast")
         self.assertEqual(
             argv,
@@ -446,7 +446,19 @@ class TestCLIArgvGeneration(unittest.TestCase):
                 "--fullscreen",
                 "maxpx=0",
                 "scale=1",
+                "--clipboard",
                 "--stats",
+                "nocopy=fast",
+            ],
+        )
+        cfg_noclip = CoronaConfig(maxpx="2560", scale="auto", hud_enabled=False, clipboard_sync=False)
+        self.assertEqual(
+            build_desktop_argv(cfg_noclip, corona_bin="corona", fullscreen=False, nocopy="fast"),
+            [
+                "corona",
+                "desktop",
+                "maxpx=2560",
+                "--no-clipboard",
                 "nocopy=fast",
             ],
         )

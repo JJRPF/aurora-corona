@@ -856,6 +856,10 @@ def build_desktop_argv(
     argv.append(f"maxpx={cfg.maxpx}")
     if cfg.scale in ("1", "2"):
         argv.append(f"scale={cfg.scale}")
+    if cfg.clipboard_sync:
+        argv.append("--clipboard")
+    else:
+        argv.append("--no-clipboard")
     if cfg.hud_enabled:
         argv.append("--stats")
     eff_nocopy = nocopy if nocopy in VALID_NOCOPY else cfg.nocopy

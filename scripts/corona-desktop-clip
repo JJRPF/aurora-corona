@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+"""Bidirectional plain-text clipboard sync for Corona Desktop mode.
+
+Runs on the Linux host alongside Reims' Desktop window:
+- Host side: reads/writes UTF-8 plain text via wl-paste / wl-copy.
+- Guest side: one persistent SSH session running a lightweight NSPasteboard
+  changeCount watcher + pbpaste / pbcopy loop (no temp files, no per-poll SSH).
+- Safety invariants:
+  * NEVER logs clipboard text to stdout/stderr or any log file.
+  * NEVER writes clipboard text to disk.
+  * Enforces a strict 1 MiB UTF-8 byte cap in both directions.
+  * Deduplicates echoes via SHA-256 of the UTF-8 bytes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import os
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+MAX_CLIP_BYTES = 1024 * 1024  # 1 MiB strict UTF-8 cap
+DEFAULT_POLL_INTERVAL = 0.35
+PREFERRED_MIMES: tuple[str, ...] = (
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+)
+
+
+def _log(msg: str) -> None:
+    """Write a safe lifecycle/diagnostic message (never includes clipboard text)."""
+    sys.stderr.write(f"corona-desktop-clip: {msg}\n")
+    sys.stderr.flush()
+
+
+def validate_clipboard_bytes(
+    raw: bytes | None,
+    max_bytes: int = MAX_CLIP_BYTES,
+) -> bytes | None:
+    """Validate non-empty UTF-8 bytes within the configured size cap."""
+    if not raw or len(raw) > max_bytes:
+        return None
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return raw
+
+
+class ClipboardSyncState:
+    """Thread-safe SHA-256 echo-deduplication and size-cap state machine."""
+
+    def __init__(self, max_bytes: int = MAX_CLIP_BYTES) -> None:
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self.last_synced_hash: str | None = None
+        self.last_host_hash: str | None = None
+        self.last_guest_hash: str | None = None
+
+    @staticmethod
+    def digest(raw: bytes) -> str:
+        return hashlib.sha256(raw).hexdigest()
+
+    def seed_host(self, raw: bytes | None) -> None:
+        """Record initial host clipboard hash without triggering a sync push."""
+        valid = validate_clipboard_bytes(raw, self.max_bytes)
+        if valid is None:
+            return
+        h = self.digest(valid)
+        with self._lock:
+            self.last_host_hash = h
+
+    def on_host_clipboard(self, raw: bytes | None) -> bytes | None:
+        """Return bytes to forward to guest, or None if invalid/unchanged/echo."""
+        valid = validate_clipboard_bytes(raw, self.max_bytes)
+        if valid is None:
+            return None
+        h = self.digest(valid)
+        with self._lock:
+            if h == self.last_host_hash:
+                return None
+            self.last_host_hash = h
+            if h == self.last_synced_hash:
+                return None
+            self.last_synced_hash = h
+            self.last_guest_hash = h
+            return valid
+
+    def on_guest_clipboard(self, raw: bytes | None) -> bytes | None:
+        """Return bytes to forward to host, or None if invalid/unchanged/echo."""
+        valid = validate_clipboard_bytes(raw, self.max_bytes)
+        if valid is None:
+            return None
+        h = self.digest(valid)
+        with self._lock:
+            if h == self.last_guest_hash:
+                return None
+            self.last_guest_hash = h
+            if h == self.last_synced_hash:
+                return None
+            self.last_synced_hash = h
+            self.last_host_hash = h
+            return valid
+
+
+def build_guest_loop_script(
+    *,
+    poll_interval: float = DEFAULT_POLL_INTERVAL,
+    max_bytes: int = MAX_CLIP_BYTES,
+) -> str:
+    """Build the guest shell+JXA command run inside one persistent SSH session.
+
+    Uses NSPasteboard.generalPasteboard.changeCount (in-process JXA loop) to
+    detect macOS clipboard changes, pbpaste/pbcopy for UTF-8 clipboard I/O, and
+    in-memory pipes only (never writes clipboard text to disk or logs it).
+    """
+    interval = max(0.05, min(5.0, float(poll_interval)))
+    head_cap = max_bytes + 3
+    max_b64_len = ((max_bytes + 2) // 3) * 4
+    return (
+        "set -u\n"
+        "if printf 'QQ==' | base64 -D >/dev/null 2>&1; then B64D='base64 -D'; else B64D='base64 -d'; fi\n"
+        "printf 'READY\\n'\n"
+        "(\n"
+        "  /usr/bin/osascript -l JavaScript -e '\n"
+        "ObjC.import(\"AppKit\");\n"
+        "ObjC.import(\"Foundation\");\n"
+        "var pb = $.NSPasteboard.generalPasteboard;\n"
+        "var last = pb.changeCount;\n"
+        "var out = $.NSFileHandle.fileHandleWithStandardOutput;\n"
+        "var nl = $(\"CHANGED\\n\").dataUsingEncoding(4);\n"
+        "while (true) {\n"
+        f"  $.NSThread.sleepForTimeInterval({interval:.3f});\n"
+        "  var cur = pb.changeCount;\n"
+        "  if (cur !== last) { last = cur; out.writeData(nl); }\n"
+        "}\n"
+        "' </dev/null 2>/dev/null | while IFS= read -r _chg; do\n"
+        f"    b64=$(LANG=en_US.UTF-8 LC_CTYPE=UTF-8 pbpaste 2>/dev/null | head -c {head_cap} | base64 | tr -d '\\r\\n')\n"
+        f"    if [ -n \"$b64\" ] && [ \"${{#b64}}\" -le {max_b64_len} ]; then\n"
+        "      printf 'GUEST %s\\n' \"$b64\"\n"
+        "    fi\n"
+        "  done\n"
+        ") &\n"
+        "wpid=$!\n"
+        "cleanup_guest() {\n"
+        "  pkill -P \"$wpid\" 2>/dev/null || true\n"
+        "  kill \"$wpid\" 2>/dev/null || true\n"
+        "  wait \"$wpid\" 2>/dev/null || true\n"
+        "}\n"
+        "trap cleanup_guest EXIT INT TERM HUP\n"
+        "while IFS= read -r line; do\n"
+        "  case \"$line\" in\n"
+        "    SET\\ *)\n"
+        "      b64=${line#SET }\n"
+        "      printf '%s' \"$b64\" | $B64D 2>/dev/null | LANG=en_US.UTF-8 LC_CTYPE=UTF-8 pbcopy 2>/dev/null || true\n"
+        "      ;;\n"
+        "    QUIT)\n"
+        "      break\n"
+        "      ;;\n"
+        "  esac\n"
+        "done\n"
+    )
+
+
+def _pick_host_text_mime(wl_paste_bin: str, timeout: float = 1.5) -> str | None:
+    """Inspect offered Wayland MIME types to avoid reading large binary/image offers."""
+    try:
+        res = subprocess.run(
+            [wl_paste_bin, "--list-types"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    offered = {
+        line.strip()
+        for line in res.stdout.decode("utf-8", errors="ignore").splitlines()
+        if line.strip()
+    }
+    if not offered:
+        return None
+    for mime in PREFERRED_MIMES:
+        if mime in offered:
+            return mime
+    return None
+
+
+def read_host_clipboard(
+    wl_paste_bin: str,
+    *,
+    max_bytes: int = MAX_CLIP_BYTES,
+    timeout: float = 2.0,
+) -> bytes | None:
+    """Read host Wayland plain-text clipboard into memory with a strict byte cap."""
+    mime = _pick_host_text_mime(wl_paste_bin, timeout=min(timeout, 1.5))
+    if mime is None:
+        return None
+
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            [wl_paste_bin, "--no-newline", "--type", mime],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        deadline = time.monotonic() + timeout
+        while total < limit:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                proc.kill()
+                proc.wait(timeout=1.0)
+                return None
+            ready, _, _ = select.select([fd], [], [], rem)
+            if not ready:
+                continue
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            proc.kill()
+            proc.wait(timeout=1.0)
+            return None
+        proc.wait(timeout=max(0.2, deadline - time.monotonic()))
+        if proc.returncode != 0:
+            return None
+        return b"".join(chunks)
+    except (OSError, subprocess.TimeoutExpired):
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except OSError:
+                pass
+        return None
+
+
+def write_host_clipboard(
+    wl_copy_bin: str,
+    data: bytes,
+    *,
+    timeout: float = 2.0,
+) -> bool:
+    """Write UTF-8 text to the host Wayland clipboard via wl-copy (never blocks on forked child)."""
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            [wl_copy_bin, "--type", "text/plain;charset=utf-8"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(data)
+        proc.stdin.close()
+        proc.wait(timeout=timeout)
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except OSError:
+                pass
+        return False
+
+
+def decode_guest_clip_line(line: bytes, max_bytes: int = MAX_CLIP_BYTES) -> bytes | None:
+    """Decode one `GUEST <b64>` protocol line, enforcing cap and UTF-8 validity."""
+    if not line.startswith(b"GUEST "):
+        return None
+    b64_part = line[6:].strip()
+    max_b64_len = ((max_bytes + 2) // 3) * 4
+    if not b64_part or len(b64_part) > max_b64_len:
+        return None
+    try:
+        raw = base64.b64decode(b64_part, validate=True)
+    except Exception:
+        return None
+    return validate_clipboard_bytes(raw, max_bytes)
+
+
+def encode_set_clip_line(data: bytes) -> bytes:
+    """Encode validated UTF-8 bytes into one `SET <b64>\\n` protocol line."""
+    return b"SET " + base64.b64encode(data) + b"\n"
+
+
+class DesktopClipBridge:
+    """Manages one persistent guest SSH session + host wl-paste/wl-copy loop."""
+
+    def __init__(
+        self,
+        *,
+        guest_sh: str,
+        ssh_port: int,
+        wl_paste_bin: str = "wl-paste",
+        wl_copy_bin: str = "wl-copy",
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
+        max_bytes: int = MAX_CLIP_BYTES,
+        reconnect: bool = True,
+        host_reader: Callable[[], bytes | None] | None = None,
+        host_writer: Callable[[bytes], bool] | None = None,
+    ) -> None:
+        self.guest_sh = guest_sh
+        self.ssh_port = ssh_port
+        self.wl_paste_bin = wl_paste_bin
+        self.wl_copy_bin = wl_copy_bin
+        self.poll_interval = max(0.05, float(poll_interval))
+        self.max_bytes = max_bytes
+        self.reconnect = reconnect
+        self.state = ClipboardSyncState(max_bytes=max_bytes)
+        self._stop = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._ssh_proc: subprocess.Popen[bytes] | None = None
+        self._host_reader = host_reader or (
+            lambda: read_host_clipboard(self.wl_paste_bin, max_bytes=self.max_bytes)
+        )
+        self._host_writer = host_writer or (
+            lambda data: write_host_clipboard(self.wl_copy_bin, data)
+        )
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._terminate_ssh()
+
+    def _terminate_ssh(self) -> None:
+        with self._proc_lock:
+            proc = self._ssh_proc
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None and not proc.stdin.closed:
+                try:
+                    proc.stdin.write(b"QUIT\n")
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except OSError:
+                    pass
+
+    def _spawn_ssh(self) -> subprocess.Popen[bytes]:
+        env = dict(os.environ)
+        env["CORONA_SSH_PORT"] = str(self.ssh_port)
+        script = build_guest_loop_script(
+            poll_interval=self.poll_interval,
+            max_bytes=self.max_bytes,
+        )
+        return subprocess.Popen(
+            [self.guest_sh, "ssh", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+
+    def _guest_reader_loop(self, proc: subprocess.Popen[bytes]) -> None:
+        assert proc.stdout is not None
+        max_line = ((self.max_bytes + 2) // 3) * 4 + 32
+        while not self._stop.is_set():
+            line = proc.stdout.readline(max_line + 1)
+            if not line:
+                break
+            if len(line) > max_line and not line.endswith(b"\n"):
+                # Drain remainder of oversized line without buffering it.
+                while True:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk or b"\n" in chunk:
+                        break
+                continue
+            if line.strip() == b"READY":
+                _log("guest clipboard loop ready")
+                continue
+            raw = decode_guest_clip_line(line, self.max_bytes)
+            if raw is None:
+                continue
+            to_host = self.state.on_guest_clipboard(raw)
+            if to_host is not None:
+                if self._host_writer(to_host):
+                    _log(f"synced guest -> host ({len(to_host)} bytes)")
+
+    def _send_to_guest(self, proc: subprocess.Popen[bytes], data: bytes) -> bool:
+        if proc.stdin is None or proc.stdin.closed or proc.poll() is not None:
+            return False
+        try:
+            proc.stdin.write(encode_set_clip_line(data))
+            proc.stdin.flush()
+            return True
+        except OSError:
+            return False
+
+    def run(self) -> int:
+        # Seed initial host clipboard so startup does not overwrite macOS pasteboard.
+        self.state.seed_host(self._host_reader())
+        backoff = 1.0
+        while not self._stop.is_set():
+            try:
+                proc = self._spawn_ssh()
+            except OSError as exc:
+                _log(f"failed to launch guest ssh ({exc})")
+                if not self.reconnect:
+                    return 1
+                self._stop.wait(backoff)
+                backoff = min(5.0, backoff * 2.0)
+                continue
+
+            with self._proc_lock:
+                self._ssh_proc = proc
+
+            reader = threading.Thread(
+                target=self._guest_reader_loop,
+                args=(proc,),
+                daemon=True,
+            )
+            reader.start()
+
+            while not self._stop.is_set() and proc.poll() is None and reader.is_alive():
+                raw = self._host_reader()
+                to_guest = self.state.on_host_clipboard(raw)
+                if to_guest is not None:
+                    if self._send_to_guest(proc, to_guest):
+                        _log(f"synced host -> guest ({len(to_guest)} bytes)")
+                    else:
+                        break
+                self._stop.wait(self.poll_interval)
+
+            self._terminate_ssh()
+            reader.join(timeout=2.0)
+            with self._proc_lock:
+                self._ssh_proc = None
+
+            if self._stop.is_set() or not self.reconnect:
+                break
+            _log(f"guest ssh disconnected; reconnecting in {backoff:.1f}s")
+            self._stop.wait(backoff)
+            backoff = min(5.0, backoff * 2.0)
+
+        return 0
+
+
+def _write_pid_file(pid_file: Path) -> None:
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pid_file.with_name(f"{pid_file.name}.tmp.{os.getpid()}")
+    tmp.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    tmp.replace(pid_file)
+
+
+def _remove_own_pid_file(pid_file: Path) -> None:
+    try:
+        if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+            pid_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    here = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(
+        description="Bidirectional plain-text clipboard sync for Corona Desktop mode.",
+    )
+    parser.add_argument(
+        "--guest-sh",
+        default=os.environ.get("CORONA_GUEST_SH") or str(here / "guest.sh"),
+        help="Path to scripts/guest.sh",
+    )
+    parser.add_argument(
+        "--ssh-port",
+        type=int,
+        default=int(os.environ.get("CORONA_SSH_PORT") or "2223"),
+        help="Guest SSH port (2223 for macos-nocopy, 2222 for macos)",
+    )
+    parser.add_argument(
+        "--pid-file",
+        default="",
+        help="Optional PID file path (e.g. $CORONA_STATE_DIR/desktop-clip.pid)",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=DEFAULT_POLL_INTERVAL,
+        help="Polling interval in seconds (default: 0.35)",
+    )
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=MAX_CLIP_BYTES,
+        help="Maximum UTF-8 clipboard size in bytes (default: 1048576)",
+    )
+    parser.add_argument(
+        "--wl-paste",
+        default=os.environ.get("CORONA_CLIP_WL_PASTE") or "wl-paste",
+        help="wl-paste executable path",
+    )
+    parser.add_argument(
+        "--wl-copy",
+        default=os.environ.get("CORONA_CLIP_WL_COPY") or "wl-copy",
+        help="wl-copy executable path",
+    )
+    parser.add_argument(
+        "--no-reconnect",
+        action="store_true",
+        help="Exit after guest SSH ends instead of reconnecting",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if not shutil.which(args.wl_paste):
+        _log(f"wl-paste not found ({args.wl_paste}); exiting")
+        return 1
+    if not shutil.which(args.wl_copy):
+        _log(f"wl-copy not found ({args.wl_copy}); exiting")
+        return 1
+    if args.max_bytes <= 0 or args.max_bytes > MAX_CLIP_BYTES:
+        _log(f"invalid --max-bytes (must be 1..{MAX_CLIP_BYTES})")
+        return 2
+
+    pid_path = Path(args.pid_file).expanduser() if args.pid_file else None
+    if pid_path is not None:
+        _write_pid_file(pid_path)
+
+    bridge = DesktopClipBridge(
+        guest_sh=args.guest_sh,
+        ssh_port=args.ssh_port,
+        wl_paste_bin=args.wl_paste,
+        wl_copy_bin=args.wl_copy,
+        poll_interval=args.poll_interval,
+        max_bytes=args.max_bytes,
+        reconnect=not args.no_reconnect,
+    )
+
+    def _on_signal(_signum: int, _frame: object) -> None:
+        bridge.stop()
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    try:
+        _log(f"started (ssh_port={args.ssh_port}, max_bytes={args.max_bytes})")
+        return bridge.run()
+    finally:
+        bridge.stop()
+        if pid_path is not None:
+            _remove_own_pid_file(pid_path)
+        _log("stopped")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
