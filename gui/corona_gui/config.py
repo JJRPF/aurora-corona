@@ -15,6 +15,7 @@ SCHEMA_VERSION = 1
 VALID_THEMES: tuple[str, ...] = ("system", "light", "dark")
 VALID_MAXPX: tuple[str, ...] = ("auto", "0", "2560", "3200", "3840")
 VALID_SCALE: tuple[str, ...] = ("auto", "1", "2")
+VALID_NOCOPY: tuple[str, ...] = ("fast", "on", "off")
 VALID_IDLE_MINUTES: tuple[int, ...] = (0, 10, 20, 30, 60)
 VALID_IDLE_PAUSE_MINUTES: tuple[int, ...] = (0, 5, 15, 30)
 VALID_DISPLAY_QUALITY: tuple[str, ...] = ("native_hidpi", "balanced_3k", "fast_1440p")
@@ -62,6 +63,12 @@ SCALE_LABELS: dict[str, str] = {
     "auto": "Auto",
     "1": "1× Standard",
     "2": "2× HiDPI",
+}
+
+NOCOPY_LABELS: dict[str, str] = {
+    "fast": "Fast",
+    "on": "Standard",
+    "off": "Off (Copy)",
 }
 
 IDLE_LABELS: dict[int, str] = {
@@ -221,6 +228,21 @@ def _coerce_scale(value: Any, default: str = "auto") -> str:
     return default
 
 
+def _coerce_nocopy(value: Any, default: str = "fast") -> str:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    raw = str(value).strip().lower()
+    if raw == "fast":
+        return "fast"
+    if raw in ("on", "1", "true", "nocopy"):
+        return "on"
+    if raw in ("off", "0", "false", "copy"):
+        return "off"
+    return default
+
+
 def infer_display_quality(maxpx: str, scale: str) -> str:
     """Infer the closest Seamless Mode display quality preset from maxpx/scale."""
     m = _coerce_maxpx(maxpx)
@@ -316,6 +338,7 @@ class CoronaConfig:
     display_quality: str = "fast_1440p"
     maxpx: str = "auto"
     scale: str = "auto"
+    nocopy: str = "fast"
     hud_enabled: bool = False
     # VM & Resources
     ram_gb: int = 8
@@ -345,6 +368,7 @@ class CoronaConfig:
             display_quality=_coerce_display_quality(self.display_quality, maxpx, scale),
             maxpx=maxpx,
             scale=scale,
+            nocopy=_coerce_nocopy(self.nocopy),
             hud_enabled=_coerce_bool(self.hud_enabled, False),
             ram_gb=_coerce_ram_gb(self.ram_gb, 8),
             idle_pause_minutes=_coerce_idle_pause_minutes(self.idle_pause_minutes, 15),
@@ -381,12 +405,14 @@ class CoronaConfig:
         )
         maxpx = _coerce_maxpx(data.get("maxpx"), defaults.maxpx)
         scale = _coerce_scale(data.get("scale"), defaults.scale)
+        raw_nocopy = data["nocopy"] if "nocopy" in data else data.get("speed")
         return cls(
             schema_version=SCHEMA_VERSION,
             theme=_coerce_theme(data.get("theme"), defaults.theme),
             display_quality=_coerce_display_quality(data.get("display_quality"), maxpx, scale),
             maxpx=maxpx,
             scale=scale,
+            nocopy=_coerce_nocopy(raw_nocopy, defaults.nocopy),
             hud_enabled=_coerce_bool(data.get("hud_enabled"), defaults.hud_enabled),
             ram_gb=_coerce_ram_gb(data.get("ram_gb"), defaults.ram_gb),
             idle_pause_minutes=_coerce_idle_pause_minutes(
@@ -431,6 +457,7 @@ class CoronaConfig:
             display_quality="fast_1440p",
             maxpx="auto",
             scale="auto",
+            nocopy="fast",
             hud_enabled=False,
             ram_gb=8,
             idle_pause_minutes=15,
@@ -473,6 +500,7 @@ class CoronaConfig:
             "display_quality": self.display_quality,
             "maxpx": self.maxpx,
             "scale": self.scale,
+            "nocopy": self.nocopy,
             "hud_enabled": self.hud_enabled,
             "ram_gb": self.ram_gb,
             "idle_pause_minutes": self.idle_pause_minutes,
