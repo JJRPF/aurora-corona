@@ -806,8 +806,51 @@ stop_local_client_and_tunnel() {
   rm -f "$S/tunnel.pid"
 }
 
+stop_desktop_clip() {
+  local cp i
+  cp=$(cat "$S/desktop-clip.pid" 2>/dev/null)
+  if pid_alive "$cp"; then
+    kill -- -"$cp" 2>/dev/null || kill "$cp" 2>/dev/null || true
+    for i in $(seq 20); do pid_alive "$cp" || break; nap 0.1; done
+    pid_alive "$cp" && { kill -KILL -- -"$cp" 2>/dev/null || kill -KILL "$cp" 2>/dev/null || true; }
+  fi
+  rm -f "$S/desktop-clip.pid"
+}
+
+start_desktop_clip() {
+  local clip_bin wlp wlc clip_pid i
+  clip_bin=${CORONA_DESKTOP_CLIP_BIN:-$_corona_mode_dir/corona-desktop-clip}
+  if [ ! -x "$clip_bin" ]; then
+    say "clipboard sync skipped: $clip_bin not found"
+    return 0
+  fi
+  wlp=${CORONA_CLIP_WL_PASTE:-wl-paste}
+  wlc=${CORONA_CLIP_WL_COPY:-wl-copy}
+  if ! command -v "$wlp" >/dev/null 2>&1 || ! command -v "$wlc" >/dev/null 2>&1; then
+    say "clipboard sync skipped: wl-paste/wl-copy not found"
+    return 0
+  fi
+  stop_desktop_clip
+  (
+    declare -F close_extra_fds >/dev/null 2>&1 && close_extra_fds
+    exec setsid env CORONA_SSH_PORT="$(vm_ssh_port "$VM")" \
+      "$clip_bin" --guest-sh "$GS" --ssh-port "$(vm_ssh_port "$VM")" --pid-file "$S/desktop-clip.pid"
+  ) </dev/null >"$S/desktop-clip.log" 2>&1 &
+  clip_pid=$!
+  echo "$clip_pid" > "$S/desktop-clip.pid"
+  for i in $(seq 10); do
+    pid_alive "$clip_pid" || break
+    nap 0.02
+  done
+  if ! pid_alive "$clip_pid"; then
+    rm -f "$S/desktop-clip.pid"
+    say "warning: desktop clipboard sync did not stay running ($(tail -n 2 "$S/desktop-clip.log" 2>/dev/null | tr '\n' ' '))"
+  fi
+}
+
 stop_session() {
   local clean_handoff=0 old_pid i cur_vm
+  stop_desktop_clip
   old_pid=$(cat "$S/open.pid" 2>/dev/null)
   [ -n "$old_pid" ] || old_pid=$(state_read owner_pid)
   if [ -n "$old_pid" ] && [ "$old_pid" != "$$" ] && pid_is_corona "$old_pid"; then
@@ -838,11 +881,12 @@ stop_session() {
 # ---- corona desktop ----
 cmd_desktop() {
   load_corona_config
-  local fs=0 nocopy=0 fast=0 nocopy_set=0 nocopy_from_cfg=0 stats=0 cur_vm speed comp
+  local fs=0 clip=0 nocopy=0 fast=0 nocopy_set=0 nocopy_from_cfg=0 stats=0 cur_vm speed comp
   local scale="" maxpx="auto" maxpx_explicit=0 scale_explicit=0 idle_stop_min="" env_nc bval
   # 1) config.json defaults
   [ -n "$CFG_SCALE" ] && scale=$CFG_SCALE
   [ -n "$CFG_MAXPX" ] && maxpx=$CFG_MAXPX
+  [ -n "$CFG_CLIPBOARD" ] && clip=$CFG_CLIPBOARD
   [ -n "$CFG_STATS" ] && stats=$CFG_STATS
   [ -n "$CFG_IDLE_STOP_MIN" ] && idle_stop_min=$CFG_IDLE_STOP_MIN
   if [ -n "$CFG_NOCOPY" ]; then
@@ -857,6 +901,7 @@ cmd_desktop() {
     if [ "${CORONA_SCALE,,}" = "auto" ]; then scale=""; else scale=$CORONA_SCALE; fi
   fi
   [ -n "${CORONA_MAX_PX:-}" ] && maxpx=$CORONA_MAX_PX
+  if [ -n "${CORONA_CLIPBOARD:-}" ] && bval=$(_corona_parse_bool "$CORONA_CLIPBOARD"); then clip=$bval; fi
   if [ -n "${CORONA_STATS:-}" ] && bval=$(_corona_parse_bool "$CORONA_STATS"); then stats=$bval; fi
   [ -n "${CORONA_IDLE_STOP_MIN:-}" ] && idle_stop_min=$CORONA_IDLE_STOP_MIN
   env_nc=${CORONA_NOCOPY:-${CORONA_SPEED:-}}
@@ -873,6 +918,8 @@ cmd_desktop() {
     case $1 in
       --fullscreen|fullscreen=on|fullscreen=1|fullscreen) fs=1;;
       fullscreen=off|fullscreen=0) fs=0;;
+      --clipboard) clip=1;;
+      --no-clipboard) clip=0;;
       --stats) stats=1;;
       --no-stats) stats=0;;
       maxpx=*) maxpx=${1#maxpx=}; maxpx_explicit=1;;
@@ -883,8 +930,8 @@ cmd_desktop() {
       nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;;
       nocopy=*) say "nocopy must be on, fast or off"; exit 2;;
       idle-stop=*|idle_stop_min=*) idle_stop_min=${1#*=};;
-      -h|--help) echo "usage: corona desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2|auto] [nocopy=fast|on|off]"; exit 0;;
-      *) say "unknown option for desktop: $1"; echo "usage: corona desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2|auto] [nocopy=fast|on|off]" >&2; exit 2;;
+      -h|--help) echo "usage: corona desktop [--fullscreen] [--clipboard|--no-clipboard] [--stats] [maxpx=N|auto] [scale=1|2|auto] [nocopy=fast|on|off]"; exit 0;;
+      *) say "unknown option for desktop: $1"; echo "usage: corona desktop [--fullscreen] [--clipboard|--no-clipboard] [--stats] [maxpx=N|auto] [scale=1|2|auto] [nocopy=fast|on|off]" >&2; exit 2;;
     esac
     shift
   done
@@ -940,6 +987,7 @@ cmd_desktop() {
     exit 1
   fi
   sync_desktop_display "$fs"
+  [ "$clip" = 1 ] && start_desktop_clip
   state_write desktop "" "$VM" "$speed" "$fs" ""
   lock_release
   trap - EXIT INT TERM
@@ -1023,6 +1071,7 @@ cmd_stop() {
   lock_acquire
   trap 'lock_release' EXIT INT TERM
   stop_session
+  stop_desktop_clip
   if vm_running macos; then
     CORONA_SSH_PORT=2222 guest_desktop_prefs
     stop_vm macos 2222
@@ -1032,7 +1081,7 @@ cmd_stop() {
     stop_vm "$NCVM" "$NCPORT"
   fi
   vm_running "$NCVM" || rm -f "$NCSOCK"
-  rm -f "$STATE_FILE" "$S/open.pid" "$S/win.pid" "$S/tunnel.pid"
+  rm -f "$STATE_FILE" "$S/open.pid" "$S/win.pid" "$S/tunnel.pid" "$S/desktop-clip.pid"
   lock_release
   trap - EXIT INT TERM
 }

@@ -11,3 +11,4 @@ hl.monitor({ output = "HEADLESS-1", mode = "1920x1080@60", position = "0x0", sca
 require("default.hypr.looknfeel")     -- dwindle, gaps_in 5, gaps_out 10, border 2, animations
 require("default.hypr.windows")       -- Omarchy's window rules
 require("hypr.looknfeel")             -- the user's own overrides
+hl.config({ xwayland = { enabled = false } }) -- never clobber host /tmp/.X11-unix/X0

@@ -12,7 +12,7 @@
 #define BAR_H 30            /* points */
 #define BAR_REST_NS 100000000ull
 #define BAR_HIDE_NS 500000000ull
-enum { BAR_AUTO, BAR_ALWAYS, BAR_OFF };
+enum { BAR_AUTO = CORONA_BAR_AUTO, BAR_ALWAYS = CORONA_BAR_ALWAYS, BAR_OFF = CORONA_BAR_OFF };
 static int bar_mode = BAR_AUTO; static struct wl_subcompositor *subc;
 static struct { double bg[3], fg[3], accent[3]; char font[64]; } theme = { {0.08, 0.09, 0.15}, {0.9, 0.89, 0.93}, {0.95, 0.45, 0.35}, "monospace" };
 static int theme_ifd = -1;
@@ -81,7 +81,7 @@ static const struct wl_buffer_listener bar_buf_l = { bar_release };
 static void bar_draw(struct win *w) {
 	struct bar *b = bar_of(w); if (!b->vis || w->kind != CW_KIND_TOPLEVEL || !w->surf || !subc) return;
 	int sc = host_chrome_scale(w), cw = 0, ch = 0; win_content_pts(w, &cw, &ch);
-	int tw = w->pend_w > 0 ? w->pend_w : to_host_pt(cw); if (tw < 120) return;
+	int tw = w->pend_w > 0 ? w->pend_w : to_host_pt_w(w, cw); if (tw < 120) return;
 	if (!b->s) { b->s = wl_compositor_create_surface(comp); b->sub = wl_subcompositor_get_subsurface(subc, b->s, w->surf); wl_subsurface_set_position(b->sub, 0, 0); wl_subsurface_set_desync(b->sub); b->owner = w; }
 	b->w_pts = tw; int pw = tw * sc, ph = BAR_H * sc, stride = pw * 4; size_t size = (size_t)stride * (size_t)ph;
 	int fd = memfd_create("corona-bar", MFD_CLOEXEC); if (fd < 0 || ftruncate(fd, (off_t)size) < 0) { if (fd >= 0) close(fd); return; }
@@ -98,14 +98,19 @@ static void bar_draw(struct win *w) {
 		cairo_set_source_rgb(cr, theme.fg[0], theme.fg[1], theme.fg[2]); cairo_move_to(cr, x, (BAR_H - lh) / 2.0 - 0.5); pango_cairo_show_layout(cr, ly);
 		b->mx0[b->nm] = x - 8; b->mx1[b->nm] = x + lw + 8; b->nm++; x += lw + 16;
 	}
-	/* right side: float/tile, full screen, close (drawn with lines, no icon font needed) */
-	for (int i = 0; i < 3; i++) {
-		int bx = tw - 10 - (3 - i) * 28; b->bx[i] = bx; double cx = bx + 14, cy = BAR_H / 2.0;
-		if (b->hover == 100 + i) { cairo_set_source_rgba(cr, theme.accent[0], theme.accent[1], theme.accent[2], 0.35); cairo_rectangle(cr, bx + 1, 3, 26, BAR_H - 7); cairo_fill(cr); }
-		cairo_set_source_rgb(cr, theme.fg[0], theme.fg[1], theme.fg[2]); cairo_set_line_width(cr, 1.3);
-		if (i == 0) { cairo_rectangle(cr, cx - 6, cy - 3, 8, 7); cairo_stroke(cr); cairo_rectangle(cr, cx - 2, cy - 6.5, 8, 7); cairo_stroke(cr); }
-		else if (i == 1) { double a = 6, s = 3; cairo_move_to(cr, cx - a, cy - a + s); cairo_line_to(cr, cx - a, cy - a); cairo_line_to(cr, cx - a + s, cy - a); cairo_move_to(cr, cx + a - s, cy - a); cairo_line_to(cr, cx + a, cy - a); cairo_line_to(cr, cx + a, cy - a + s); cairo_move_to(cr, cx + a, cy + a - s); cairo_line_to(cr, cx + a, cy + a); cairo_line_to(cr, cx + a - s, cy + a); cairo_move_to(cr, cx - a + s, cy + a); cairo_line_to(cr, cx - a, cy + a); cairo_line_to(cr, cx - a, cy + a - s); cairo_stroke(cr); }
-		else { cairo_move_to(cr, cx - 5, cy - 5); cairo_line_to(cr, cx + 5, cy + 5); cairo_move_to(cr, cx + 5, cy - 5); cairo_line_to(cr, cx - 5, cy + 5); cairo_stroke(cr); }
+	/* right side: float/tile, full screen, close — drawn only in tiling/fullscreen mode without WM SSD so
+	 * floating windows never duplicate the WM/DE's native titlebar controls while keeping macOS menus clickable. */
+	if (corona_bar_draw_win_controls(w->tiled, w->fs, wm_ssd)) {
+		for (int i = 0; i < 3; i++) {
+			int bx = tw - 10 - (3 - i) * 28; b->bx[i] = bx; double cx = bx + 14, cy = BAR_H / 2.0;
+			if (b->hover == 100 + i) { cairo_set_source_rgba(cr, theme.accent[0], theme.accent[1], theme.accent[2], 0.35); cairo_rectangle(cr, bx + 1, 3, 26, BAR_H - 7); cairo_fill(cr); }
+			cairo_set_source_rgb(cr, theme.fg[0], theme.fg[1], theme.fg[2]); cairo_set_line_width(cr, 1.3);
+			if (i == 0) { cairo_rectangle(cr, cx - 6, cy - 3, 8, 7); cairo_stroke(cr); cairo_rectangle(cr, cx - 2, cy - 6.5, 8, 7); cairo_stroke(cr); }
+			else if (i == 1) { double a = 6, s = 3; cairo_move_to(cr, cx - a, cy - a + s); cairo_line_to(cr, cx - a, cy - a); cairo_line_to(cr, cx - a + s, cy - a); cairo_move_to(cr, cx + a - s, cy - a); cairo_line_to(cr, cx + a, cy - a); cairo_line_to(cr, cx + a, cy - a + s); cairo_move_to(cr, cx + a, cy + a - s); cairo_line_to(cr, cx + a, cy + a); cairo_line_to(cr, cx + a - s, cy + a); cairo_move_to(cr, cx - a + s, cy + a); cairo_line_to(cr, cx - a, cy + a); cairo_line_to(cr, cx - a, cy + a - s); cairo_stroke(cr); }
+			else { cairo_move_to(cr, cx - 5, cy - 5); cairo_line_to(cr, cx + 5, cy + 5); cairo_move_to(cr, cx + 5, cy - 5); cairo_line_to(cr, cx - 5, cy + 5); cairo_stroke(cr); }
+		}
+	} else {
+		for (int i = 0; i < 3; i++) b->bx[i] = -1000;
 	}
 	g_object_unref(ly); pango_font_description_free(fd2); cairo_destroy(cr); cairo_surface_flush(cs); cairo_surface_destroy(cs);
 	struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t)size); struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, pw, ph, stride, WL_SHM_FORMAT_XRGB8888); wl_shm_pool_destroy(pool); close(fd); munmap(mem, size);
@@ -139,7 +144,11 @@ static void bar_main_motion(struct win *w, int x, int y) {
 	struct bar *b = bar_of(w);
 	if (b->vis && menu_is_open(w) && y >= 0 && y < BAR_H) { bar_motion(b, x); return; }
 	if (bar_mode != BAR_AUTO) return;
-	if (y >= 0 && y < 8 && !b->vis) { if (!b->rest_ns) b->rest_ns = now_ns(); } else b->rest_ns = 0;
+	if (!corona_bar_auto_hover_allowed(bar_mode, w->tiled, w->fs, wm_ssd)) {
+		b->rest_ns = 0;
+	} else {
+		if (y >= 0 && y < 8 && !b->vis) { if (!b->rest_ns) b->rest_ns = now_ns(); } else b->rest_ns = 0;
+	}
 	if (b->vis) { if (y > BAR_H + 6) { if (!b->leave_ns) b->leave_ns = now_ns(); } else b->leave_ns = 0; }
 }
 static void bar_pointer_gone(struct win *w) { struct bar *b = bar_of(w); b->rest_ns = 0; if (b->hover) { b->hover = 0; if (b->vis) bar_draw(w); } if (b->vis && !b->leave_ns) b->leave_ns = now_ns(); }
@@ -150,8 +159,11 @@ static void bar_tick(void) {
 		if (!wins[i].used || wins[i].kind != CW_KIND_TOPLEVEL) continue;
 		struct bar *b = &bars[i]; struct win *w = &wins[i];
 		if (bar_mode == BAR_ALWAYS && !b->vis && w->configured && w->fw > 0) { bar_show(w); continue; }
-		if (b->vis) { int cw = 0, ch = 0; win_content_pts(w, &cw, &ch); int tw = w->pend_w > 0 ? w->pend_w : to_host_pt(cw); if (tw != b->w_pts) { b->ign_ns = t + 300000000ull; bar_draw(w); if (bar_ptr == b) bar_motion(b, b->px); } }      /* the tile was resized (full screen, floating): lay the bar out again, its buttons moved */
-		if (b->rest_ns && t - b->rest_ns >= BAR_REST_NS) bar_show(w);
+		if (b->vis) { int cw = 0, ch = 0; win_content_pts(w, &cw, &ch); int tw = w->pend_w > 0 ? w->pend_w : to_host_pt_w(w, cw); if (tw != b->w_pts) { b->ign_ns = t + 300000000ull; bar_draw(w); if (bar_ptr == b) bar_motion(b, b->px); } }      /* the tile was resized (full screen, floating): lay the bar out again, its buttons moved */
+		if (b->rest_ns && t - b->rest_ns >= BAR_REST_NS) {
+			if (corona_bar_auto_hover_allowed(bar_mode, w->tiled, w->fs, wm_ssd)) bar_show(w);
+			else b->rest_ns = 0;
+		}
 		if (bar_mode == BAR_ALWAYS) continue;
 		if (b->hold_ns && t > b->hold_ns) b->hold_ns = 0;
 		if (b->vis && (bar_menu_open(w) || b->hold_ns || bar_ptr == b)) { if (b->leave_ns) b->leave_ns = 0; continue; }
@@ -162,7 +174,7 @@ static void bar_run_float(void) {      /* float/tile has no Wayland request: ask
 	pid_t p = fork(); if (p == 0) { const char *c = getenv("CORONA_FLOAT_CMD"); if (c && *c) execlp("sh", "sh", "-c", c, (char *)NULL); else execlp("hyprctl", "hyprctl", "dispatch", "hl.dsp.window.float({ action = \"toggle\" })", (char *)NULL); _exit(1); }
 	else if (p > 0) { signal(SIGCHLD, SIG_IGN); }
 }
-static int bar_hit(struct bar *b, int x) { for (int i = 0; i < b->nm; i++) if (x >= b->mx0[i] && x < b->mx1[i]) return i + 1; for (int i = 0; i < 3; i++) if (x >= b->bx[i] && x < b->bx[i] + 28) return 100 + i; return 0; }
+static int bar_hit(struct bar *b, int x) { for (int i = 0; i < b->nm; i++) if (x >= b->mx0[i] && x < b->mx1[i]) return i + 1; for (int i = 0; i < 3; i++) if (b->bx[i] >= 0 && x >= b->bx[i] && x < b->bx[i] + 28) return 100 + i; return 0; }
 static void bar_motion(struct bar *b, int x) {
 	struct win *w = b->owner; b->px = x; int h = bar_hit(b, x);
 	if (h != b->hover) { b->hover = h; bar_draw(w); }

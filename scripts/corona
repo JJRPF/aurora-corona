@@ -6,8 +6,8 @@
 #   corona open APP nocopy=on    the same, with the pixels of the macOS windows shown without a copy (GH-11, opt in, off by default): see window/README.md.
 #                             It runs the changed Reims (the VM "macos-nocopy", a copy of the macOS disk) instead of the installed one (the VM "macos"),
 #                             stops the other VM first (one macOS VM at a time), and keeps Reims' own window on a hidden workspace.
-#   corona open APP nocopy=fast  the same, on the track5-mrt-clean build with M2V_NO_FEEDBACK_LOOP=1, M2V_MULTIMIP_FEEDBACK_LOOP=1, M2V_SUBMIT_DEEP=1, M2V_LOCAL_READ=1, M2V_HALF_HOLD_EXT=1, REIMS_PASS_HOIST=1, M2V_SMALL_PASS_MRT=1, REIMS_SMALL_PASS_MRT=1, REIMS_RING_ASYNC_FENCE=1, REIMS_RING_TILED_MOD=1, REIMS_ANSWER_EARLY=late, REIMS_RING_SLOTS=8 and sckidle=stop.
-#   corona desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2] [nocopy=fast|on|off]   show the full macOS desktop in Reims' window, sharing the VM.
+#   corona open APP nocopy=fast  the same, on the desktop-reims-fix build with M2V_NO_FEEDBACK_LOOP=1, M2V_MULTIMIP_FEEDBACK_LOOP=1, M2V_SUBMIT_DEEP=1, M2V_LOCAL_READ=1, M2V_HALF_HOLD_EXT=1, REIMS_PASS_HOIST=1, M2V_SMALL_PASS_MRT=1, REIMS_SMALL_PASS_MRT=1, REIMS_RING_ASYNC_FENCE=1, REIMS_RING_TILED_MOD=1, REIMS_ANSWER_EARLY=late, REIMS_RING_SLOTS=8 and sckidle=stop.
+#   corona desktop [--fullscreen] [--clipboard|--no-clipboard] [--stats] [maxpx=N|auto] [scale=1|2] [nocopy=fast|on|off]   show the full macOS desktop in Reims' window, sharing the VM.
 #   corona gui [...] | corona sync-apps [...] | corona handoff [...] | corona apfs-disk [...] | corona idle [...]
 #   corona status [--json] | corona stop     (stop = shut the VM down cleanly from any state)
 # The helper lives at /private/tmp/winstream because the Screen Recording and Accessibility grants of the test VM are for that path.
@@ -65,7 +65,7 @@ case "${1:-}" in
     exec "$tool" "$@"
     ;;
   -h|--help|help)
-    echo "usage: corona open APP [--fg] [--stats] [maxpx=N|auto] [fps=N] [scale=1|2|auto] [bar=auto|always|off] [--clipboard] [nocopy=on|fast|off] | desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2|auto] [nocopy=fast|on|off] | gui [...] | sync-apps [...] | handoff [...] | apfs-disk [...] | idle [...] | status [--json] | stop"
+    echo "usage: corona open APP [--add] [--fg] [--stats] [maxpx=N|auto] [fps=N] [scale=1|2|auto] [bar=auto|always|off] [--clipboard] [nocopy=on|fast|off] | add APP [--file PATH] [--url URL] | launch APP [--file PATH] [--url URL] | desktop [--fullscreen] [--clipboard|--no-clipboard] [--stats] [maxpx=N|auto] [scale=1|2|auto] [nocopy=fast|on|off] | gui [...] | sync-apps [...] | handoff [...] | apfs-disk [...] | idle [...] | status [--json] | stop"
     exit 0
     ;;
 esac
@@ -74,7 +74,7 @@ GS=${CORONA_GUEST_SH:-$here/guest.sh}; V="python3 -I $here/vmin.py"
 PORT=${CORONA_PORT:-7077}; S=${CORONA_STATE_DIR:-$HOME/.cache/corona}; mkdir -p "$S"
 REIMS=${REIMS_CTL:-$(ls $HOME/.local/opt/reims/pkg/*/bin/reims-ctl 2>/dev/null | tail -1)}
 VM=macos; NCVM=macos-nocopy; NCPORT=2223        # the VM in use: macos (installed Reims) or, with nocopy=on, its copy run with the changed Reims
-NCDIR=${CORONA_NOCOPY_DIR:-$HOME/.local/share/corona-reims-nocopy}; NCSOCK=$S/export.sock
+NCDIR=${CORONA_NOCOPY_DIR:-$HOME/.local/share/corona-reims-nocopy}; NCSOCK=$S/export.sock; CTLSOCK=${CORONA_CTL_SOCK:-$S/ctl.sock}
 QMP=${CORONA_QMP:-$HOME/.local/share/reims-ctl/vms/macos/qmp.sock}
 PWF=${REIMS_PW_FILE:-$HOME/.local/opt/reims/secret/guest-password}
 GH=/Users/testtesttest; D=.corona        # guest home and the helper's directory (relative to it)
@@ -89,7 +89,7 @@ reims_env() { XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:p
 guest_up() { G ssh true 2>/dev/null; }
 # shut a VM down cleanly (guest first, then reims-ctl); $1 = VM name, $2 = its ssh port
 stop_vm() { say "stopping the VM $1 (one macOS VM at a time)"; CORONA_SSH_PORT=$2 "$GS" ssh "sudo -S shutdown -h now" < "$PWF" >/dev/null 2>&1; for i in $(seq 25); do vm_running "$1" || break; sleep 1; done; reims_env stop "$1"; }
-FAST_QEMU=$HOME/.local/share/corona-reims-fps-out/qemu/20261227-182049-track5-mrt-clean-7a01d2171-54a35f733/bin/qemu-system-aarch64
+FAST_QEMU=$HOME/.local/share/corona-reims-fps-out/qemu/20261227-235655-desktop-reims-fix-7a01d2171-4b8c293c3/bin/qemu-system-aarch64
 nocopy_qemu() {
   if [ "${fast:-0}" = 1 ]; then
     q=${CORONA_NOCOPY_QEMU:-$FAST_QEMU}
@@ -116,6 +116,7 @@ ensure_vm() {
         REIMS_VGPU_WINDOW_EXPORT=$NCSOCK \
         REIMS_VGPU_WINDOW_HIDPI=${REIMS_VGPU_WINDOW_HIDPI:-${hidpi:-1}} \
         REIMS_VGPU_WINDOW_BAR=${REIMS_VGPU_WINDOW_BAR:-1} \
+        REIMS_VGPU_WINDOW_GRAB_KEYBOARD="${REIMS_VGPU_WINDOW_GRAB_KEYBOARD:-never}" \
         REIMS_CTL_QEMU=$q \
         M2V_NO_FEEDBACK_LOOP=${M2V_NO_FEEDBACK_LOOP:-1} \
         M2V_MULTIMIP_FEEDBACK_LOOP=${M2V_MULTIMIP_FEEDBACK_LOOP:-1} \
@@ -131,14 +132,14 @@ ensure_vm() {
         REIMS_RING_SLOTS=${REIMS_RING_SLOTS:-8} \
         reims_env start "$VM" >/dev/null 9>&- || exit 1; started_vm=1
       else
-        WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} REIMS_VGPU_WINDOW_EXPORT=$NCSOCK REIMS_VGPU_WINDOW_HIDPI=${REIMS_VGPU_WINDOW_HIDPI:-${hidpi:-1}} REIMS_VGPU_WINDOW_BAR=${REIMS_VGPU_WINDOW_BAR:-1} REIMS_CTL_QEMU=$q reims_env start "$VM" >/dev/null 9>&- || exit 1; started_vm=1
+        WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_LOG=${REIMS_VGPU_LOG:-info} REIMS_VGPU_WINDOW_EXPORT=$NCSOCK REIMS_VGPU_WINDOW_HIDPI=${REIMS_VGPU_WINDOW_HIDPI:-${hidpi:-1}} REIMS_VGPU_WINDOW_BAR=${REIMS_VGPU_WINDOW_BAR:-1} REIMS_VGPU_WINDOW_GRAB_KEYBOARD="${REIMS_VGPU_WINDOW_GRAB_KEYBOARD:-never}" REIMS_CTL_QEMU=$q reims_env start "$VM" >/dev/null 9>&- || exit 1; started_vm=1
       fi
     elif [ "${desktop_window:-0}" = 1 ]; then
       hide_reims
       say "starting the VM (8 GB, 4 CPUs, desktop window)"
-      WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY reims_env start macos >/dev/null 9>&- || exit 1; started_vm=1
+      WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY REIMS_VGPU_WINDOW_GRAB_KEYBOARD="${REIMS_VGPU_WINDOW_GRAB_KEYBOARD:-never}" reims_env start macos >/dev/null 9>&- || exit 1; started_vm=1
     else
-      say "starting the VM (8 GB, 4 CPUs)"; reims_env start macos --headless >/dev/null 9>&- || exit 1; started_vm=1
+      say "starting the VM (8 GB, 4 CPUs)"; REIMS_VGPU_WINDOW_GRAB_KEYBOARD="${REIMS_VGPU_WINDOW_GRAB_KEYBOARD:-never}" reims_env start macos --headless >/dev/null 9>&- || exit 1; started_vm=1
     fi
   fi
   if [ "$started_vm" = 0 ] && G ssh 'who | grep -q console && { pgrep -q caffeinate || (nohup caffeinate -d -i -u -t 28800 >/dev/null 2>&1 &); true; }' >/dev/null 2>&1; then
@@ -210,7 +211,7 @@ session_cleanup() {
     kill -- -"$win_pid" 2>/dev/null || kill "$win_pid" 2>/dev/null || true
     for i in $(seq 20); do pid_alive "$win_pid" || break; sleep 0.1; done
     pid_alive "$win_pid" && { kill -KILL -- -"$win_pid" 2>/dev/null || kill -KILL "$win_pid" 2>/dev/null || true; }
-    [ "$(cat "$S/win.pid" 2>/dev/null)" = "$win_pid" ] && rm -f "$S/win.pid"
+    [ "$(cat "$S/win.pid" 2>/dev/null)" = "$win_pid" ] && rm -f "$S/win.pid" "$CTLSOCK"
   fi
   if [ -n "${tun_pid:-}" ]; then
     kill -- -"$tun_pid" 2>/dev/null || kill "$tun_pid" 2>/dev/null || true
@@ -257,14 +258,122 @@ cmd_watch() {
   watch_loop
 }
 
+_corona_ctl_req() {
+  local line=$1 timeout_s=${2:-12}
+  [ -S "$CTLSOCK" ] || return 1
+  python3 -I - "$CTLSOCK" "$line" "$timeout_s" <<'PY'
+import socket, sys
+sock_path, req, tmo = sys.argv[1], sys.argv[2], float(sys.argv[3])
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(tmo)
+try:
+    s.connect(sock_path)
+    s.sendall((req + "\n").encode("utf-8"))
+    chunks = []
+    while True:
+        b = s.recv(65536)
+        if not b:
+            break
+        chunks.append(b)
+        if b"\n" in b:
+            break
+    data = b"".join(chunks).decode("utf-8", "replace").strip()
+    if not data:
+        sys.exit(1)
+    print(data)
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+# Warm-add an app over the live corona-win control socket.
+# Returns: 0 = warm-launched, 1 = live session rejected/failed, 2 = no live session (caller may fall back to cold open).
+_corona_try_warm_add() {
+  local app=$1 flags=$2 target=$3
+  local st_json
+  st_json=$(_corona_ctl_req "STATUS" 3) || return 2
+  local st_state
+  st_state=$(python3 -I -c '
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    print("bad"); sys.exit(0)
+if not d.get("connected"):
+    print("disconnected")
+elif not d.get("multi_app"):
+    print("unsupported")
+else:
+    print("ready")
+' "$st_json" 2>/dev/null)
+  case "$st_state" in
+    ready) ;;
+    unsupported)
+      say "running session does not advertise multi-app launch (CW_CAP_MULTI_APP); run 'corona open $app' to switch"
+      return 1
+      ;;
+    *)
+      return 2
+      ;;
+  esac
+  local req="LAUNCH"$'\t'"$flags"$'\t'"$app"
+  [ -n "$target" ] && req+=$'\t'"$target"
+  local resp
+  resp=$(_corona_ctl_req "$req" 15) || { say "control socket request failed while launching $app"; return 1; }
+  python3 -I - "$app" "$resp" <<'PY'
+import json, sys
+app, raw = sys.argv[1], sys.argv[2]
+try:
+    d = json.loads(raw)
+except Exception:
+    print(f"corona: invalid control reply for {app}: {raw}", file=sys.stderr)
+    sys.exit(1)
+if d.get("ok"):
+    pid = d.get("pid", 0)
+    detail = d.get("detail") or app
+    print(f"corona: added {detail} (pid={pid})", file=sys.stderr)
+    sys.exit(0)
+err = d.get("detail") or d.get("error") or f"status={d.get('status')}"
+print(f"corona: failed to add {app}: {err}", file=sys.stderr)
+sys.exit(1)
+PY
+}
+
 cmd_open() {
   case "${1:-}" in
     -h|--help)
-      echo "usage: corona open APP [--fg] [--stats] [maxpx=N|auto] [--file GUESTPATH] [--clipboard] [fps=N] [scale=1|2|auto] [bar=auto|always|off] [nocopy=on|fast|off]"
+      echo "usage: corona open APP [--add] [--new] [--background] [--file GUESTPATH] [--url URL] [--fg] [--stats] [maxpx=N|auto] [--clipboard] [fps=N] [scale=1|2|auto] [bar=auto|always|off] [nocopy=on|fast|off]"
       exit 0
       ;;
   esac
-  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--fg] [--stats] [maxpx=N|auto] [--clipboard] [fps=N] [scale=1|2|auto] [bar=auto|always|off] [nocopy=on|fast|off]"; exit 2; }
+  app=$1; shift; [ -n "$app" ] || { echo "usage: corona open APP [--add] [--fg] [--stats] [maxpx=N|auto] [--clipboard] [fps=N] [scale=1|2|auto] [bar=auto|always|off] [nocopy=on|fast|off]"; exit 2; }
+  local add_mode=0 add_new=0 add_bg=0 add_file= add_url=
+  local -a orig_args=("$@")
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --add) add_mode=1 ;;
+      --new|--new-instance) add_new=1 ;;
+      --background|--bg) add_bg=1 ;;
+      --file) shift; add_file=${1:-} ;;
+      --url) shift; add_url=${1:-} ;;
+    esac
+    shift
+  done
+  if [ "$add_mode" = 1 ]; then
+    local lflags=1 target=""
+    [ "$add_bg" = 1 ] && lflags=4
+    [ "$add_new" = 1 ] && lflags=$((lflags | 2))
+    if [ -n "$add_url" ]; then lflags=$((lflags | 16)); target=$add_url
+    elif [ -n "$add_file" ]; then lflags=$((lflags | 8)); target=$add_file; fi
+    local rc=0
+    _corona_try_warm_add "$app" "$lflags" "$target" || rc=$?
+    if [ "$rc" = 0 ]; then exit 0; fi
+    if [ "$rc" = 1 ]; then exit 1; fi
+    # rc=2: no live multi-app session running -> fall through to normal cold open
+  fi
+  set -- "${orig_args[@]}"
   [ -n "$WAYLAND_DISPLAY" ] || { say "no WAYLAND_DISPLAY: run it inside the Wayland session whose tiles you want"; exit 1; }
   win_pid=; tun_pid=; agent_started=0; done_clean=0; switched=0; own_session=0; poll_tmp=
   trap 'switched=1; say "switched to another command"; session_cleanup; exit 0' USR1
@@ -309,7 +418,7 @@ cmd_open() {
   fi
   case "${CORONA_DIRECT_TCP:-0}" in 1|true|on|yes) direct_tcp=1;; esac
   # 3) explicit CLI flag overrides
-  while [ $# -gt 0 ]; do case $1 in nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;; nocopy=fast) nocopy=1; fast=1; nocopy_set=1;; nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;; nocopy=*) say "nocopy must be on, fast or off"; exit 2;; fps=*) fps=${1#fps=};; --fg|--foreground) fg=1;; --stats) stats=1;; --no-stats) stats=0;; maxpx=*) maxpx=${1#maxpx=}; maxpx_explicit=1;; --clipboard) clip=1;; --no-clipboard) clip=0;; --file) shift; file=$1;; --scale) shift; scale=$1; [ "${scale,,}" = "auto" ] && scale=""; scale_explicit=1;; scale=*) scale=${1#scale=}; [ "${scale,,}" = "auto" ] && scale=""; scale_explicit=1;; bar=*) bar=${1#bar=};; idle-stop=*|idle_stop_min=*) idle_stop_min=${1#*=};; esac; shift; done
+  while [ $# -gt 0 ]; do case $1 in --add|--new|--new-instance|--background|--bg) ;; --url) shift ;; nocopy=on|nocopy=1) nocopy=1; fast=0; nocopy_set=1;; nocopy=fast) nocopy=1; fast=1; nocopy_set=1;; nocopy=off|nocopy=0) nocopy=0; fast=0; nocopy_set=1;; nocopy=*) say "nocopy must be on, fast or off"; exit 2;; fps=*) fps=${1#fps=};; --fg|--foreground) fg=1;; --stats) stats=1;; --no-stats) stats=0;; maxpx=*) maxpx=${1#maxpx=}; maxpx_explicit=1;; --clipboard) clip=1;; --no-clipboard) clip=0;; --file) shift; file=$1;; --scale) shift; scale=$1; [ "${scale,,}" = "auto" ] && scale=""; scale_explicit=1;; scale=*) scale=${1#scale=}; [ "${scale,,}" = "auto" ] && scale=""; scale_explicit=1;; bar=*) bar=${1#bar=};; idle-stop=*|idle_stop_min=*) idle_stop_min=${1#*=};; esac; shift; done
   case $bar in auto|always|off) ;; *) say "bar must be auto, always or off"; exit 1;; esac
   validate_display_opts
   export CORONA_MAX_PX="$maxpx"
@@ -346,14 +455,17 @@ cmd_open() {
     local -a win_env=()
     [ "$stats" = 1 ] || win_env+=(-u CORONA_STATS)
     [ -n "${guest_zoom:-}" ] || win_env+=(-u CORONA_GUEST_ZOOM)
+    [ -n "${dispspec:-}" ] || win_env+=(-u CORONA_GUEST_DISP)
     win_env+=(
       CORONA_NOCOPY_OFFFILE="$S/nocopy.off"
       CORONA_NOCOPY_SOCK="$( [ $nocopy = 1 ] && echo "$NCSOCK" )"
+      CORONA_CTL_SOCK="$CTLSOCK"
       CORONA_BAR="$bar"
       CORONA_CLIPBOARD="$clip"
     )
     [ "$stats" = 1 ] && win_env+=(CORONA_STATS=1)
     [ -n "${guest_zoom:-}" ] && win_env+=(CORONA_GUEST_ZOOM="$guest_zoom")
+    [ -n "${dispspec:-}" ] && win_env+=(CORONA_GUEST_DISP="$dispspec")
     ( close_extra_fds; exec setsid env "${win_env[@]}" "$cwin" "$PORT" ) </dev/null >"$S/win.log" 2>&1 & win_pid=$!; echo "$win_pid" > "$S/win.pid"
     for i in $(seq 30); do ss -ltn 2>/dev/null | grep -q ":$PORT " && break; pid_alive "$win_pid" || break; nap 0.1; done
     pid_alive "$win_pid" || { say "the host client did not start: $(tail -n 3 "$S/win.log")"; exit 1; }
@@ -525,11 +637,31 @@ cmd_open() {
   say "$app is on the screen"
   exit 0
 }
+cmd_catalog() {
+  local flags=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help) echo "usage: corona catalog [--icons]"; exit 0 ;;
+      --icons) flags=$((flags | 4)) ;;
+    esac
+    shift
+  done
+  _corona_ctl_req "CATALOG $flags" 15 || { say "no live Corona session control socket ($CTLSOCK)"; exit 1; }
+}
+
 case $1 in
   open) shift; cmd_open "$@";;
+  add|launch)
+    shift
+    case "${1:-}" in
+      ""|-h|--help) echo "usage: corona add APP [--file GUESTPATH] [--url URL] [--new] [--background]"; exit 0 ;;
+    esac
+    cmd_open "$1" --add "${@:2}"
+    ;;
+  catalog) shift; cmd_catalog "$@";;
   _watch) shift; cmd_watch "$@";;
   desktop) shift; cmd_desktop "$@";;
   status) shift; cmd_status "$@";;
   stop) cmd_stop;;
-  *) echo "usage: corona open APP [--fg] [--stats] [maxpx=N|auto] [fps=N] [scale=1|2|auto] [bar=auto|always|off] [--clipboard] [nocopy=on|fast|off] | desktop [--fullscreen] [--stats] [maxpx=N|auto] [scale=1|2|auto] [nocopy=fast|on|off] | gui [...] | sync-apps [...] | handoff [...] | apfs-disk [...] | idle [...] | status [--json] | stop"; exit 2;;
+  *) echo "usage: corona open APP [--add] [--fg] [--stats] [maxpx=N|auto] [fps=N] [scale=1|2|auto] [bar=auto|always|off] [--clipboard] [nocopy=on|fast|off] | add APP [--file PATH] [--url URL] | launch APP [--file PATH] [--url URL] | desktop [--fullscreen] [--clipboard|--no-clipboard] [--stats] [maxpx=N|auto] [scale=1|2|auto] [nocopy=fast|on|off] | gui [...] | sync-apps [...] | handoff [...] | apfs-disk [...] | idle [...] | status [--json] | stop"; exit 2;;
 esac

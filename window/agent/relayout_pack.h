@@ -12,13 +12,15 @@
 #include "../agent-app/packer.h"
 
 struct relayout_item {
-	uint32_t id;       /* guest window ID */
-	uint32_t pid;      /* owning app PID */
-	int32_t  w;        /* current window width (points) */
-	int32_t  h;        /* current window height (points) */
-	int32_t  lx;       /* out: packed top-left X (points) */
-	int32_t  ly;       /* out: packed top-left Y (points) */
-	int      no_space; /* out: 1 if window did not fit cleanly, else 0 */
+	uint32_t id;         /* guest window ID */
+	uint32_t pid;        /* owning app PID */
+	int32_t  w;          /* current window width (points) */
+	int32_t  h;          /* current window height (points) */
+	int32_t  lx;         /* out: packed top-left X (points) */
+	int32_t  ly;         /* out: packed top-left Y (points) */
+	int      no_space;   /* out: 1 if window did not fit cleanly, else 0 */
+	uint32_t focused;    /* in: 1 if focused and fits canvas, else 0 */
+	uint32_t order_hint; /* in: higher = more recently focused/opened */
 };
 
 static inline int relayout_pack_toplevels(int32_t disp_w, int32_t disp_h,
@@ -46,12 +48,12 @@ static inline int relayout_pack_toplevels(int32_t disp_w, int32_t disp_h,
 			.app_id     = items[i].pid,
 			.w          = items[i].w,
 			.h          = items[i].h,
-			.focused    = false,
+			.focused    = items[i].focused != 0,
 			.is_popup   = false,
 			.parent_id  = 0,
 			.rel_x      = 0,
 			.rel_y      = 0,
-			.order_hint = 0
+			.order_hint = items[i].order_hint
 		};
 	}
 

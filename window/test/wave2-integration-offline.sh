@@ -32,8 +32,8 @@ check() {
 
 echo "=== 0. Syntax and SPDX checks ==="
 check "bash -n scripts/corona" 'bash -n "$CORONA"'
-check "scripts/corona FAST_QEMU points to promoted Track 5 track5-mrt-clean build" '
-  grep -q "^FAST_QEMU=\$HOME/.local/share/corona-reims-fps-out/qemu/20261227-182049-track5-mrt-clean-7a01d2171-54a35f733/bin/qemu-system-aarch64$" "$CORONA"
+check "scripts/corona FAST_QEMU points to promoted desktop-reims-fix build" '
+  grep -q "^FAST_QEMU=\$HOME/.local/share/corona-reims-fps-out/qemu/20261227-235655-desktop-reims-fix-7a01d2171-4b8c293c3/bin/qemu-system-aarch64$" "$CORONA"
 '
 check "bash -n scripts/corona-mode.sh" 'bash -n "$MODE_SH"'
 check "bash -n linux/compositor.sh" 'bash -n "$root/linux/compositor.sh"'
@@ -99,7 +99,11 @@ assert build_open_argv("Safari", cfg, corona_bin=corona_bin, nocopy="fast") == [
     corona_bin, "open", "Safari", "maxpx=3200", "scale=2", "--clipboard", "--stats", "nocopy=fast"
 ]
 assert build_desktop_argv(cfg, corona_bin=corona_bin, fullscreen=True, nocopy="fast") == [
-    corona_bin, "desktop", "--fullscreen", "maxpx=3200", "scale=2", "--stats", "nocopy=fast"
+    corona_bin, "desktop", "--fullscreen", "maxpx=3200", "scale=2", "--clipboard", "--stats", "nocopy=fast"
+]
+cfg_noclip = CoronaConfig(maxpx="2560", scale="auto", hud_enabled=False, clipboard_sync=False)
+assert build_desktop_argv(cfg_noclip, corona_bin=corona_bin, fullscreen=False, nocopy="fast") == [
+    corona_bin, "desktop", "maxpx=2560", "--no-clipboard", "nocopy=fast"
 ]
 assert build_status_argv(corona_bin=corona_bin) == [corona_bin, "status", "--json"]
 assert build_stop_argv(corona_bin=corona_bin) == [corona_bin, "stop"]

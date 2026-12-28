@@ -18,7 +18,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifndef CORONA_FREESTANDING
 #include <string.h>
+#endif
 #include "../proto.h"
 
 #define CW_HANDOFF_PROTO_VERSION 2u

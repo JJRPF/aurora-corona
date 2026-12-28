@@ -30,6 +30,7 @@ from .views import (  # noqa: E402
     present_shortcuts_dialog,
     present_wizard_dialog,
 )
+from .views.apps import describe_vm_status  # noqa: E402
 
 SIDEBAR_PAGES: tuple[str, ...] = ("apps", "settings", "diagnostics")
 VALID_CAPTURE_PAGES: tuple[str, ...] = ("apps", "settings", "wizard", "diagnostics", "shortcuts")
@@ -218,7 +219,7 @@ class CoronaWindow(Adw.ApplicationWindow):
 
         if not backend.is_demo:
             backend.refresh_status()
-            self._status_timer_id = GLib.timeout_add_seconds(8, self._on_poll_status)
+            self._status_timer_id = GLib.timeout_add_seconds(3, self._on_poll_status)
 
         self.connect("close-request", self._on_close_request)
 
@@ -281,10 +282,11 @@ class CoronaWindow(Adw.ApplicationWindow):
 
     def _handle_status_changed(self, status: VMStatus) -> None:
         self._apps_view.update_status(status)
+        pill_state, pill_label = describe_vm_status(status)
         for cls in ("status-stopped", "status-starting", "status-running", "status-paused"):
             self._sidebar_status_box.remove_css_class(cls)
-        self._sidebar_status_box.add_css_class(f"status-{status.vm_state}")
-        self._sidebar_status_label.set_label(f"VM: {status.vm_state.title()}")
+        self._sidebar_status_box.add_css_class(f"status-{pill_state}")
+        self._sidebar_status_label.set_label(f"VM: {pill_label}")
 
     def open_wizard_dialog(self, initial_step: int = 1) -> None:
         present_wizard_dialog(
