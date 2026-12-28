@@ -20,6 +20,7 @@ from ..config import (  # noqa: E402
     IDLE_LABELS,
     IDLE_PAUSE_LABELS,
     MAXPX_LABELS,
+    NOCOPY_LABELS,
     RAM_GB_MAX,
     RAM_GB_MIN,
     SCALE_LABELS,
@@ -28,6 +29,7 @@ from ..config import (  # noqa: E402
     VALID_IDLE_MINUTES,
     VALID_IDLE_PAUSE_MINUTES,
     VALID_MAXPX,
+    VALID_NOCOPY,
     VALID_SCALE,
     VALID_THEMES,
     CoronaConfig,
@@ -113,6 +115,16 @@ class SettingsView(Gtk.Box):
         )
         self._scale_row.connect("notify::selected", self._on_any_changed)
         display_group.add(self._scale_row)
+
+        self._nocopy_row = Adw.ComboRow(
+            title="Zero-Copy Pipeline",
+            subtitle="Use the fast zero-copy DMA-BUF Track 5 build by default (nocopy=fast)",
+        )
+        self._nocopy_row.set_model(
+            Gtk.StringList.new([NOCOPY_LABELS[k] for k in VALID_NOCOPY])
+        )
+        self._nocopy_row.connect("notify::selected", self._on_any_changed)
+        display_group.add(self._nocopy_row)
 
         self._hud_row = Adw.SwitchRow(
             title="Performance HUD",
@@ -272,6 +284,9 @@ class SettingsView(Gtk.Box):
             scale_idx = VALID_SCALE.index(config.scale) if config.scale in VALID_SCALE else 0
             self._scale_row.set_selected(scale_idx)
 
+            nocopy_idx = VALID_NOCOPY.index(config.nocopy) if config.nocopy in VALID_NOCOPY else 0
+            self._nocopy_row.set_selected(nocopy_idx)
+
             self._hud_row.set_active(config.hud_enabled)
             self._ram_row.set_value(float(config.ram_gb))
 
@@ -358,6 +373,7 @@ class SettingsView(Gtk.Box):
         theme_idx = min(self._theme_row.get_selected(), len(VALID_THEMES) - 1)
         maxpx_idx = min(self._maxpx_row.get_selected(), len(VALID_MAXPX) - 1)
         scale_idx = min(self._scale_row.get_selected(), len(VALID_SCALE) - 1)
+        nocopy_idx = min(self._nocopy_row.get_selected(), len(VALID_NOCOPY) - 1)
         pause_idx = min(self._idle_pause_row.get_selected(), len(VALID_IDLE_PAUSE_MINUTES) - 1)
         idle_idx = min(self._idle_row.get_selected(), len(VALID_IDLE_MINUTES) - 1)
 
@@ -370,6 +386,7 @@ class SettingsView(Gtk.Box):
             display_quality=infer_display_quality(maxpx_val, scale_val),
             maxpx=maxpx_val,
             scale=scale_val,
+            nocopy=VALID_NOCOPY[nocopy_idx],
             hud_enabled=self._hud_row.get_active(),
             ram_gb=int(round(self._ram_row.get_value())),
             idle_pause_minutes=VALID_IDLE_PAUSE_MINUTES[pause_idx],

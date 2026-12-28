@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Callable
 
 import gi
@@ -18,6 +18,10 @@ from ..backend import (  # noqa: E402
     CoronaBackend,
     VMStatus,
     filter_apps,
+    is_app_launching,
+    is_app_running,
+    is_waiting_for_window,
+    should_use_warm_add,
 )
 from ..config import (  # noqa: E402
     DISPLAY_QUALITY_LABELS,
@@ -43,6 +47,32 @@ _STATUS_CLASSES: tuple[str, ...] = (
 )
 
 
+def describe_vm_status(status: VMStatus) -> tuple[str, str]:
+    """Return (css_state, pill_label) reflecting honest window-mapping readiness."""
+    if status.vm_state == "stopped":
+        return "stopped", _STATUS_LABELS["stopped"]
+    if status.vm_state == "paused":
+        return "paused", _STATUS_LABELS["paused"]
+    if status.vm_state == "starting":
+        if status.launching_app:
+            return "starting", "Waiting for window…"
+        return "starting", _STATUS_LABELS["starting"]
+    if is_waiting_for_window(status):
+        return "starting", "Waiting for window…"
+    return "running", _STATUS_LABELS["running"]
+
+
+@dataclass
+class _AppTileWidgets:
+    app: AppEntry
+    tile: Gtk.Box
+    status_pill: Gtk.Box
+    status_label: Gtk.Label
+    sub_label: Gtk.Label
+    launch_btn: Gtk.Button
+    close_btn: Gtk.Button
+
+
 class AppsView(Gtk.Box):
     """Default view with Seamless Mode VM lifecycle/performance card and macOS app grid."""
 
@@ -60,7 +90,7 @@ class AppsView(Gtk.Box):
         self._on_open_shortcuts = on_open_shortcuts
         self._on_config_changed = on_config_changed
         self._apps: list[AppEntry] = []
-        self._launch_buttons: list[tuple[AppEntry, Gtk.Button]] = []
+        self._tile_widgets: list[_AppTileWidgets] = []
         self._is_fallback = False
         self._query = ""
         self._syncing = False
@@ -317,10 +347,11 @@ class AppsView(Gtk.Box):
         self.update_status(self._backend.status)
 
     def update_status(self, status: VMStatus) -> None:
+        pill_state, pill_label = describe_vm_status(status)
         for css_cls in _STATUS_CLASSES:
             self._status_pill.remove_css_class(css_cls)
-        self._status_pill.add_css_class(f"status-{status.vm_state}")
-        self._status_label.set_label(_STATUS_LABELS.get(status.vm_state, status.vm_state.title()))
+        self._status_pill.add_css_class(f"status-{pill_state}")
+        self._status_label.set_label(pill_label)
 
         cfg = self._backend.config
         pause_txt = (
@@ -330,7 +361,24 @@ class AppsView(Gtk.Box):
         )
         if status.vm_state == "running":
             speed_txt = "Fast DMA-BUF" if status.speed == "fast" else (status.speed or "DMA-BUF")
-            if status.mode == "app" and status.app:
+            if is_waiting_for_window(status):
+                waiting_name = status.launching_app or status.app or "macOS app"
+                detail = (
+                    f"Waiting for {waiting_name} window… · {speed_txt} · "
+                    f"{cfg.ram_gb} GiB RAM · {pause_txt}"
+                )
+            elif status.windows:
+                seen_apps: list[str] = []
+                for win in status.windows:
+                    label = win.app or win.title or "macOS App"
+                    if label not in seen_apps:
+                        seen_apps.append(label)
+                if len(seen_apps) > 3:
+                    active_txt = f"{', '.join(seen_apps[:3])} +{len(seen_apps) - 3} more"
+                else:
+                    active_txt = ", ".join(seen_apps)
+                detail = f"Active: {active_txt} · {speed_txt} · {cfg.ram_gb} GiB RAM · {pause_txt}"
+            elif status.mode == "app" and status.app:
                 detail = f"Active: {status.app} · {speed_txt} · {cfg.ram_gb} GiB RAM · {pause_txt}"
             elif status.mode == "desktop":
                 detail = f"Full macOS Desktop · {speed_txt} · {cfg.ram_gb} GiB RAM · {pause_txt}"
@@ -339,7 +387,7 @@ class AppsView(Gtk.Box):
             self._pause_resume_label.set_label("Pause")
             self._pause_resume_icon.set_from_icon_name("media-playback-pause-symbolic")
             self._pause_resume_btn.set_sensitive(True)
-            self._pause_resume_btn.set_tooltip_text("Pause the running macOS VM via reims-ctl")
+            self._pause_resume_btn.set_tooltip_text("Pause the running macOS VM")
 
             self._vm_toggle_label.set_label("Stop VM")
             self._vm_toggle_icon.set_from_icon_name("media-playback-stop-symbolic")
@@ -347,7 +395,10 @@ class AppsView(Gtk.Box):
             self._vm_toggle_btn.set_sensitive(True)
             self._desktop_btn.set_sensitive(True)
         elif status.vm_state == "starting":
-            detail = "Booting or resuming macOS guest and initializing display ring…"
+            if status.launching_app:
+                detail = f"Starting macOS and waiting for {status.launching_app} window…"
+            else:
+                detail = "Booting or resuming macOS guest and initializing display ring…"
             self._pause_resume_label.set_label("Pause")
             self._pause_resume_icon.set_from_icon_name("media-playback-pause-symbolic")
             self._pause_resume_btn.set_sensitive(False)
@@ -365,7 +416,7 @@ class AppsView(Gtk.Box):
             self._pause_resume_label.set_label("Resume")
             self._pause_resume_icon.set_from_icon_name("media-playback-start-symbolic")
             self._pause_resume_btn.set_sensitive(True)
-            self._pause_resume_btn.set_tooltip_text("Resume paused macOS VM via reims-ctl")
+            self._pause_resume_btn.set_tooltip_text("Resume paused macOS VM")
 
             self._vm_toggle_label.set_label("Stop VM")
             self._vm_toggle_icon.set_from_icon_name("media-playback-stop-symbolic")
@@ -386,14 +437,57 @@ class AppsView(Gtk.Box):
             self._desktop_btn.set_sensitive(True)
 
         self._vm_detail_label.set_label(detail)
-        self._refresh_launch_tooltips(status.vm_state)
+        self._refresh_app_tiles(status)
 
-    def _refresh_launch_tooltips(self, vm_state: str) -> None:
-        for app, btn in self._launch_buttons:
-            if vm_state == "paused":
-                btn.set_tooltip_text(f"Resume VM and launch {app.name}")
+    def _apply_tile_state(self, tw: _AppTileWidgets, status: VMStatus) -> None:
+        running = is_app_running(tw.app, status)
+        launching = is_app_launching(tw.app, status)
+
+        tw.tile.remove_css_class("app-tile-running")
+        tw.tile.remove_css_class("app-tile-launching")
+        tw.status_pill.remove_css_class("status-running")
+        tw.status_pill.remove_css_class("status-starting")
+
+        if running:
+            tw.tile.add_css_class("app-tile-running")
+            tw.status_pill.add_css_class("status-running")
+            tw.status_label.set_label("Running")
+            tw.status_pill.set_visible(True)
+            tw.sub_label.set_label(tw.app.subtitle)
+            tw.launch_btn.set_visible(False)
+            tw.close_btn.set_visible(True)
+            tw.close_btn.set_sensitive(True)
+            tw.close_btn.set_tooltip_text(f"Close {tw.app.name}")
+        elif launching:
+            tw.tile.add_css_class("app-tile-launching")
+            tw.status_pill.add_css_class("status-starting")
+            tw.status_label.set_label("Waiting…")
+            tw.status_pill.set_visible(True)
+            tw.sub_label.set_label("Waiting for window…")
+            tw.launch_btn.set_visible(True)
+            tw.launch_btn.set_label("Opening…")
+            tw.launch_btn.set_sensitive(False)
+            tw.launch_btn.set_tooltip_text(f"Waiting for {tw.app.name} window to map…")
+            tw.close_btn.set_visible(False)
+        else:
+            tw.status_pill.set_visible(False)
+            tw.sub_label.set_label(tw.app.subtitle)
+            tw.launch_btn.set_visible(True)
+            tw.launch_btn.set_label("Launch")
+            tw.launch_btn.set_sensitive(True)
+            tw.close_btn.set_visible(False)
+            if status.vm_state == "paused":
+                tw.launch_btn.set_tooltip_text(f"Resume VM and launch {tw.app.name}")
+            elif should_use_warm_add(status):
+                tw.launch_btn.set_tooltip_text(
+                    f"Open {tw.app.name} alongside running macOS apps"
+                )
             else:
-                btn.set_tooltip_text(f"Launch {app.name} via Corona")
+                tw.launch_btn.set_tooltip_text(f"Launch {tw.app.name} via Corona")
+
+    def _refresh_app_tiles(self, status: VMStatus) -> None:
+        for tw in self._tile_widgets:
+            self._apply_tile_state(tw, status)
 
     def _filtered_apps(self) -> list[AppEntry]:
         return filter_apps(self._apps, self._query)
@@ -404,7 +498,7 @@ class AppsView(Gtk.Box):
             nxt = child.get_next_sibling()
             self._flowbox.remove(child)
             child = nxt
-        self._launch_buttons.clear()
+        self._tile_widgets.clear()
 
     def _build_app_tile(self, app: AppEntry) -> Gtk.Box:
         tile = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -420,7 +514,7 @@ class AppsView(Gtk.Box):
 
         text_col = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
-            spacing=2,
+            spacing=3,
             valign=Gtk.Align.CENTER,
             hexpand=True,
         )
@@ -432,14 +526,33 @@ class AppsView(Gtk.Box):
         name_lbl.add_css_class("heading")
         text_col.append(name_lbl)
 
+        meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        text_col.append(meta_row)
+
+        status_pill = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=5,
+            valign=Gtk.Align.CENTER,
+        )
+        status_pill.add_css_class("app-status-pill")
+        dot = Gtk.Box(valign=Gtk.Align.CENTER)
+        dot.add_css_class("status-dot")
+        dot.add_css_class("app-status-dot")
+        status_pill.append(dot)
+        status_lbl = Gtk.Label(label="Running")
+        status_pill.append(status_lbl)
+        status_pill.set_visible(False)
+        meta_row.append(status_pill)
+
         sub_lbl = Gtk.Label(
             label=app.subtitle,
             xalign=0.0,
             ellipsize=Pango.EllipsizeMode.END,
+            hexpand=True,
         )
         sub_lbl.add_css_class("dim-label")
         sub_lbl.add_css_class("caption")
-        text_col.append(sub_lbl)
+        meta_row.append(sub_lbl)
         info_box.append(text_col)
 
         click = Gtk.GestureClick.new()
@@ -447,15 +560,38 @@ class AppsView(Gtk.Box):
         info_box.add_controller(click)
         tile.append(info_box)
 
+        actions_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=6,
+            valign=Gtk.Align.CENTER,
+        )
+        tile.append(actions_box)
+
         launch_btn = Gtk.Button(label="Launch", valign=Gtk.Align.CENTER)
         launch_btn.add_css_class("app-launch-btn")
         launch_btn.connect("clicked", lambda _b, target=app: self._on_launch_app(target))
-        if self._backend.status.vm_state == "paused":
-            launch_btn.set_tooltip_text(f"Resume VM and launch {app.name}")
-        else:
-            launch_btn.set_tooltip_text(f"Launch {app.name} via Corona")
-        tile.append(launch_btn)
-        self._launch_buttons.append((app, launch_btn))
+        actions_box.append(launch_btn)
+
+        close_btn = Gtk.Button(label="Close", valign=Gtk.Align.CENTER)
+        close_btn.add_css_class("app-close-btn")
+        close_btn.set_visible(False)
+        close_btn.connect(
+            "clicked",
+            lambda b, target=app: self._on_close_app(target, b),
+        )
+        actions_box.append(close_btn)
+
+        tw = _AppTileWidgets(
+            app=app,
+            tile=tile,
+            status_pill=status_pill,
+            status_label=status_lbl,
+            sub_label=sub_lbl,
+            launch_btn=launch_btn,
+            close_btn=close_btn,
+        )
+        self._apply_tile_state(tw, self._backend.status)
+        self._tile_widgets.append(tw)
 
         return tile
 
@@ -513,6 +649,16 @@ class AppsView(Gtk.Box):
             self._on_toast(res.message)
 
         self._backend.launch_app(app, on_done=done)
+
+    def _on_close_app(self, app: AppEntry, btn: Gtk.Button) -> None:
+        btn.set_sensitive(False)
+        self._on_toast(f"Closing {app.name}…")
+
+        def done(res: ActionResult) -> None:
+            btn.set_sensitive(True)
+            self._on_toast(res.message)
+
+        self._backend.close_app(app, on_done=done)
 
     def _on_open_desktop_clicked(self, _btn: Gtk.Button) -> None:
         if self._backend.status.vm_state == "paused":
