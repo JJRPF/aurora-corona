@@ -23,6 +23,7 @@
 #include <sys/syscall.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 #include "../proto.h"
+#include "../agent-app/handoff-proto.h"
 #include "viewporter-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
@@ -58,6 +60,7 @@ struct win {
 	uint64_t pr_t, pr_hash, pr_shows, pr_changed; uint64_t nc_wd, pr_lastchg; uint32_t pr_gap[512]; int pr_gk; uint32_t pr_s[512]; int pr_k;      /* the probe (CORONA_PROBE=1): input -> first changed picture, same definition on both routes */
 	uint8_t *shadow; struct buf bufs[NBUF]; int dirty; int dx0, dy0, dx1, dy1;
 	int focused;
+	char app[128], app_id[160], title[256];
 	unsigned long long born_ns;
 	int fs;                         /* the compositor has this tile full screen (from the configure states, so a Hyprland full-screen key counts too) */
 	uint32_t in_s[512]; int in_k;   /* input-to-frame samples (us) of this interval, for p50/p95 */
@@ -74,7 +77,7 @@ static struct wl_data_device_manager *ddm; static struct wl_data_device *ddev; s
 static char *clip_text; static size_t clip_len;       /* what we last exchanged: also stops echoes */
 static uint32_t last_serial; static struct win *ptr_win, *kbd_win;
 #define NCONN 4
-static struct { int fd; size_t rl; uint8_t *rb; uint32_t caps; int64_t off, offs[8]; uint64_t rtts[8], best_rtt; int ns, have_off; } conns[NCONN]; static int cur_ci, fit_scale;
+static struct { int fd; size_t rl; uint8_t *rb; uint32_t caps, handoff_ver, handoff_caps; int64_t off, offs[8]; uint64_t rtts[8], best_rtt; int ns, have_off; } conns[NCONN]; static int cur_ci, fit_scale;
 static double guest_zoom = 1.0;        /* CORONA_GUEST_ZOOM (0.3..1.0): guest renders at guest_zoom of host tile points, host upscales via wp_viewport */
 #define conn (conns[cur_ci].fd)       /* the connection of the window being handled; use(w) selects it */
 static volatile sig_atomic_t quitting;
@@ -251,6 +254,7 @@ static void owe(struct win *w, int x0, int y0, int x1, int y1) {
 
 #include "plane-client.inc"
 #include "stats.inc"
+#include "ctl.inc"
 
 /* ---- xdg ---- */
 static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t s) { (void)d; xdg_wm_base_pong(b, s); }
@@ -494,6 +498,22 @@ static void destroy_win(struct win *w) {
 	if (w->tl) xdg_toplevel_destroy(w->tl);
 	xdg_surface_destroy(w->xs); wl_surface_destroy(w->surf); memset(w, 0, sizeof *w);
 }
+static void format_app_id(const char *app, char *out, size_t cap) {
+	if (!cap) return;
+	if (!app || !app[0]) { snprintf(out, cap, "corona.app"); return; }
+	if (!strncmp(app, "corona.", 7)) { snprintf(out, cap, "%s", app); return; }
+	size_t w = (size_t)snprintf(out, cap, "corona.");
+	int prev_dash = 1;
+	for (size_t i = 0; app[i] && w + 1 < cap; i++) {
+		unsigned char c = (unsigned char)app[i];
+		if (c >= 'A' && c <= 'Z') { out[w++] = (char)(c + ('a' - 'A')); prev_dash = 0; }
+		else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { out[w++] = (char)c; prev_dash = 0; }
+		else if (!prev_dash) { out[w++] = '-'; prev_dash = 1; }
+	}
+	while (w > 7 && out[w - 1] == '-') w--;
+	if (w <= 7 && cap > 10) snprintf(out, cap, "corona.app");
+	else out[w] = '\0';
+}
 static void on_add(const uint8_t *b, size_t n) {
 	struct cw_win_add a; if (n < sizeof a) return; memcpy(&a, b, sizeof a);
 	if (n < sizeof a + a.applen + a.titlelen) return;
@@ -507,6 +527,9 @@ static void on_add(const uint8_t *b, size_t n) {
 	if (!w) return;
 	memset(w, 0, sizeof *w); w->used = 1; w->nc_buf = -1; w->born_ns = now_ns(); w->ci = cur_ci; w->id = a.id; w->kind = a.kind; w->parent = a.parent; w->px = a.px; w->py = a.py; w->sent_w = a.w; w->sent_h = a.h;
 	w->minw = a.minw; w->minh = a.minh;
+	snprintf(w->app, sizeof w->app, "%s", app);
+	format_app_id(app, w->app_id, sizeof w->app_id);
+	snprintf(w->title, sizeof w->title, "%s", title);
 	w->surf = wl_compositor_create_surface(comp);
 	w->vp = (vpr && (a.kind == CW_KIND_TOPLEVEL || guest_zoom < 0.9999)) ? wp_viewporter_get_viewport(vpr, w->surf) : NULL;
 	w->xs = xdg_wm_base_get_xdg_surface(wm, w->surf); xdg_surface_add_listener(w->xs, &xs_l, w);
@@ -522,20 +545,21 @@ static void on_add(const uint8_t *b, size_t n) {
 		if (seat && last_serial) xdg_popup_grab(w->pop, seat, last_serial);
 	} else {
 		w->tl = xdg_surface_get_toplevel(w->xs); xdg_toplevel_add_listener(w->tl, &tl_l, w);
-		xdg_toplevel_set_title(w->tl, title); xdg_toplevel_set_app_id(w->tl, app);
+		xdg_toplevel_set_title(w->tl, title); xdg_toplevel_set_app_id(w->tl, w->app_id);
 		if (a.minw > 0 || a.minh > 0) xdg_toplevel_set_min_size(w->tl, to_host_pt(a.minw), to_host_pt(a.minh));
 		if (a.maxw > 0 || a.maxh > 0) xdg_toplevel_set_max_size(w->tl, to_host_pt(a.maxw), to_host_pt(a.maxh));
 	}
 	w->sc = a.scale_milli >= 1000 ? (int32_t)((a.scale_milli + 500) / 1000) : 1; w->fw = a.w * w->sc; w->fh = a.h * w->sc;      /* the first frame sets the real content size */
 	if (w->sc > 1 && a.kind == CW_KIND_POPUP) wl_surface_set_buffer_scale(w->surf, w->sc);
 	wl_surface_commit(w->surf);
-	fprintf(stderr, "corona-win: %s id=%u app=%s title=\"%s\" %dx%d\n", a.kind == CW_KIND_POPUP ? "popup" : "window", a.id, app, title, a.w, a.h);
+	fprintf(stderr, "corona-win: %s id=%u app=%s title=\"%s\" %dx%d (app_id=%s)\n", a.kind == CW_KIND_POPUP ? "popup" : "window", a.id, app, title, a.w, a.h, w->app_id);
 }
 static void on_title(const uint8_t *b, size_t n) {
 	struct cw_win_title t; if (n < sizeof t) return; memcpy(&t, b, sizeof t); struct win *w = find(t.id);
 	if (!w || !w->tl || n < sizeof t + t.titlelen) return;
 	char s[256];
 	unsigned l = t.titlelen < 255 ? t.titlelen : 255; memcpy(s, b + sizeof t, l); s[l] = 0;
+	snprintf(w->title, sizeof w->title, "%s", s);
 	xdg_toplevel_set_title(w->tl, s); fprintf(stderr, "corona-win: title id=%u \"%s\"\n", t.id, s);
 }
 static void on_geom(const uint8_t *b, size_t n) {
@@ -611,7 +635,7 @@ static void on_move(const uint8_t *b, size_t n) {
 }
 static void on_remove(const uint8_t *b, size_t n) {
 	struct cw_win_remove r; if (n < sizeof r) return; memcpy(&r, b, sizeof r); struct win *w = find(r.id); if (!w) return;
-	for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].kind == CW_KIND_POPUP && wins[i].parent == r.id) destroy_win(&wins[i]);   /* popups die with their parent */
+	for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].ci == cur_ci && wins[i].kind == CW_KIND_POPUP && wins[i].parent == r.id) destroy_win(&wins[i]);   /* popups die with their parent */
 	destroy_win(w); fprintf(stderr, "corona-win: removed id=%u\n", r.id);
 }
 static void on_focus(const uint8_t *b, size_t n) {
@@ -678,6 +702,9 @@ static int pump_guest(void) {
 		case CW_FULLSCREEN: on_fullscreen(body, h.len); break;
 		case CW_MOVE: on_move(body, h.len); break;
 		case CW_NC_RECT: nc_rect(body, h.len); break;
+		case CW_HANDOFF_CAPS: on_handoff_caps(body, h.len); break;
+		case CW_LAUNCH_STATUS: on_launch_status(body, h.len); break;
+		case CW_APP_CATALOG: on_app_catalog(body, h.len); break;
 		default: break;
 		}
 		memmove(rbuf, rbuf + sizeof h + h.len, *rlen - sizeof h - h.len); *rlen -= sizeof h + h.len;
@@ -687,7 +714,8 @@ static int pump_guest(void) {
 static void drop_conn(int ci) {
 	for (int i = MAXWIN - 1; i >= 0; i--) if (wins[i].used && wins[i].ci == ci) destroy_win(&wins[i]);
 	fprintf(stderr, "corona-win: guest connection %d gone (%zu bytes of a partial message dropped)\n", ci, conns[ci].rl);
-	close(conns[ci].fd); conns[ci].fd = -1; conns[ci].rl = 0; conns[ci].caps = 0;
+	close(conns[ci].fd); conns[ci].fd = -1; conns[ci].rl = 0; conns[ci].caps = 0; conns[ci].handoff_ver = 0; conns[ci].handoff_caps = 0;
+	ctl_on_conn_drop(ci);
 }
 static void on_sig(int s) { (void)s; quitting = 1; }
 
@@ -709,34 +737,43 @@ int main(int argc, char **argv) {
 	else if (clip_on) { fprintf(stderr, "corona-win: clipboard asked for, but the compositor has no data device\n"); clip_on = 0; }
 	if (!comp || !shm || !wm) { fprintf(stderr, "corona-win: compositor lacks wl_compositor/wl_shm/xdg_wm_base\n"); return 1; }
 	fprintf(stderr, "corona-win: viewporter %s, fit=%s, seat %s\n", vpr ? "yes" : "NO", fit_scale ? "scale" : "clip", seat ? "yes" : "NO (no input)");
-	probe_on = getenv("CORONA_PROBE") && !strcmp(getenv("CORONA_PROBE"), "1"); nc_init(); bar_init();
+	probe_on = getenv("CORONA_PROBE") && !strcmp(getenv("CORONA_PROBE"), "1"); nc_init(); bar_init(); ctl_init();
 	if (stats_on) { if (!subc) { fprintf(stderr, "corona-win: stats overlay needs wl_subcompositor: off\n"); stats_on = 0; } else fprintf(stderr, "corona-win: stats overlay ON\n"); }
 	int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-	if (bind(ls, (void *)&sa, sizeof sa) < 0 || listen(ls, 1) < 0) { perror("corona-win: listen"); return 1; }
+	if (bind(ls, (void *)&sa, sizeof sa) < 0 || listen(ls, 1) < 0) { perror("corona-win: listen"); ctl_fini(); return 1; }
 	fprintf(stderr, "corona-win: listening on 127.0.0.1:%d\n", port);
 	for (int i = 0; i < NCONN; i++) conns[i].fd = -1;
 	uint64_t last_stats = now_ns(), last_ping = 0;
 	while (!quitting) {
 		wl_display_flush(dpy);
-		struct pollfd p[5 + NCONN]; p[2 + NCONN] = (struct pollfd){ nc_fd, POLLIN, 0 }; p[3 + NCONN] = (struct pollfd){ theme_ifd, POLLIN, 0 }; p[4 + NCONN] = (struct pollfd){ nc_evfd, POLLIN, 0 }; p[0] = (struct pollfd){ wl_display_get_fd(dpy), POLLIN, 0 }; p[1] = (struct pollfd){ ls, POLLIN, 0 };
+		struct pollfd p[6 + NCONN + MAXCTL];
+		p[0] = (struct pollfd){ wl_display_get_fd(dpy), POLLIN, 0 };
+		p[1] = (struct pollfd){ ls, POLLIN, 0 };
 		for (int i = 0; i < NCONN; i++) p[2 + i] = (struct pollfd){ conns[i].fd, POLLIN, 0 };    /* fd -1 is ignored by poll */
+		p[2 + NCONN] = (struct pollfd){ nc_fd, POLLIN, 0 };
+		p[3 + NCONN] = (struct pollfd){ theme_ifd, POLLIN, 0 };
+		p[4 + NCONN] = (struct pollfd){ nc_evfd, POLLIN, 0 };
+		p[5 + NCONN] = (struct pollfd){ ctl_ls, POLLIN, 0 };
+		for (int i = 0; i < MAXCTL; i++) p[6 + NCONN + i] = (struct pollfd){ ctl_clis[i].fd, POLLIN, 0 };
 		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
 		wl_display_flush(dpy);
 		int ncp = nc_pending();
-		int tmo = ncp == 2 ? 2 : cfg_pending() ? 20 : (bar_pending() || menu_pending()) ? 25 : ncp ? 50 : stats_pending() ? 250 : 500;
-		int r = poll(p, 5 + NCONN, tmo);
+		int tmo = ncp == 2 ? 2 : cfg_pending() ? 20 : (bar_pending() || menu_pending() || ctl_pending()) ? 25 : ncp ? 50 : stats_pending() ? 250 : 500;
+		int r = poll(p, 6 + NCONN + MAXCTL, tmo);
 		if (r > 0 && (p[0].revents & POLLIN)) wl_display_read_events(dpy); else wl_display_cancel_read(dpy);
 		wl_display_dispatch_pending(dpy);
 		if (nc_evfd >= 0 && r > 0 && (p[4 + NCONN].revents & POLLIN)) nc_evfd_drain();
 		flush_motion(); cfg_tick(); nc_tick(); if (nc_fd >= 0 && r > 0 && (p[2 + NCONN].revents & (POLLIN | POLLHUP))) nc_read();
-		bar_tick(); menu_tick(); stats_tick();
+		bar_tick(); menu_tick(); stats_tick(); ctl_tick();
 		if (theme_ifd >= 0 && r > 0 && (p[3 + NCONN].revents & POLLIN)) bar_theme_event();
+		if (ctl_ls >= 0 && r > 0 && (p[5 + NCONN].revents & POLLIN)) ctl_accept();
+		for (int i = 0; i < MAXCTL; i++) if (ctl_clis[i].fd >= 0 && r > 0 && (p[6 + NCONN + i].revents & (POLLIN | POLLHUP | POLLERR))) ctl_read_cli(&ctl_clis[i]);
 		for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].dirty) present(&wins[i]);   /* retry frames that found no free buffer */
 		if (r > 0 && (p[1].revents & POLLIN)) {
 			int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC), slot = -1; for (int i = 0; i < NCONN; i++) if (conns[i].fd < 0) { slot = i; break; }
 			if (c >= 0 && slot < 0) { fprintf(stderr, "corona-win: too many guests, refused\n"); close(c); }
-			else if (c >= 0) { int one2 = 1; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one2, sizeof one2); conns[slot].fd = c; conns[slot].rl = 0; conns[slot].caps = 0; fprintf(stderr, "corona-win: guest connected (connection %d)\n", slot); }
+			else if (c >= 0) { int one2 = 1; setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one2, sizeof one2); conns[slot].fd = c; conns[slot].rl = 0; conns[slot].caps = 0; conns[slot].handoff_ver = 0; conns[slot].handoff_caps = 0; fprintf(stderr, "corona-win: guest connected (connection %d)\n", slot); }
 		}
 		for (int i = 0; i < NCONN; i++) if (conns[i].fd >= 0 && r > 0 && (p[2 + i].revents & (POLLIN | POLLHUP | POLLERR))) {
 			cur_ci = i; if (pump_guest() < 0) drop_conn(i);
@@ -747,5 +784,5 @@ int main(int argc, char **argv) {
 		if (t - last_stats >= 2000000000ull) { for (int i = 0; i < NCONN; i++) if (conns[i].fd >= 0 && conns[i].have_off) fprintf(stderr, "corona-win: clock connection %d: guest - host = %.3f s, best round trip %.2f ms\n", i, conns[i].off / 1e9, conns[i].best_rtt / 1e6);
 			print_stats((t - last_stats) / 1e9); last_stats = t; }
 	}
-	nc_stats(); drop_all(); wl_display_roundtrip(dpy); return 0;
+	ctl_fini(); nc_stats(); drop_all(); wl_display_roundtrip(dpy); return 0;
 }
