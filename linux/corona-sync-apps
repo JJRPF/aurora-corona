@@ -225,6 +225,15 @@ def find_icon_file(bundle_path, folder_name, display_name, icon_file, icon_name)
     return best
 
 
+def _clean_plist_str(val):
+    if not isinstance(val, str):
+        return ""
+    s = val.strip()
+    if not s or s.lower() in ("undefined", "null", "(null)"):
+        return ""
+    return s
+
+
 apps = []
 seen_real = set()
 seen_bids = set()
@@ -265,24 +274,23 @@ for root_dir in scan_dirs:
         raw_name = info.get("CFBundleName")
         display_name = ""
         for cand in (raw_disp, raw_name, folder_name):
-            if isinstance(cand, str) and cand.strip():
-                display_name = cand.strip()
+            cleaned = _clean_plist_str(cand)
+            if cleaned:
+                display_name = cleaned
                 break
         if not display_name:
             continue
 
-        raw_bid = info.get("CFBundleIdentifier")
-        bundle_id = raw_bid.strip() if isinstance(raw_bid, str) else ""
+        bundle_id = _clean_plist_str(info.get("CFBundleIdentifier"))
         if bundle_id and bundle_id.lower() in seen_bids:
             continue
         if not bundle_id and display_name.lower() in seen_names:
             continue
 
-        raw_cat = info.get("LSApplicationCategoryType")
-        ls_category = raw_cat.strip() if isinstance(raw_cat, str) else ""
+        ls_category = _clean_plist_str(info.get("LSApplicationCategoryType"))
 
-        icon_file = info.get("CFBundleIconFile")
-        icon_name = info.get("CFBundleIconName")
+        icon_file = _clean_plist_str(info.get("CFBundleIconFile"))
+        icon_name = _clean_plist_str(info.get("CFBundleIconName"))
         icon_info = find_icon_file(bundle_path, folder_name, display_name, icon_file, icon_name)
 
         rec = {
@@ -318,6 +326,17 @@ var seenReal = {};
 var seenBids = {};
 var seenNames = {};
 
+function plistStr(dict, key) {
+  var val = dict.objectForKey(key);
+  if (!val || (typeof val.isNil === "function" && val.isNil())) return "";
+  var unwrapped = ObjC.unwrap(val);
+  if (unwrapped === undefined || unwrapped === null) return "";
+  var str = String(unwrapped).trim();
+  var low = str.toLowerCase();
+  if (!str || low === "undefined" || low === "null" || low === "(null)") return "";
+  return str;
+}
+
 function findIcon(bundlePath, folderName, displayName, iconFile, iconName) {
   var resDir = bundlePath + "/Contents/Resources";
   var isDir = Ref();
@@ -326,9 +345,9 @@ function findIcon(bundlePath, folderName, displayName, iconFile, iconName) {
   [iconFile, iconName].forEach(function (raw) {
     if (!raw) return;
     var s = String(raw).trim();
-    if (!s || s.indexOf("/") !== -1 || s.indexOf("\\") !== -1) return;
-    var low = s.toLowerCase();
-    if (low.endsWith(".icns") || low.endsWith(".png")) {
+    var lowRaw = s.toLowerCase();
+    if (!s || lowRaw === "undefined" || lowRaw === "null" || s.indexOf("/") !== -1 || s.indexOf("\\") !== -1) return;
+    if (lowRaw.endsWith(".icns") || lowRaw.endsWith(".png")) {
       cands.push(s);
     } else {
       cands.push(s + ".icns", s + ".png", s);
@@ -352,7 +371,27 @@ function findIcon(bundlePath, folderName, displayName, iconFile, iconName) {
       return { path: rp, size: sz, mtime_ns: mns, ext: ext };
     }
   }
-  return null;
+  var best = null;
+  var resItems = fm.contentsOfDirectoryAtPathError(resDir, null);
+  if (resItems) {
+    ObjC.unwrap(resItems).forEach(function (entryObj) {
+      var entry = ObjC.unwrap(entryObj);
+      if (!entry || entry.startsWith(".") || !entry.toLowerCase().endsWith(".icns")) return;
+      var p = resDir + "/" + entry;
+      var d = Ref();
+      if (!fm.fileExistsAtPathIsDirectory(p, d) || d[0]) return;
+      var attrs = fm.attributesOfItemAtPathError(p, null);
+      if (!attrs) return;
+      var sz = Number(ObjC.unwrap(attrs.objectForKey($.NSFileSize)) || 0);
+      var mdate = attrs.objectForKey($.NSFileModificationDate);
+      var mns = mdate ? Math.floor(mdate.timeIntervalSince1970 * 1e9) : 0;
+      if (sz > 0 && sz <= 16777216 && (!best || sz > best.size)) {
+        var rp = ObjC.unwrap($.NSURL.fileURLWithPath(p).URLByResolvingSymlinksInPath.path);
+        best = { path: rp, size: sz, mtime_ns: mns, ext: ".icns" };
+      }
+    });
+  }
+  return best;
 }
 
 scanDirs.forEach(function (rootDir) {
@@ -371,25 +410,22 @@ scanDirs.forEach(function (rootDir) {
     var plistPath = bundlePath + "/Contents/Info.plist";
     if (!fm.fileExistsAtPath(plistPath)) return;
     var dict = $.NSDictionary.dictionaryWithContentsOfFile(plistPath);
-    if (!dict) return;
+    if (!dict || (typeof dict.isNil === "function" && dict.isNil())) return;
     var bg = dict.objectForKey("LSBackgroundOnly");
-    if (bg && (ObjC.unwrap(bg) === true || String(ObjC.unwrap(bg)) === "1")) return;
+    if (bg && !(typeof bg.isNil === "function" && bg.isNil())) {
+      var bgu = ObjC.unwrap(bg);
+      if (bgu === true || bgu === 1 || String(bgu) === "1" || String(bgu).toLowerCase() === "true") return;
+    }
     var folderName = entry.slice(0, -4).trim();
     if (!folderName) return;
-    var dName = dict.objectForKey("CFBundleDisplayName");
-    var bName = dict.objectForKey("CFBundleName");
-    var name = (dName ? String(ObjC.unwrap(dName)).trim() : "") ||
-               (bName ? String(ObjC.unwrap(bName)).trim() : "") ||
+    var name = plistStr(dict, "CFBundleDisplayName") ||
+               plistStr(dict, "CFBundleName") ||
                folderName;
-    var bidObj = dict.objectForKey("CFBundleIdentifier");
-    var bid = bidObj ? String(ObjC.unwrap(bidObj)).trim() : "";
+    var bid = plistStr(dict, "CFBundleIdentifier");
     if (bid && seenBids[bid.toLowerCase()]) return;
     if (!bid && seenNames[name.toLowerCase()]) return;
-    var catObj = dict.objectForKey("LSApplicationCategoryType");
-    var cat = catObj ? String(ObjC.unwrap(catObj)).trim() : "";
-    var ifObj = dict.objectForKey("CFBundleIconFile");
-    var inObj = dict.objectForKey("CFBundleIconName");
-    var icon = findIcon(bundlePath, folderName, name, ifObj ? ObjC.unwrap(ifObj) : "", inObj ? ObjC.unwrap(inObj) : "");
+    var cat = plistStr(dict, "LSApplicationCategoryType");
+    var icon = findIcon(bundlePath, folderName, name, plistStr(dict, "CFBundleIconFile"), plistStr(dict, "CFBundleIconName"));
     var rec = { name: name, app_arg: folderName, bundle_id: bid, ls_category: cat };
     if (icon) {
       rec.guest_icon_path = icon.path;
@@ -986,6 +1022,39 @@ def _load_icon_cache_meta(meta_path: Path) -> dict[str, dict[str, int]]:
     return {}
 
 
+_INVALID_PLIST_STRINGS: frozenset[str] = frozenset({"undefined", "null", "(null)"})
+
+
+def resolve_app_display_name(
+    raw_name: Any,
+    fallback_arg: Any = None,
+    *,
+    bundle_name: Any = None,
+    bundle_basename: Any = None,
+) -> str:
+    """Resolve an app display name, skipping missing/empty/literal 'undefined' values.
+
+    Fallback order: raw_name (CFBundleDisplayName) -> bundle_name (CFBundleName)
+    -> fallback_arg (app_arg) -> bundle_basename (.app basename).
+    """
+    for is_path_cand, cand in (
+        (False, raw_name),
+        (False, bundle_name),
+        (True, fallback_arg),
+        (True, bundle_basename),
+    ):
+        if not isinstance(cand, str):
+            continue
+        cleaned = CONTROL_CHARS_RE.sub("", cand).strip()
+        if is_path_cand and "/" in cleaned:
+            cleaned = os.path.basename(cleaned.rstrip("/")).strip()
+        if cleaned.lower().endswith(".app"):
+            cleaned = cleaned[:-4].strip()
+        if cleaned and cleaned.lower() not in _INVALID_PLIST_STRINGS:
+            return cleaned
+    return ""
+
+
 def _valid_icon_bytes(raw: bytes, ext: str) -> bool:
     if not raw or len(raw) > MAX_GUEST_ICON_BYTES:
         return False
@@ -1042,30 +1111,36 @@ def scan_vm_catalog(
     for item in raw_apps:
         if not isinstance(item, dict):
             continue
-        raw_name = item.get("name")
-        if not isinstance(raw_name, str) or not raw_name.strip():
-            continue
-        name = CONTROL_CHARS_RE.sub("", raw_name).strip()
-        if not name:
-            continue
         raw_arg = item.get("app_arg")
-        app_arg = (
+        clean_arg = (
             CONTROL_CHARS_RE.sub("", raw_arg).strip()
             if isinstance(raw_arg, str) and raw_arg.strip()
-            else name
+            else ""
         )
+        name = resolve_app_display_name(
+            item.get("name"),
+            clean_arg,
+            bundle_name=item.get("bundle_name"),
+        )
+        if not name:
+            continue
+        app_arg = clean_arg if clean_arg and clean_arg.lower() not in _INVALID_PLIST_STRINGS else name
         raw_bid = item.get("bundle_id")
         bundle_id = (
             CONTROL_CHARS_RE.sub("", raw_bid).strip()
             if isinstance(raw_bid, str)
             else ""
         )
+        if bundle_id.lower() in _INVALID_PLIST_STRINGS:
+            bundle_id = ""
         raw_cat = item.get("ls_category")
         ls_category = (
             CONTROL_CHARS_RE.sub("", raw_cat).strip()
             if isinstance(raw_cat, str)
             else ""
         )
+        if ls_category.lower() in _INVALID_PLIST_STRINGS:
+            ls_category = ""
 
         slug = make_unique_slug(name, bundle_id, used_slugs)
         entry: dict[str, Any] = {
@@ -1194,24 +1269,30 @@ def load_catalog(catalog_arg: str | None) -> list[dict[str, Any]]:
     for idx, entry in enumerate(entries):
         if not isinstance(entry, dict):
             raise SyncError(f"Catalog entry {idx} must be a JSON object")
-        name = entry.get("name")
-        if not isinstance(name, str) or not name.strip():
-            raise SyncError(f"Catalog entry {idx} is missing a non-empty 'name'")
-        app_arg = entry.get("app_arg")
-        if app_arg is None:
-            app_arg = name.strip()
-        elif not isinstance(app_arg, str) or not app_arg.strip():
+        raw_arg = entry.get("app_arg")
+        if raw_arg is not None and (not isinstance(raw_arg, str) or not raw_arg.strip()):
             raise SyncError(f"Catalog entry {idx} has invalid 'app_arg'")
+        name = resolve_app_display_name(
+            entry.get("name"),
+            raw_arg,
+            bundle_name=entry.get("bundle_name"),
+        )
+        if not name:
+            raise SyncError(f"Catalog entry {idx} is missing a non-empty 'name'")
+        app_arg = raw_arg.strip() if isinstance(raw_arg, str) and raw_arg.strip() else name
         bundle_id = entry.get("bundle_id", "")
         if bundle_id is None:
             bundle_id = ""
         elif not isinstance(bundle_id, str):
             raise SyncError(f"Catalog entry {idx} has non-string 'bundle_id'")
+        bundle_id = bundle_id.strip()
+        if bundle_id.lower() in _INVALID_PLIST_STRINGS:
+            bundle_id = ""
 
         normalized = dict(entry)
-        normalized["name"] = name.strip()
-        normalized["app_arg"] = app_arg.strip()
-        normalized["bundle_id"] = bundle_id.strip()
+        normalized["name"] = name
+        normalized["app_arg"] = app_arg
+        normalized["bundle_id"] = bundle_id
         validated.append(normalized)
 
     return validated

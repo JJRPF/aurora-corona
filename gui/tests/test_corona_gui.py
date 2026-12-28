@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import plistlib
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -28,6 +31,8 @@ from corona_gui.backend import (  # noqa: E402
     AppEntry,
     CommandOutput,
     CoronaBackend,
+    CtlSessionState,
+    CtlWindow,
     MockCoronaBackend,
     VMStatus,
     app_shortcut_key,
@@ -43,11 +48,20 @@ from corona_gui.backend import (  # noqa: E402
     build_sync_launchers_argv,
     filter_apps,
     filter_catalog_for_shortcuts,
+    is_app_launching,
+    is_app_running,
     is_stock_macos_app,
+    is_waiting_for_window,
     load_app_catalog,
+    match_running_windows,
     parse_app_catalog_data,
+    qmp_pause_vm,
+    qmp_resume_vm,
+    query_ctl_status,
+    query_qmp_vm_state,
     resolve_selected_shortcut_keys,
     resolve_wake_launch_bin,
+    should_use_warm_add,
     smart_default_shortcut_keys,
 )
 from corona_gui.config import (  # noqa: E402
@@ -56,6 +70,7 @@ from corona_gui.config import (  # noqa: E402
     SCHEMA_VERSION,
     VALID_DISPLAY_QUALITY,
     VALID_IDLE_PAUSE_MINUTES,
+    VALID_NOCOPY,
     CoronaConfig,
     format_display_path,
     infer_display_quality,
@@ -393,7 +408,7 @@ class TestCLIArgvGeneration(unittest.TestCase):
         argv = build_open_argv("Safari", cfg, corona_bin="/opt/corona")
         self.assertEqual(
             argv,
-            ["/opt/corona", "open", "Safari", "maxpx=auto", "--clipboard"],
+            ["/opt/corona", "open", "Safari", "maxpx=auto", "--clipboard", "nocopy=fast"],
         )
 
     def test_open_argv_explicit_display_and_hud(self) -> None:
@@ -1103,6 +1118,8 @@ class TestPauseResumeAndSeamlessBackend(unittest.TestCase):
                 catalog_path=Path(tmp) / "apps.json",
                 corona_bin="/opt/corona",
                 reims_bin="/opt/reims-ctl",
+                ctl_socket_path=Path(tmp) / "missing-ctl.sock",
+                qmp_socket_resolver=lambda _vm: Path(tmp) / "missing-qmp.sock",
                 command_runner=fake_runner,
                 run_sync=True,
             )
@@ -1132,6 +1149,8 @@ class TestPauseResumeAndSeamlessBackend(unittest.TestCase):
                 catalog_path=Path(tmp) / "apps.json",
                 corona_bin="/opt/corona",
                 reims_bin="",
+                ctl_socket_path=Path(tmp) / "missing-ctl.sock",
+                qmp_socket_resolver=lambda _vm: Path(tmp) / "missing-qmp.sock",
                 run_sync=True,
             )
             backend.status = VMStatus(vm_state="running", vm="macos-nocopy")
@@ -1157,6 +1176,8 @@ class TestPauseResumeAndSeamlessBackend(unittest.TestCase):
                 catalog_path=Path(tmp) / "apps2.json",
                 corona_bin="/opt/corona",
                 reims_bin="/opt/reims-ctl",
+                ctl_socket_path=Path(tmp) / "missing-ctl.sock",
+                qmp_socket_resolver=lambda _vm: Path(tmp) / "missing-qmp.sock",
                 command_runner=lambda _a, _t, _s, _e: CommandOutput(1, "", "pause not supported"),
                 run_sync=True,
             )
@@ -1185,6 +1206,8 @@ class TestPauseResumeAndSeamlessBackend(unittest.TestCase):
                 catalog_path=Path(tmp) / "apps.json",
                 corona_bin="/opt/corona",
                 reims_bin="/opt/reims-ctl",
+                ctl_socket_path=Path(tmp) / "missing-ctl.sock",
+                qmp_socket_resolver=lambda _vm: Path(tmp) / "missing-qmp.sock",
                 command_runner=fake_runner,
                 run_sync=True,
             )
@@ -1200,14 +1223,15 @@ class TestPauseResumeAndSeamlessBackend(unittest.TestCase):
 
             self.assertTrue(results[0].ok)
             self.assertIn("Resumed VM", results[0].message)
-            # 1st call: reims-ctl resume macos-nocopy
-            self.assertEqual(recorded[0][0], ["/opt/reims-ctl", "resume", "macos-nocopy"])
-            # 2nd call: corona open Safari maxpx=3200 --clipboard with M2V_MULTIMIP_FEEDBACK_LOOP=1
+            # 1st call: cached pause capability probe, 2nd call: reims-ctl resume macos-nocopy
+            self.assertEqual(recorded[0][0], ["/opt/reims-ctl", "pause", "--help"])
+            self.assertEqual(recorded[1][0], ["/opt/reims-ctl", "resume", "macos-nocopy"])
+            # 3rd call: corona open Safari maxpx=3200 --clipboard nocopy=fast with M2V_MULTIMIP_FEEDBACK_LOOP=1
             self.assertEqual(
-                recorded[1][0],
-                ["/opt/corona", "open", "Safari", "maxpx=3200", "--clipboard"],
+                recorded[2][0],
+                ["/opt/corona", "open", "Safari", "maxpx=3200", "--clipboard", "nocopy=fast"],
             )
-            env_passed = recorded[1][1] or {}
+            env_passed = recorded[2][1] or {}
             self.assertEqual(env_passed.get("M2V_MULTIMIP_FEEDBACK_LOOP"), "1")
             self.assertEqual(env_passed.get("CORONA_LINUX_HANDOFF"), "1")
             self.assertEqual(env_passed.get("CORONA_HOST_ROOT"), tmp)
@@ -1320,15 +1344,15 @@ class TestPauseResumeAndSeamlessBackend(unittest.TestCase):
         base = CoronaConfig()
         self.assertEqual(
             build_open_argv("Pages", base.with_display_quality("native_hidpi"), corona_bin="corona"),
-            ["corona", "open", "Pages", "maxpx=0", "scale=2", "--clipboard"],
+            ["corona", "open", "Pages", "maxpx=0", "scale=2", "--clipboard", "nocopy=fast"],
         )
         self.assertEqual(
             build_open_argv("Pages", base.with_display_quality("balanced_3k"), corona_bin="corona"),
-            ["corona", "open", "Pages", "maxpx=3200", "--clipboard"],
+            ["corona", "open", "Pages", "maxpx=3200", "--clipboard", "nocopy=fast"],
         )
         self.assertEqual(
             build_open_argv("Pages", base.with_display_quality("fast_1440p"), corona_bin="corona"),
-            ["corona", "open", "Pages", "maxpx=2560", "--clipboard"],
+            ["corona", "open", "Pages", "maxpx=2560", "--clipboard", "nocopy=fast"],
         )
 
         env_off = build_launch_env(CoronaConfig(linux_handoff=False, virtiofs_home=False))
@@ -1529,6 +1553,10 @@ class TestUIAndModelSmoke(unittest.TestCase):
             ".hero-card",
             ".card-controls-bar",
             ".app-launch-btn",
+            ".app-close-btn",
+            ".app-status-pill",
+            ".app-tile-running",
+            ".app-tile-launching",
             ".status-running",
             ".status-paused",
             ".status-stopped",
@@ -1536,11 +1564,20 @@ class TestUIAndModelSmoke(unittest.TestCase):
         ):
             self.assertIn(required_class, css_text)
 
-        from corona_gui.views.apps import _STATUS_CLASSES, _STATUS_LABELS
+        from corona_gui.views.apps import _STATUS_CLASSES, _STATUS_LABELS, describe_vm_status
 
         for state in ("running", "paused", "stopped", "starting"):
             self.assertIn(state, _STATUS_LABELS)
             self.assertIn(f"status-{state}", _STATUS_CLASSES)
+
+        self.assertEqual(
+            describe_vm_status(VMStatus(vm_state="running", mode="app", ctl_available=True, windows=())),
+            ("starting", "Waiting for window…"),
+        )
+        self.assertEqual(
+            describe_vm_status(VMStatus(vm_state="running", launching_app="Notes")),
+            ("starting", "Waiting for window…"),
+        )
 
         import gi
 
@@ -1573,6 +1610,14 @@ class TestUIAndModelSmoke(unittest.TestCase):
             on_open_wizard=lambda: None,
         )
 
+        # Running Safari tile shows Running pill and visible Close button
+        safari_tile = apps_view._tiles.get("com.apple.Safari")
+        self.assertIsNotNone(safari_tile)
+        assert safari_tile is not None
+        self.assertTrue(safari_tile.status_pill.get_visible())
+        self.assertEqual(safari_tile.status_label.get_label(), "Running")
+        self.assertTrue(safari_tile.close_btn.get_visible())
+
         # Exercise state transitions and config updates across both views
         backend.pause_vm()
         apps_view.update_status(backend.status)
@@ -1582,10 +1627,616 @@ class TestUIAndModelSmoke(unittest.TestCase):
         apps_view.update_status(backend.status)
         self.assertEqual(apps_view._pause_resume_label.get_label(), "Pause")
 
+        # Waiting for window state reflects honestly in hero pill and tile
+        apps_view.update_status(
+            VMStatus(
+                vm_state="running",
+                vm="macos-nocopy",
+                mode="app",
+                ctl_available=True,
+                ctl_connected=True,
+                multi_app=True,
+                windows=(),
+                launching_app="Notes",
+            )
+        )
+        self.assertEqual(apps_view._status_label.get_label(), "Waiting for window…")
+        notes_tile = apps_view._tiles.get("com.apple.Notes")
+        self.assertIsNotNone(notes_tile)
+        assert notes_tile is not None
+        self.assertEqual(notes_tile.status_label.get_label(), "Waiting…")
+        self.assertEqual(notes_tile.sub_label.get_label(), "Waiting for window…")
+
         new_cfg = backend.save_config(backend.config.with_display_quality("native_hidpi"))
         apps_view.update_config(new_cfg)
         settings_view.sync_from_config(new_cfg)
         self.assertEqual(apps_view._preset_badge.get_label(), "Native HiDPI 2×")
+
+
+class _MockUnixServer:
+    """Tiny AF_UNIX stream server for offline ctl.sock and QEMU QMP unit tests."""
+
+    def __init__(self, path: Path, handler) -> None:
+        self.path = path
+        self._handler = handler
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(str(path))
+        self._sock.listen(8)
+        self._sock.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                with conn:
+                    conn.settimeout(2.0)
+                    self._handler(conn)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+
+class TestNocopyDefaultAndSettings(unittest.TestCase):
+    def test_nocopy_defaults_persistence_and_coercion(self) -> None:
+        self.assertEqual(VALID_NOCOPY, ("fast", "on", "off"))
+        cfg = CoronaConfig()
+        self.assertEqual(cfg.nocopy, "fast")
+        self.assertEqual(cfg.safe_summary()["nocopy"], "fast")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            for mode in ("fast", "on", "off"):
+                save_config(CoronaConfig(nocopy=mode), cfg_path)
+                loaded = load_config(cfg_path)
+                self.assertEqual(loaded.nocopy, mode)
+
+            # Missing or invalid nocopy coerces safely to "fast"
+            cfg_path.write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+            self.assertEqual(load_config(cfg_path).nocopy, "fast")
+
+            cfg_path.write_text(json.dumps({"nocopy": "bogus"}), encoding="utf-8")
+            self.assertEqual(load_config(cfg_path).nocopy, "fast")
+
+            # Legacy "speed" field fallback still honored
+            cfg_path.write_text(json.dumps({"speed": "off"}), encoding="utf-8")
+            self.assertEqual(load_config(cfg_path).nocopy, "off")
+
+    def test_open_and_desktop_argv_pass_nocopy(self) -> None:
+        self.assertIn("nocopy=fast", build_open_argv("Safari", CoronaConfig(), corona_bin="corona"))
+        self.assertIn("nocopy=fast", build_desktop_argv(CoronaConfig(), corona_bin="corona"))
+        self.assertIn("nocopy=on", build_open_argv("Safari", CoronaConfig(nocopy="on"), corona_bin="corona"))
+        self.assertIn("nocopy=off", build_desktop_argv(CoronaConfig(nocopy="off"), corona_bin="corona"))
+        # Explicit override wins over config
+        self.assertIn(
+            "nocopy=off",
+            build_open_argv("Safari", CoronaConfig(nocopy="fast"), corona_bin="corona", nocopy="off"),
+        )
+        diag = collect_safe_diagnostics(config=CoronaConfig(nocopy="fast"), vm_state="stopped")
+        self.assertIn("nocopy=fast", format_diagnostics_report(diag))
+
+
+class TestCtlSockLiveStatusCloseAndWaiting(unittest.TestCase):
+    def test_ctl_sock_status_parsing_matching_close_and_fallback(self) -> None:
+        from corona_gui.views.apps import describe_vm_status
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            sock_path = tmp / "ctl.sock"
+            received: list[str] = []
+            state = {
+                "connected": True,
+                "multi_app": True,
+                "allow_close": True,
+                "windows": [
+                    {"id": 7, "app": "Safari", "app_id": "corona.safari", "title": "Start Page", "focused": True},
+                    {"id": 9, "app": "Notes", "app_id": "corona.notes", "title": "Scratchpad", "focused": False},
+                ],
+            }
+
+            def handle_ctl(conn: socket.socket) -> None:
+                data = conn.recv(4096).decode("utf-8", errors="replace").strip()
+                received.append(data)
+                if data == "STATUS":
+                    reply = {
+                        "ok": True,
+                        "connected": state["connected"],
+                        "multi_app": state["multi_app"],
+                        "windows": state["windows"],
+                    }
+                elif data.startswith("CLOSE "):
+                    if state["allow_close"]:
+                        wid = int(data.split()[1])
+                        state["windows"] = [w for w in state["windows"] if w["id"] != wid]
+                        reply = {"ok": True}
+                    else:
+                        reply = {"ok": False, "status": 3, "error": "unknown control command"}
+                else:
+                    reply = {"ok": False, "error": "unknown"}
+                conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+
+            server = _MockUnixServer(sock_path, handle_ctl)
+            try:
+                ctl = query_ctl_status(sock_path)
+                self.assertTrue(ctl.available)
+                self.assertTrue(ctl.connected)
+                self.assertTrue(ctl.multi_app)
+                self.assertEqual(len(ctl.windows), 2)
+
+                safari = AppEntry(name="Safari", app_arg="Safari", bundle_id="com.apple.Safari")
+                notes = AppEntry(name="Notes", app_arg="Notes", bundle_id="com.apple.Notes")
+                preview = AppEntry(name="Preview", app_arg="Preview", bundle_id="com.apple.Preview")
+
+                self.assertEqual([w.id for w in match_running_windows(safari, ctl.windows)], [7])
+                self.assertEqual(match_running_windows(preview, ctl.windows), [])
+
+                vm_status = VMStatus(
+                    vm_state="running",
+                    vm="macos-nocopy",
+                    mode="app",
+                    ctl_available=ctl.available,
+                    ctl_connected=ctl.connected,
+                    multi_app=ctl.multi_app,
+                    windows=ctl.windows,
+                )
+                self.assertTrue(is_app_running(safari, vm_status))
+                self.assertTrue(is_app_running(notes, vm_status))
+                self.assertFalse(is_app_running(preview, vm_status))
+                self.assertFalse(is_waiting_for_window(vm_status))
+                self.assertEqual(describe_vm_status(vm_status), ("running", "Running"))
+
+                # Launching preview while Safari/Notes are open => waiting state for preview
+                launching_status = VMStatus(
+                    vm_state="running",
+                    vm="macos-nocopy",
+                    mode="app",
+                    ctl_available=True,
+                    ctl_connected=True,
+                    multi_app=True,
+                    windows=ctl.windows,
+                    launching_app="Preview",
+                )
+                self.assertTrue(is_app_launching(preview, launching_status))
+                self.assertFalse(is_app_running(preview, launching_status))
+                self.assertTrue(is_waiting_for_window(launching_status))
+                self.assertEqual(describe_vm_status(launching_status), ("starting", "Waiting for window…"))
+
+                # Backend refresh_status enriches VMStatus from ctl.sock and closes Safari via ctl.sock CLOSE
+                runner_calls: list[list[str]] = []
+
+                def fake_runner(argv, _timeout, _stdin, _env):
+                    runner_calls.append(list(argv))
+                    if argv[:3] == ["/opt/corona", "status", "--json"]:
+                        return CommandOutput(
+                            0,
+                            json.dumps({"vm_state": "running", "vm": "macos-nocopy", "mode": "app", "app": "Safari"}),
+                        )
+                    if argv == ["hyprctl", "clients", "-j"]:
+                        return CommandOutput(
+                            0,
+                            json.dumps([{"address": "0xabc", "class": "corona.notes", "title": "Notes"}]),
+                        )
+                    if argv == ["hyprctl", "dispatch", "closewindow", "address:0xabc"]:
+                        return CommandOutput(0, "ok\n")
+                    return CommandOutput(0, "ok\n")
+
+                backend = CoronaBackend(
+                    config_path=tmp / "config.json",
+                    catalog_path=tmp / "apps.json",
+                    corona_bin="/opt/corona",
+                    ctl_socket_path=sock_path,
+                    qmp_socket_resolver=lambda _vm: tmp / "missing-qmp.sock",
+                    command_runner=fake_runner,
+                    run_sync=True,
+                )
+                backend.refresh_status()
+                self.assertTrue(backend.status.ctl_available)
+                self.assertTrue(backend.status.multi_app)
+                self.assertEqual(len(backend.status.windows), 2)
+
+                close_res: list[ActionResult] = []
+                backend.close_app(safari, on_done=close_res.append)
+                self.assertTrue(close_res[0].ok)
+                self.assertIn("CLOSE 7", received)
+                self.assertEqual([w.app for w in backend.status.windows], ["Notes"])
+
+                # When ctl.sock doesn't implement CLOSE, close_app falls back cleanly to Hyprland IPC
+                state["allow_close"] = False
+                old_sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+                try:
+                    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = "test-sig"
+                    fb_res: list[ActionResult] = []
+                    backend.close_app(notes, on_done=fb_res.append)
+                    self.assertTrue(fb_res[0].ok, fb_res[0].message)
+                    self.assertIn(["hyprctl", "clients", "-j"], runner_calls)
+                    self.assertIn(["hyprctl", "dispatch", "closewindow", "address:0xabc"], runner_calls)
+                finally:
+                    if old_sig is None:
+                        os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+                    else:
+                        os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = old_sig
+            finally:
+                server.close()
+
+            # Missing ctl.sock degrades cleanly without raising
+            missing = query_ctl_status(tmp / "nonexistent-ctl.sock")
+            self.assertFalse(missing.available)
+            self.assertFalse(missing.connected)
+            self.assertEqual(missing.windows, ())
+
+
+class TestMultiAppWarmLaunch(unittest.TestCase):
+    def test_should_use_warm_add_logic_and_launch_argv(self) -> None:
+        self.assertTrue(
+            should_use_warm_add(
+                VMStatus(vm_state="running", mode="app"),
+                CtlSessionState(available=True, connected=True, multi_app=True),
+            )
+        )
+        self.assertFalse(
+            should_use_warm_add(
+                VMStatus(vm_state="running", mode="app"),
+                CtlSessionState(available=True, connected=True, multi_app=False),
+            )
+        )
+        self.assertFalse(
+            should_use_warm_add(
+                VMStatus(vm_state="stopped"),
+                CtlSessionState(available=False),
+            )
+        )
+        self.assertTrue(
+            should_use_warm_add(
+                VMStatus(vm_state="running", mode="app", app="Safari"),
+                CtlSessionState(available=False),
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            sock_path = tmp / "ctl.sock"
+
+            def handle_ctl(conn: socket.socket) -> None:
+                _ = conn.recv(4096)
+                reply = {
+                    "ok": True,
+                    "connected": True,
+                    "multi_app": True,
+                    "windows": [{"id": 1, "app": "Safari", "app_id": "corona.safari"}],
+                }
+                conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+
+            server = _MockUnixServer(sock_path, handle_ctl)
+            try:
+                recorded: list[list[str]] = []
+
+                def fake_runner(argv, _timeout, _stdin, _env):
+                    recorded.append(list(argv))
+                    if argv[:3] == ["/opt/corona", "status", "--json"]:
+                        return CommandOutput(0, json.dumps({"vm_state": "running", "vm": "macos-nocopy", "mode": "app", "app": "Safari"}))
+                    return CommandOutput(0, "ok\n")
+
+                backend = CoronaBackend(
+                    config_path=tmp / "config.json",
+                    catalog_path=tmp / "apps.json",
+                    corona_bin="/opt/corona",
+                    ctl_socket_path=sock_path,
+                    qmp_socket_resolver=lambda _vm: tmp / "missing-qmp.sock",
+                    command_runner=fake_runner,
+                    run_sync=True,
+                )
+                backend.status = VMStatus(vm_state="running", vm="macos-nocopy", mode="app", app="Safari")
+                res: list[ActionResult] = []
+                backend.launch_app(AppEntry(name="Notes", app_arg="Notes"), on_done=res.append)
+                self.assertTrue(res[0].ok)
+                self.assertEqual(
+                    recorded[0],
+                    ["/opt/corona", "open", "Notes", "--add", "maxpx=auto", "--clipboard", "nocopy=fast"],
+                )
+            finally:
+                server.close()
+
+            # Graceful fallback when ctl.sock is absent and --add returns exit code 2
+            fb_recorded: list[list[str]] = []
+
+            def fallback_runner(argv, _timeout, _stdin, _env):
+                fb_recorded.append(list(argv))
+                if "--add" in argv:
+                    return CommandOutput(2, "", "unknown option --add")
+                if argv[:3] == ["/opt/corona", "status", "--json"]:
+                    return CommandOutput(0, json.dumps({"vm_state": "running", "vm": "macos-nocopy", "mode": "app", "app": "Notes"}))
+                return CommandOutput(0, "ok\n")
+
+            backend_fb = CoronaBackend(
+                config_path=tmp / "config2.json",
+                catalog_path=tmp / "apps2.json",
+                corona_bin="/opt/corona",
+                ctl_socket_path=tmp / "absent-ctl.sock",
+                qmp_socket_resolver=lambda _vm: tmp / "missing-qmp.sock",
+                command_runner=fallback_runner,
+                run_sync=True,
+            )
+            backend_fb.status = VMStatus(vm_state="running", vm="macos-nocopy", mode="app", app="Safari")
+            fb_res: list[ActionResult] = []
+            backend_fb.launch_app(AppEntry(name="Notes", app_arg="Notes"), on_done=fb_res.append)
+            self.assertTrue(fb_res[0].ok)
+            self.assertIn("--add", fb_recorded[0])
+            self.assertNotIn("--add", fb_recorded[1])
+
+
+class TestQMPPauseResumeFallback(unittest.TestCase):
+    def test_qmp_fallback_caches_capability_probe_and_reflects_paused_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            qmp_sock = tmp / "qmp.sock"
+            qmp_state = {"running": True, "commands": []}
+
+            def handle_qmp(conn: socket.socket) -> None:
+                reader = conn.makefile("r", encoding="utf-8")
+                writer = conn.makefile("w", encoding="utf-8")
+                try:
+                    writer.write(json.dumps({"QMP": {"version": {"qemu": {"major": 9}}, "capabilities": []}}) + "\n")
+                    writer.flush()
+                    for raw_line in reader:
+                        if not raw_line.strip():
+                            continue
+                        req = json.loads(raw_line)
+                        cmd = req.get("execute")
+                        qmp_state["commands"].append(cmd)
+                        if cmd == "qmp_capabilities":
+                            writer.write(json.dumps({"return": {}}) + "\n")
+                        elif cmd == "stop":
+                            qmp_state["running"] = False
+                            writer.write(json.dumps({"event": "STOP", "timestamp": {"seconds": 1}}) + "\n")
+                            writer.write(json.dumps({"return": {}}) + "\n")
+                        elif cmd == "cont":
+                            qmp_state["running"] = True
+                            writer.write(json.dumps({"event": "RESUME", "timestamp": {"seconds": 2}}) + "\n")
+                            writer.write(json.dumps({"return": {}}) + "\n")
+                        elif cmd == "query-status":
+                            writer.write(
+                                json.dumps(
+                                    {
+                                        "return": {
+                                            "running": qmp_state["running"],
+                                            "status": "running" if qmp_state["running"] else "paused",
+                                        }
+                                    }
+                                )
+                                + "\n"
+                            )
+                        else:
+                            writer.write(json.dumps({"error": {"class": "CommandNotFound", "desc": str(cmd)}}) + "\n")
+                        writer.flush()
+                finally:
+                    writer.close()
+                    reader.close()
+
+            server = _MockUnixServer(qmp_sock, handle_qmp)
+            try:
+                reims_calls: list[list[str]] = []
+
+                def fake_runner(argv, _timeout, _stdin, _env):
+                    reims_calls.append(list(argv))
+                    if argv == ["/opt/reims-ctl", "pause", "--help"]:
+                        return CommandOutput(2, "", "error: unrecognized subcommand 'pause'")
+                    if argv[:3] == ["/opt/corona", "status", "--json"]:
+                        return CommandOutput(
+                            0,
+                            json.dumps({"vm_state": "running", "vm": "macos-nocopy", "mode": "desktop", "tunnel": "up"}),
+                        )
+                    return CommandOutput(0, "ok\n")
+
+                backend = CoronaBackend(
+                    config_path=tmp / "config.json",
+                    catalog_path=tmp / "apps.json",
+                    corona_bin="/opt/corona",
+                    reims_bin="/opt/reims-ctl",
+                    ctl_socket_path=tmp / "missing-ctl.sock",
+                    qmp_socket_resolver=lambda _vm: qmp_sock,
+                    command_runner=fake_runner,
+                    run_sync=True,
+                )
+                backend.status = VMStatus(vm_state="running", vm="macos-nocopy", speed="fast", tunnel="up")
+
+                # 1. Pause falls back to QMP `stop`
+                p_res: list[ActionResult] = []
+                backend.pause_vm(on_done=p_res.append)
+                self.assertTrue(p_res[0].ok, p_res[0].message)
+                self.assertEqual(backend.status.vm_state, "paused")
+                self.assertIn("stop", qmp_state["commands"])
+                self.assertEqual(query_qmp_vm_state(qmp_sock), "paused")
+
+                # 2. refresh_status reflects QMP paused state even if corona status --json says running
+                backend.refresh_status()
+                self.assertEqual(backend.status.vm_state, "paused")
+
+                # 3. Resume falls back to QMP `cont` and reuses cached capability probe (not re-probed)
+                r_res: list[ActionResult] = []
+                backend.resume_vm(on_done=r_res.append)
+                self.assertTrue(r_res[0].ok, r_res[0].message)
+                self.assertEqual(backend.status.vm_state, "running")
+                self.assertIn("cont", qmp_state["commands"])
+                self.assertEqual(query_qmp_vm_state(qmp_sock), "running")
+
+                # Capability check was cached: invoked only once across pause + resume
+                probe_count = sum(1 for c in reims_calls if c == ["/opt/reims-ctl", "pause", "--help"])
+                self.assertEqual(probe_count, 1)
+
+                # Direct helper smoke
+                ok_p, _ = qmp_pause_vm(qmp_sock)
+                self.assertTrue(ok_p)
+                self.assertEqual(query_qmp_vm_state(qmp_sock), "paused")
+                ok_r, _ = qmp_resume_vm(qmp_sock)
+                self.assertTrue(ok_r)
+                self.assertEqual(query_qmp_vm_state(qmp_sock), "running")
+            finally:
+                server.close()
+
+
+class TestUndefinedAppNamesFix(unittest.TestCase):
+    @staticmethod
+    def _load_sync_apps_module():
+        path = REPO_ROOT / "linux" / "corona-sync-apps"
+        loader = importlib.machinery.SourceFileLoader("corona_sync_apps_mod", str(path))
+        spec = importlib.util.spec_from_loader("corona_sync_apps_mod", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_gui_catalog_parser_sanitizes_undefined_names(self) -> None:
+        raw = {
+            "apps": [
+                {"name": "undefined", "app_arg": "Chess", "bundle_id": "com.apple.Chess"},
+                {"name": "undefined", "app_arg": "Mail", "bundle_id": "com.apple.mail"},
+                {"name": "null", "app_arg": "Photo Booth.app", "bundle_id": "com.apple.PhotoBooth"},
+                {"name": "(null)", "app_arg": "Stickies", "bundle_id": "com.apple.Stickies"},
+                {"name": "Safari", "app_arg": "Safari", "bundle_id": "com.apple.Safari"},
+            ]
+        }
+        apps = parse_app_catalog_data(raw)
+        self.assertEqual([a.name for a in apps], ["Chess", "Mail", "Photo Booth", "Stickies", "Safari"])
+
+    def test_sync_apps_name_fallback_and_guest_scanner_never_emit_undefined(self) -> None:
+        mod = self._load_sync_apps_module()
+
+        # Fallback order: CFBundleDisplayName -> CFBundleName -> app_arg -> .app basename
+        self.assertEqual(
+            mod.resolve_app_display_name("Custom Display", "Chess", bundle_name="BundleName"),
+            "Custom Display",
+        )
+        self.assertEqual(
+            mod.resolve_app_display_name("undefined", "Mail", bundle_name="Mail"),
+            "Mail",
+        )
+        self.assertEqual(
+            mod.resolve_app_display_name(None, "Photo Booth.app", bundle_name="undefined"),
+            "Photo Booth",
+        )
+        self.assertEqual(
+            mod.resolve_app_display_name(
+                "", "", bundle_name="(null)", bundle_basename="/System/Applications/Stickies.app"
+            ),
+            "Stickies",
+        )
+
+        # JXA script uses safe plistStr / isNil() helper and never unguarded String(ObjC.unwrap(...))
+        self.assertIn("function plistStr", mod._GUEST_SCAN_SH)
+        self.assertIn("isNil()", mod._GUEST_SCAN_SH)
+        self.assertNotIn("String(ObjC.unwrap(dName))", mod._GUEST_SCAN_SH)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            # 1) load_catalog heals stale "name": "undefined" entries in apps.json
+            stale_catalog = tmp / "stale-apps.json"
+            stale_catalog.write_text(
+                json.dumps(
+                    {
+                        "apps": [
+                            {"name": "undefined", "app_arg": "Chess", "bundle_id": "com.apple.Chess"},
+                            {"name": "undefined", "app_arg": "Photo Booth", "bundle_id": "com.apple.PhotoBooth"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = mod.load_catalog(stale_catalog)
+            self.assertEqual([e["name"] for e in loaded], ["Chess", "Photo Booth"])
+
+            # 2) End-to-end --scan-vm --catalog-only on bundles missing CFBundleDisplayName / CFBundleName
+            sys_apps = tmp / "SystemApplications"
+            sys_apps.mkdir()
+
+            def write_bundle(folder: str, info: dict) -> None:
+                b = sys_apps / folder / "Contents"
+                b.mkdir(parents=True, exist_ok=True)
+                with open(b / "Info.plist", "wb") as fh:
+                    plistlib.dump(info, fh)
+
+            # Missing CFBundleDisplayName, has CFBundleName (like Chess/Mail)
+            write_bundle("Chess.app", {"CFBundleName": "Chess", "CFBundleIdentifier": "com.apple.Chess"})
+            # Missing both CFBundleDisplayName and CFBundleName -> falls back to .app basename
+            write_bundle("Mail.app", {"CFBundleIdentifier": "com.apple.mail"})
+            # Literal "undefined" in CFBundleDisplayName -> falls back to CFBundleName
+            write_bundle(
+                "Photo Booth.app",
+                {
+                    "CFBundleDisplayName": "undefined",
+                    "CFBundleName": "Photo Booth",
+                    "CFBundleIdentifier": "com.apple.PhotoBooth",
+                },
+            )
+            # Literal "undefined" in both -> falls back to .app basename
+            write_bundle(
+                "Stickies.app",
+                {
+                    "CFBundleDisplayName": "undefined",
+                    "CFBundleName": "undefined",
+                    "CFBundleIdentifier": "com.apple.Stickies",
+                },
+            )
+
+            mock_corona = tmp / "mock-corona"
+            mock_corona.write_text(
+                "#!/bin/bash\n"
+                'printf \'{"vm_state":"running","vm":"macos-nocopy","mode":"desktop","tunnel":"up"}\\n\'\n',
+                encoding="utf-8",
+            )
+            mock_corona.chmod(0o755)
+            mock_guest = tmp / "mock-guest.sh"
+            mock_guest.write_text(
+                "#!/bin/bash\n"
+                'if [ "${1:-}" = "ssh" ]; then\n'
+                "  shift\n"
+                f'  CORONA_SCAN_ROOTS="{sys_apps}" exec sh -s\n'
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            mock_guest.chmod(0o755)
+
+            out_catalog = tmp / "out-apps.json"
+            proc = subprocess.run(
+                [
+                    str(REPO_ROOT / "linux" / "corona-sync-apps"),
+                    "--scan-vm",
+                    "--catalog-only",
+                    "--corona-bin",
+                    str(mock_corona),
+                    "--guest-sh",
+                    str(mock_guest),
+                    "--catalog-out",
+                    str(out_catalog),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env={**os.environ, "XDG_DATA_HOME": str(tmp / "xdg")},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            parsed = json.loads(out_catalog.read_text(encoding="utf-8"))
+            names = [a["name"] for a in parsed["apps"]]
+            self.assertEqual(names, ["Chess", "Mail", "Photo Booth", "Stickies"])
+            self.assertNotIn("undefined", out_catalog.read_text(encoding="utf-8").lower())
 
 
 if __name__ == "__main__":

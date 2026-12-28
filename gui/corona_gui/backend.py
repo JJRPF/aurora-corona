@@ -6,9 +6,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -16,9 +17,12 @@ from .config import (
     DEFAULT_GUEST_SHARED_ROOT,
     STOCK_APPLE_APP_NAMES,
     STOCK_APPLE_BUNDLE_IDS,
+    VALID_NOCOPY,
     CoronaConfig,
+    get_cache_dir,
     get_config_path,
     get_data_dir,
+    get_xdg_data_home,
     load_config,
     save_config,
 )
@@ -29,6 +33,7 @@ from .diagnostics import (
     probe_system_checks,
     sanitize_text,
 )
+from .icons import app_icon_slug, slugify
 
 Callback = Callable[[Any], None]
 Dispatcher = Callable[[Callable[[], Any]], Any]
@@ -180,8 +185,29 @@ def filter_catalog_for_shortcuts(
 
 
 @dataclass(frozen=True)
+class CtlWindow:
+    """Live macOS window reported by corona-win over ctl.sock STATUS."""
+
+    id: int
+    app: str
+    app_id: str = ""
+    title: str = ""
+    focused: bool = False
+
+
+@dataclass(frozen=True)
+class CtlSessionState:
+    """Snapshot of the live Corona control socket (ctl.sock)."""
+
+    available: bool = False
+    connected: bool = False
+    multi_app: bool = False
+    windows: tuple[CtlWindow, ...] = ()
+
+
+@dataclass(frozen=True)
 class VMStatus:
-    """Current macOS VM lifecycle state."""
+    """Current macOS VM lifecycle state and live Corona window session."""
 
     vm_state: str = "stopped"  # "stopped" | "starting" | "running" | "paused"
     vm: str | None = None
@@ -190,6 +216,11 @@ class VMStatus:
     speed: str | None = None
     fullscreen: bool = False
     tunnel: str = "down"
+    ctl_available: bool = False
+    ctl_connected: bool = False
+    multi_app: bool = False
+    windows: tuple[CtlWindow, ...] = ()
+    launching_app: str | None = None
 
     @classmethod
     def from_json_dict(cls, data: Mapping[str, Any]) -> VMStatus:
@@ -208,6 +239,356 @@ class VMStatus:
             fullscreen=bool(data.get("fullscreen", False)),
             tunnel=str(data.get("tunnel") or "down"),
         )
+
+
+def resolve_ctl_socket_path(
+    *,
+    env: Mapping[str, str] | None = None,
+    cache_dir: Path | None = None,
+) -> Path | None:
+    """Locate Corona's live control socket ($CORONA_CTL_SOCK or ~/.cache/corona/ctl.sock)."""
+    e = env if env is not None else os.environ
+    explicit = e.get("CORONA_CTL_SOCK")
+    if explicit is not None:
+        cleaned = explicit.strip()
+        if not cleaned or cleaned.lower() in ("off", "0"):
+            return None
+        return Path(cleaned).expanduser()
+
+    primary = get_cache_dir(cache_dir) / "ctl.sock"
+    if primary.exists():
+        return primary
+
+    rt = (e.get("XDG_RUNTIME_DIR") or "").strip()
+    if rt:
+        rt_sock = Path(rt).expanduser() / "corona-ctl.sock"
+        if rt_sock.exists():
+            return rt_sock
+
+    return primary
+
+
+def send_ctl_command(
+    sock_path: Path | str,
+    line: str,
+    *,
+    timeout: float = 2.0,
+) -> dict[str, Any] | None:
+    """Send one newline-terminated command to corona-win ctl.sock and parse JSON reply."""
+    path = Path(sock_path).expanduser()
+    if not path.exists():
+        return None
+    payload = (line.rstrip("\r\n") + "\n").encode("utf-8")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout)
+            sock.connect(str(path))
+            sock.sendall(payload)
+            chunks: list[bytes] = []
+            total = 0
+            while total < 262144:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if b"\n" in chunk:
+                    break
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return None
+        first_line = raw.splitlines()[0]
+        parsed = json.loads(first_line)
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def query_ctl_status(
+    sock_path: Path | str | None = None,
+    *,
+    timeout: float = 1.0,
+) -> CtlSessionState:
+    """Query corona-win ctl.sock STATUS, degrading cleanly when absent or older."""
+    resolved = Path(sock_path).expanduser() if sock_path is not None else resolve_ctl_socket_path()
+    if resolved is None:
+        return CtlSessionState()
+    resp = send_ctl_command(resolved, "STATUS", timeout=timeout)
+    if not resp or not resp.get("ok"):
+        return CtlSessionState()
+
+    windows: list[CtlWindow] = []
+    raw_windows = resp.get("windows")
+    if isinstance(raw_windows, list):
+        for item in raw_windows:
+            if not isinstance(item, dict):
+                continue
+            raw_id = item.get("id")
+            try:
+                wid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            app_name = str(item.get("app") or "").strip()
+            app_id = str(item.get("app_id") or "").strip()
+            title = str(item.get("title") or "").strip()
+            focused = bool(item.get("focused", False))
+            windows.append(
+                CtlWindow(
+                    id=wid,
+                    app=app_name,
+                    app_id=app_id,
+                    title=title,
+                    focused=focused,
+                )
+            )
+    return CtlSessionState(
+        available=True,
+        connected=bool(resp.get("connected", False)),
+        multi_app=bool(resp.get("multi_app", False)),
+        windows=tuple(windows),
+    )
+
+
+def _app_candidate_names(app: AppEntry) -> set[str]:
+    names: set[str] = set()
+    for val in (app.name, app.app_arg):
+        cleaned = (val or "").strip().lower()
+        if cleaned:
+            names.add(cleaned)
+    return names
+
+
+def _app_candidate_app_ids(app: AppEntry) -> set[str]:
+    ids: set[str] = set()
+    slug = app_icon_slug(app.name, app.bundle_id)
+    if slug:
+        ids.add(f"corona.{slug}")
+    for raw in (app.name, app.app_arg):
+        s = slugify(raw or "")
+        if s:
+            ids.add(f"corona.{s}")
+    bid = (app.bundle_id or "").strip().lower()
+    if bid:
+        ids.add(f"corona.{bid}")
+        b_slug = slugify(bid)
+        if b_slug:
+            ids.add(f"corona.{b_slug}")
+    return ids
+
+
+def match_running_windows(
+    app: AppEntry,
+    windows: Sequence[CtlWindow],
+) -> list[CtlWindow]:
+    """Return all live ctl.sock windows belonging to the given catalog AppEntry."""
+    cand_names = _app_candidate_names(app)
+    cand_ids = _app_candidate_app_ids(app)
+    bid = (app.bundle_id or "").strip().lower()
+    matched: list[CtlWindow] = []
+    for win in windows:
+        w_app = win.app.strip().lower()
+        w_id = win.app_id.strip().lower()
+        if (
+            (w_app and w_app in cand_names)
+            or (w_id and w_id in cand_ids)
+            or (bid and w_id and w_id.endswith("." + bid))
+        ):
+            matched.append(win)
+    return matched
+
+
+def _window_matches_app_name(app_name: str, windows: Sequence[CtlWindow]) -> bool:
+    target = (app_name or "").strip().lower()
+    if not target:
+        return False
+    target_slug = f"corona.{slugify(target)}" if slugify(target) else ""
+    for win in windows:
+        if win.app.strip().lower() == target:
+            return True
+        if target_slug and win.app_id.strip().lower() == target_slug:
+            return True
+    return False
+
+
+def is_app_running(app: AppEntry, status: VMStatus) -> bool:
+    """Return True if the app currently has a live mapped macOS window."""
+    if status.vm_state != "running":
+        return False
+    if status.ctl_available:
+        return bool(match_running_windows(app, status.windows))
+    if status.mode == "app" and status.app:
+        if status.launching_app and status.launching_app.strip().lower() == status.app.strip().lower():
+            return False
+        return status.app.strip().lower() in _app_candidate_names(app)
+    return False
+
+
+def is_app_launching(app: AppEntry, status: VMStatus) -> bool:
+    """Return True while the GUI is launching this app and waiting for its window to map."""
+    if not status.launching_app:
+        return False
+    if status.launching_app.strip().lower() not in _app_candidate_names(app):
+        return False
+    if status.ctl_available and match_running_windows(app, status.windows):
+        return False
+    return True
+
+
+def is_waiting_for_window(status: VMStatus) -> bool:
+    """Return True when Corona is waiting for an app window to appear on screen."""
+    if status.vm_state not in ("running", "starting"):
+        return False
+    if status.launching_app:
+        if status.ctl_available and _window_matches_app_name(status.launching_app, status.windows):
+            return False
+        return True
+    if status.vm_state == "running" and status.mode == "app" and status.ctl_available:
+        return len(status.windows) == 0
+    return False
+
+
+def should_use_warm_add(
+    status: VMStatus,
+    ctl_state: CtlSessionState | None = None,
+) -> bool:
+    """Decide whether `corona open APP` should include `--add` for warm multi-app launch."""
+    if ctl_state is not None and ctl_state.available:
+        return bool(ctl_state.connected and ctl_state.multi_app)
+    if ctl_state is None and status.ctl_available:
+        return bool(status.ctl_connected and status.multi_app)
+    return status.vm_state == "running" and status.mode == "app" and bool(status.app)
+
+
+def resolve_qmp_socket_path(
+    vm_name: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    xdg_data_home: Path | None = None,
+) -> Path:
+    """Resolve QEMU QMP socket path (~/.local/share/reims-ctl/vms/<vm>/qmp.sock)."""
+    e = env if env is not None else os.environ
+    explicit = (e.get("CORONA_QMP") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    base = get_xdg_data_home(xdg_data_home)
+    return base / "reims-ctl" / "vms" / (vm_name or DEFAULT_VM_NAME) / "qmp.sock"
+
+
+def send_qmp_command(
+    sock_path: Path | str,
+    command: str,
+    arguments: Mapping[str, Any] | None = None,
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any]:
+    """Execute one QEMU QMP command over a Unix domain socket and return its response."""
+    path = Path(sock_path).expanduser()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(path))
+        reader = sock.makefile("r", encoding="utf-8", errors="replace")
+        writer = sock.makefile("w", encoding="utf-8")
+        try:
+            greeting = reader.readline()
+            if not greeting:
+                raise OSError("QMP socket closed before greeting")
+
+            writer.write(json.dumps({"execute": "qmp_capabilities"}) + "\n")
+            writer.flush()
+            cap_reply: dict[str, Any] | None = None
+            for _ in range(64):
+                line = reader.readline()
+                if not line:
+                    raise OSError("QMP socket closed during qmp_capabilities")
+                msg = json.loads(line)
+                if isinstance(msg, dict) and "event" not in msg:
+                    cap_reply = msg
+                    break
+            if cap_reply is None or "error" in cap_reply:
+                raise OSError(f"QMP capabilities failed: {cap_reply}")
+
+            req: dict[str, Any] = {"execute": command}
+            if arguments:
+                req["arguments"] = dict(arguments)
+            writer.write(json.dumps(req) + "\n")
+            writer.flush()
+
+            for _ in range(64):
+                line = reader.readline()
+                if not line:
+                    raise OSError(f"QMP socket closed awaiting {command}")
+                msg = json.loads(line)
+                if isinstance(msg, dict) and "event" not in msg:
+                    return msg
+            raise OSError(f"QMP did not return a reply for {command}")
+        finally:
+            try:
+                writer.close()
+            except OSError:
+                pass
+            try:
+                reader.close()
+            except OSError:
+                pass
+
+
+def query_qmp_vm_state(
+    sock_path: Path | str,
+    *,
+    timeout: float = 1.5,
+) -> str | None:
+    """Return 'paused' or 'running' from QEMU QMP `query-status`, or None if unavailable."""
+    path = Path(sock_path).expanduser()
+    if not path.exists():
+        return None
+    try:
+        reply = send_qmp_command(path, "query-status", timeout=timeout)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    ret = reply.get("return")
+    if not isinstance(ret, dict):
+        return None
+    running = ret.get("running")
+    raw_status = str(ret.get("status") or "").strip().lower()
+    if running is False or raw_status in (
+        "paused",
+        "suspended",
+        "prelaunch",
+        "inmigrate",
+        "finish-migrate",
+        "postmigrate",
+        "save-vm",
+    ):
+        return "paused"
+    if running is True or raw_status == "running":
+        return "running"
+    return None
+
+
+def qmp_pause_vm(sock_path: Path | str, *, timeout: float = 3.0) -> tuple[bool, str]:
+    """Pause a QEMU VM cleanly via QMP `stop`."""
+    try:
+        reply = send_qmp_command(sock_path, "stop", timeout=timeout)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return False, sanitize_text(str(exc))
+    if "error" in reply:
+        err = reply["error"]
+        desc = err.get("desc") if isinstance(err, dict) else str(err)
+        return False, sanitize_text(str(desc or "QMP stop failed"))
+    return True, "macOS VM paused"
+
+
+def qmp_resume_vm(sock_path: Path | str, *, timeout: float = 3.0) -> tuple[bool, str]:
+    """Resume a paused QEMU VM cleanly via QMP `cont`."""
+    try:
+        reply = send_qmp_command(sock_path, "cont", timeout=timeout)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return False, sanitize_text(str(exc))
+    if "error" in reply:
+        err = reply["error"]
+        desc = err.get("desc") if isinstance(err, dict) else str(err)
+        return False, sanitize_text(str(desc or "QMP cont failed"))
+    return True, "macOS VM resumed"
 
 
 @dataclass(frozen=True)
@@ -439,10 +820,14 @@ def build_open_argv(
     corona_bin: str = "corona",
     file_path: str | None = None,
     nocopy: str | None = None,
+    add: bool = False,
 ) -> list[str]:
     """Build exact argv list for `corona open` matching scripts/corona."""
     cfg = config.normalized()
-    argv = [corona_bin, "open", app_arg, f"maxpx={cfg.maxpx}"]
+    argv = [corona_bin, "open", app_arg]
+    if add:
+        argv.append("--add")
+    argv.append(f"maxpx={cfg.maxpx}")
     if cfg.scale in ("1", "2"):
         argv.append(f"scale={cfg.scale}")
     if cfg.clipboard_sync:
@@ -451,8 +836,8 @@ def build_open_argv(
         argv.append("--stats")
     if file_path:
         argv.extend(["--file", file_path])
-    if nocopy in ("fast", "on", "off"):
-        argv.append(f"nocopy={nocopy}")
+    eff_nocopy = nocopy if nocopy in VALID_NOCOPY else cfg.nocopy
+    argv.append(f"nocopy={eff_nocopy}")
     return argv
 
 
@@ -473,8 +858,8 @@ def build_desktop_argv(
         argv.append(f"scale={cfg.scale}")
     if cfg.hud_enabled:
         argv.append("--stats")
-    if nocopy in ("fast", "on", "off"):
-        argv.append(f"nocopy={nocopy}")
+    eff_nocopy = nocopy if nocopy in VALID_NOCOPY else cfg.nocopy
+    argv.append(f"nocopy={eff_nocopy}")
     return argv
 
 
@@ -597,6 +982,24 @@ def _parse_str_list(raw: Any, default: tuple[str, ...] = ()) -> tuple[str, ...]:
     return default
 
 
+_INVALID_CATALOG_NAMES: frozenset[str] = frozenset({"undefined", "null", "(null)"})
+
+
+def _sanitize_catalog_name(raw_name: Any, raw_arg: Any) -> str:
+    """Resolve an app display name, falling back to app_arg if missing or literal 'undefined'."""
+    if isinstance(raw_name, str):
+        cleaned = raw_name.strip()
+        if cleaned and cleaned.lower() not in _INVALID_CATALOG_NAMES:
+            return cleaned
+    if isinstance(raw_arg, str):
+        fallback = raw_arg.strip()
+        if fallback.lower().endswith(".app"):
+            fallback = fallback[:-4].strip()
+        if fallback and fallback.lower() not in _INVALID_CATALOG_NAMES:
+            return fallback
+    return ""
+
+
 def parse_app_catalog_data(parsed: Any) -> list[AppEntry]:
     """Parse decoded JSON catalog (either a list or {'apps': [...]}) into AppEntry objects."""
     if isinstance(parsed, dict) and isinstance(parsed.get("apps"), list):
@@ -611,15 +1014,14 @@ def parse_app_catalog_data(parsed: Any) -> list[AppEntry]:
     for item in raw_entries:
         if not isinstance(item, dict):
             continue
-        name = item.get("name")
-        if not isinstance(name, str) or not name.strip():
+        raw_arg = item.get("app_arg")
+        clean_name = _sanitize_catalog_name(item.get("name"), raw_arg)
+        if not clean_name:
             continue
-        clean_name = name.strip()
         if clean_name.lower() in seen_names:
             continue
         seen_names.add(clean_name.lower())
 
-        raw_arg = item.get("app_arg")
         app_arg = raw_arg.strip() if isinstance(raw_arg, str) and raw_arg.strip() else clean_name
         raw_bid = item.get("bundle_id")
         bundle_id = raw_bid.strip() if isinstance(raw_bid, str) else ""
@@ -682,6 +1084,8 @@ class CoronaBackend:
         sync_apps_bin: str | None = None,
         wake_launch_bin: str | None = None,
         reims_bin: str | None = None,
+        ctl_socket_path: Path | str | None = None,
+        qmp_socket_resolver: Callable[[str], Path] | None = None,
         dispatcher: Dispatcher | None = None,
         command_runner: CommandRunner | None = None,
         run_sync: bool = False,
@@ -692,6 +1096,10 @@ class CoronaBackend:
         self._sync_apps_bin = sync_apps_bin
         self._wake_launch_bin = wake_launch_bin
         self._reims_bin = reims_bin
+        self._ctl_socket_path = (
+            Path(ctl_socket_path).expanduser() if ctl_socket_path is not None else None
+        )
+        self._qmp_socket_resolver = qmp_socket_resolver
         self._dispatcher: Dispatcher = dispatcher or _default_dispatcher
         self._runner: CommandRunner = command_runner or _default_command_runner
         self._run_sync = run_sync
@@ -699,6 +1107,8 @@ class CoronaBackend:
         self.status: VMStatus = VMStatus()
         self._status_listeners: list[Callable[[VMStatus], None]] = []
         self._apps_listeners: list[Callable[[], None]] = []
+        self._reims_pause_caps: dict[str, tuple[bool, str]] = {}
+        self._launching_app: str | None = None
 
     @property
     def corona_bin(self) -> str:
@@ -846,6 +1256,153 @@ class CoronaBackend:
 
         self._spawn(worker)
 
+    def _get_ctl_socket_path(self) -> Path | None:
+        if self._ctl_socket_path is not None:
+            return self._ctl_socket_path
+        return resolve_ctl_socket_path()
+
+    def _get_qmp_socket_path(self, vm_name: str) -> Path:
+        if self._qmp_socket_resolver is not None:
+            return self._qmp_socket_resolver(vm_name)
+        return resolve_qmp_socket_path(vm_name)
+
+    def query_ctl_status(self) -> CtlSessionState:
+        """Query the live Corona control socket (degrades cleanly when absent)."""
+        return query_ctl_status(self._get_ctl_socket_path())
+
+    def _check_reims_pause_support(self, reims_bin: str) -> tuple[bool, str]:
+        """Cached capability probe checking whether `reims-ctl` supports `pause`."""
+        cached = self._reims_pause_caps.get(reims_bin)
+        if cached is not None:
+            return cached
+        res = self._exec_command(
+            [reims_bin, "pause", "--help"],
+            timeout=5,
+            success_msg="supported",
+            error_prefix="Pause unavailable",
+        )
+        if res.ok:
+            result = (True, "")
+        else:
+            detail_lines = (res.stderr or res.stdout or "").strip().splitlines()
+            tail = sanitize_text(detail_lines[-1]) if detail_lines else f"exit {res.returncode}"
+            result = (False, tail)
+        self._reims_pause_caps[reims_bin] = result
+        return result
+
+    def _pause_vm_sync(self, vm_name: str) -> ActionResult:
+        """Pause a running VM via `reims-ctl pause` (if supported) or QEMU QMP `stop`."""
+        reims_bin = self._get_reims_bin()
+        reims_err = ""
+        if reims_bin:
+            supported, cap_err = self._check_reims_pause_support(reims_bin)
+            if supported:
+                res = self._exec_command(
+                    build_reims_pause_argv(vm_name, reims_bin=reims_bin),
+                    timeout=30,
+                    success_msg="macOS VM paused",
+                    error_prefix="Pause unavailable",
+                )
+                if res.ok:
+                    return res
+                reims_err = res.message
+            else:
+                reims_err = cap_err
+
+        qmp_sock = self._get_qmp_socket_path(vm_name)
+        if qmp_sock.exists():
+            ok, msg = qmp_pause_vm(qmp_sock)
+            return ActionResult(
+                ok=ok,
+                message=msg if ok else f"Pause unavailable: {msg}",
+                returncode=0 if ok else 1,
+            )
+
+        if not reims_bin:
+            return ActionResult(
+                ok=False,
+                message="Pause unavailable: reims-ctl not found (use Stop VM instead).",
+                returncode=127,
+            )
+        if reims_err:
+            prefix = "" if reims_err.startswith("Pause unavailable:") else "Pause unavailable: "
+            return ActionResult(ok=False, message=f"{prefix}{reims_err}", returncode=1)
+        return ActionResult(
+            ok=False,
+            message="Pause unavailable: QMP socket not found (use Stop VM instead).",
+            returncode=1,
+        )
+
+    def _resume_vm_sync(self, vm_name: str) -> ActionResult:
+        """Resume a paused VM via `reims-ctl resume` (if `pause` supported) or QEMU QMP `cont`."""
+        reims_bin = self._get_reims_bin()
+        reims_err = ""
+        if reims_bin:
+            supported, cap_err = self._check_reims_pause_support(reims_bin)
+            if supported:
+                res = self._exec_command(
+                    build_reims_resume_argv(vm_name, reims_bin=reims_bin),
+                    timeout=30,
+                    success_msg="macOS VM resumed",
+                    error_prefix="Resume unavailable",
+                )
+                if res.ok:
+                    return res
+                reims_err = res.message
+            else:
+                reims_err = cap_err
+
+        qmp_sock = self._get_qmp_socket_path(vm_name)
+        if qmp_sock.exists():
+            ok, msg = qmp_resume_vm(qmp_sock)
+            return ActionResult(
+                ok=ok,
+                message=msg if ok else f"Resume unavailable: {msg}",
+                returncode=0 if ok else 1,
+            )
+
+        if not reims_bin:
+            return ActionResult(
+                ok=False,
+                message="Resume unavailable: reims-ctl not found (use Start VM instead).",
+                returncode=127,
+            )
+        if reims_err:
+            prefix = "" if reims_err.startswith("Resume unavailable:") else "Resume unavailable: "
+            return ActionResult(ok=False, message=f"{prefix}{reims_err}", returncode=1)
+        return ActionResult(
+            ok=False,
+            message="Resume unavailable: QMP socket not found (use Start VM instead).",
+            returncode=1,
+        )
+
+    def _enrich_status_with_live_probes(self, st: VMStatus) -> VMStatus:
+        """Merge QMP paused state and ctl.sock live windows into VMStatus."""
+        vm_state = st.vm_state
+        if vm_state == "running" and st.vm:
+            qmp_state = query_qmp_vm_state(self._get_qmp_socket_path(st.vm))
+            if qmp_state == "paused":
+                vm_state = "paused"
+
+        ctl = self.query_ctl_status() if vm_state == "running" else CtlSessionState()
+        launching = self._launching_app
+        if launching and ctl.available and _window_matches_app_name(launching, ctl.windows):
+            self._launching_app = None
+            launching = None
+        if vm_state == "stopped":
+            self._launching_app = None
+            launching = None
+
+        return replace(
+            st,
+            vm_state=vm_state,
+            ctl_available=ctl.available,
+            ctl_connected=ctl.connected,
+            multi_app=ctl.multi_app,
+            windows=ctl.windows,
+            launching_app=launching,
+        )
+
     def refresh_status(self, on_done: Callable[[VMStatus], None] | None = None) -> None:
         argv = build_status_argv(corona_bin=self._corona_bin)
 
@@ -860,14 +1417,15 @@ class CoronaBackend:
                     pass
             elif res.returncode == 127:
                 st = VMStatus(vm_state="stopped")
-            self._emit_status(st)
+            enriched = self._enrich_status_with_live_probes(st)
+            self._emit_status(enriched)
             if on_done is not None:
-                self._dispatcher(lambda s=st: on_done(s))
+                self._dispatcher(lambda s=enriched: on_done(s))
 
         self._run_async(argv, timeout=10, post_worker=after)
 
     def pause_vm(self, on_done: Callable[[ActionResult], None] | None = None) -> None:
-        """Pause a running VM via `reims-ctl pause <vm>`, with clean fallback if unavailable."""
+        """Pause a running VM via `reims-ctl pause` or QEMU QMP `stop` fallback."""
         if self.status.vm_state != "running":
             res = ActionResult(
                 ok=False,
@@ -878,21 +1436,10 @@ class CoronaBackend:
                 self._dispatcher(lambda: on_done(res))
             return
 
-        reims_bin = self._get_reims_bin()
-        if not reims_bin:
-            res = ActionResult(
-                ok=False,
-                message="Pause unavailable: reims-ctl not found (use Stop VM instead).",
-                returncode=127,
-            )
-            if on_done is not None:
-                self._dispatcher(lambda: on_done(res))
-            return
-
         vm_name = self._active_vm_name()
-        argv = build_reims_pause_argv(vm_name, reims_bin=reims_bin)
 
-        def after(res: ActionResult) -> None:
+        def worker() -> None:
+            res = self._pause_vm_sync(vm_name)
             if res.ok:
                 self._emit_status(
                     VMStatus(
@@ -903,18 +1450,13 @@ class CoronaBackend:
                         tunnel="down",
                     )
                 )
+            if on_done is not None:
+                self._dispatcher(lambda r=res: on_done(r))
 
-        self._run_async(
-            argv,
-            timeout=30,
-            on_done=on_done,
-            success_msg="macOS VM paused",
-            error_prefix="Pause unavailable",
-            post_worker=after,
-        )
+        self._spawn(worker)
 
     def resume_vm(self, on_done: Callable[[ActionResult], None] | None = None) -> None:
-        """Resume a paused VM via `reims-ctl resume <vm>`, with clean fallback if unavailable."""
+        """Resume a paused VM via `reims-ctl resume` or QEMU QMP `cont` fallback."""
         if self.status.vm_state == "running":
             res = ActionResult(ok=True, message="macOS VM is already running")
             if on_done is not None:
@@ -930,90 +1472,244 @@ class CoronaBackend:
                 self._dispatcher(lambda: on_done(res))
             return
 
-        reims_bin = self._get_reims_bin()
-        if not reims_bin:
-            res = ActionResult(
-                ok=False,
-                message="Resume unavailable: reims-ctl not found (use Start VM instead).",
-                returncode=127,
-            )
-            if on_done is not None:
-                self._dispatcher(lambda: on_done(res))
-            return
-
         vm_name = self._active_vm_name()
-        argv = build_reims_resume_argv(vm_name, reims_bin=reims_bin)
 
-        def after(res: ActionResult) -> None:
+        def worker() -> None:
+            res = self._resume_vm_sync(vm_name)
             if res.ok:
+                ctl = self.query_ctl_status()
                 self._emit_status(
                     VMStatus(
                         vm_state="running",
                         vm=vm_name,
-                        mode="none",
+                        mode="app" if ctl.windows else "none",
                         speed=self.status.speed or "fast",
                         tunnel="up",
+                        ctl_available=ctl.available,
+                        ctl_connected=ctl.connected,
+                        multi_app=ctl.multi_app,
+                        windows=ctl.windows,
                     )
                 )
+            if on_done is not None:
+                self._dispatcher(lambda r=res: on_done(r))
 
-        self._run_async(
-            argv,
-            timeout=30,
-            on_done=on_done,
-            success_msg="macOS VM resumed",
-            error_prefix="Resume unavailable",
-            post_worker=after,
-        )
+        self._spawn(worker)
 
     def launch_app(
         self,
         app: AppEntry,
         on_done: Callable[[ActionResult], None] | None = None,
     ) -> None:
-        """Open a macOS app, auto-resuming a paused VM first when needed."""
-        was_paused = self.status.vm_state == "paused"
+        """Open a macOS app, auto-resuming if paused and using `--add` when session is active."""
+        prior_status = self.status
+        was_paused = prior_status.vm_state == "paused"
         vm_name = self._active_vm_name()
-        if self.status.vm_state in ("stopped", "paused"):
+        self._launching_app = app.name
+        if prior_status.vm_state in ("stopped", "paused"):
             self._emit_status(
-                VMStatus(vm_state="starting", vm=self.status.vm, mode="app", app=app.name)
+                VMStatus(
+                    vm_state="starting",
+                    vm=prior_status.vm,
+                    mode="app",
+                    app=app.name,
+                    launching_app=app.name,
+                )
             )
+        else:
+            self._emit_status(replace(prior_status, launching_app=app.name))
 
-        open_argv = build_open_argv(app.app_arg, self.config, corona_bin=self._corona_bin)
         launch_env = build_launch_env(self.config)
-        reims_bin = self._get_reims_bin() if was_paused else None
 
         def worker() -> None:
             resumed = False
-            if was_paused and reims_bin:
-                resume_res = self._exec_command(
-                    build_reims_resume_argv(vm_name, reims_bin=reims_bin),
-                    timeout=30,
-                    success_msg="macOS VM resumed",
-                    error_prefix="Could not resume VM",
-                )
-                if resume_res.ok:
-                    resumed = True
-                    self._emit_status(
-                        VMStatus(
-                            vm_state="running",
-                            vm=vm_name,
-                            mode="app",
-                            app=app.name,
-                            speed=self.status.speed or "fast",
-                            tunnel="up",
+            try:
+                if was_paused:
+                    resume_res = self._resume_vm_sync(vm_name)
+                    if resume_res.ok:
+                        resumed = True
+                        self._emit_status(
+                            VMStatus(
+                                vm_state="running",
+                                vm=vm_name,
+                                mode="app",
+                                app=app.name,
+                                speed=prior_status.speed or "fast",
+                                tunnel="up",
+                                launching_app=app.name,
+                            )
                         )
-                    )
 
-            success_msg = (
-                f"Resumed VM and opened {app.name}" if resumed else f"{app.name} is open"
+                ctl_state = self.query_ctl_status()
+                use_add = should_use_warm_add(prior_status, ctl_state)
+                open_argv = build_open_argv(
+                    app.app_arg,
+                    self.config,
+                    corona_bin=self._corona_bin,
+                    add=use_add,
+                )
+                success_msg = (
+                    f"Resumed VM and opened {app.name}" if resumed else f"{app.name} is open"
+                )
+                res = self._exec_command(
+                    open_argv,
+                    timeout=180,
+                    env=launch_env,
+                    success_msg=success_msg,
+                    error_prefix=f"Could not open {app.name}",
+                )
+                if not res.ok and use_add and not ctl_state.available and res.returncode == 2:
+                    fallback_argv = build_open_argv(
+                        app.app_arg,
+                        self.config,
+                        corona_bin=self._corona_bin,
+                        add=False,
+                    )
+                    res = self._exec_command(
+                        fallback_argv,
+                        timeout=180,
+                        env=launch_env,
+                        success_msg=success_msg,
+                        error_prefix=f"Could not open {app.name}",
+                    )
+            finally:
+                if self._launching_app == app.name:
+                    self._launching_app = None
+            self.refresh_status()
+            if on_done is not None:
+                self._dispatcher(lambda r=res: on_done(r))
+
+        self._spawn(worker)
+
+    def _close_via_compositor_sync(
+        self,
+        app: AppEntry,
+        windows: Sequence[CtlWindow],
+        *,
+        env: Mapping[str, str] | None = None,
+    ) -> ActionResult:
+        """Close matching Corona windows cleanly via Wayland compositor IPC fallback."""
+        e = env if env is not None else os.environ
+        target_app_ids = _app_candidate_app_ids(app)
+        for win in windows:
+            if win.app_id.strip():
+                target_app_ids.add(win.app_id.strip().lower())
+        target_names = _app_candidate_names(app)
+
+        # 1. Hyprland fallback: query clients -j and dispatch closewindow
+        if e.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            clients_res = self._exec_command(
+                ["hyprctl", "clients", "-j"],
+                timeout=5,
+                success_msg="ok",
+                error_prefix="Close failed",
             )
-            res = self._exec_command(
-                open_argv,
-                timeout=180,
-                env=launch_env,
-                success_msg=success_msg,
-                error_prefix=f"Could not open {app.name}",
+            if clients_res.ok and clients_res.stdout.strip():
+                try:
+                    clients = json.loads(clients_res.stdout)
+                except (json.JSONDecodeError, ValueError):
+                    clients = []
+                closed = 0
+                if isinstance(clients, list):
+                    for client in clients:
+                        if not isinstance(client, dict):
+                            continue
+                        cls_name = str(client.get("class") or client.get("initialClass") or "").strip().lower()
+                        title = str(client.get("title") or "").strip().lower()
+                        addr = str(client.get("address") or "").strip()
+                        if not addr:
+                            continue
+                        if cls_name in target_app_ids or (
+                            cls_name.startswith("corona.")
+                            and any(t in title for t in target_names)
+                        ):
+                            c_res = self._exec_command(
+                                ["hyprctl", "dispatch", "closewindow", f"address:{addr}"],
+                                timeout=5,
+                                success_msg="closed",
+                                error_prefix="Close failed",
+                            )
+                            if c_res.ok:
+                                closed += 1
+                if closed > 0:
+                    return ActionResult(ok=True, message=f"Closed {app.name}")
+
+        # 2. Sway fallback
+        if e.get("SWAYSOCK"):
+            for app_id in sorted(target_app_ids):
+                s_res = self._exec_command(
+                    ["swaymsg", f'[app_id="^{app_id}$"] kill'],
+                    timeout=5,
+                    success_msg="closed",
+                    error_prefix="Close failed",
+                )
+                if s_res.ok:
+                    return ActionResult(ok=True, message=f"Closed {app.name}")
+
+        # 3. Niri fallback
+        if e.get("NIRI_SOCKET"):
+            n_res = self._exec_command(
+                ["niri", "msg", "-j", "windows"],
+                timeout=5,
+                success_msg="ok",
+                error_prefix="Close failed",
             )
+            if n_res.ok and n_res.stdout.strip():
+                try:
+                    n_wins = json.loads(n_res.stdout)
+                except (json.JSONDecodeError, ValueError):
+                    n_wins = []
+                closed = 0
+                if isinstance(n_wins, list):
+                    for nw in n_wins:
+                        if not isinstance(nw, dict):
+                            continue
+                        aid = str(nw.get("app_id") or "").strip().lower()
+                        wid = nw.get("id")
+                        if wid is not None and aid in target_app_ids:
+                            c_res = self._exec_command(
+                                ["niri", "msg", "action", "close-window", "--id", str(wid)],
+                                timeout=5,
+                                success_msg="closed",
+                                error_prefix="Close failed",
+                            )
+                            if c_res.ok:
+                                closed += 1
+                if closed > 0:
+                    return ActionResult(ok=True, message=f"Closed {app.name}")
+
+        return ActionResult(
+            ok=False,
+            message=f"Could not close {app.name}: no live window control channel found",
+            returncode=1,
+        )
+
+    def close_app(
+        self,
+        app: AppEntry,
+        on_done: Callable[[ActionResult], None] | None = None,
+    ) -> None:
+        """Close all live windows for an app via ctl.sock CLOSE or compositor fallback."""
+        def worker() -> None:
+            ctl_path = self._get_ctl_socket_path()
+            ctl_state = self.query_ctl_status()
+            matches = match_running_windows(app, ctl_state.windows)
+
+            closed_via_ctl = False
+            if ctl_state.available and ctl_path is not None and matches:
+                all_ok = True
+                for win in matches:
+                    resp = send_ctl_command(ctl_path, f"CLOSE {win.id}", timeout=3.0)
+                    if not resp or not resp.get("ok"):
+                        all_ok = False
+                        break
+                closed_via_ctl = all_ok
+
+            if closed_via_ctl:
+                res = ActionResult(ok=True, message=f"Closed {app.name}")
+            else:
+                res = self._close_via_compositor_sync(app, matches)
+
             self.refresh_status()
             if on_done is not None:
                 self._dispatcher(lambda r=res: on_done(r))
@@ -1034,16 +1730,10 @@ class CoronaBackend:
             self.config, corona_bin=self._corona_bin, fullscreen=fullscreen
         )
         launch_env = build_launch_env(self.config)
-        reims_bin = self._get_reims_bin() if was_paused else None
 
         def worker() -> None:
-            if was_paused and reims_bin:
-                self._exec_command(
-                    build_reims_resume_argv(vm_name, reims_bin=reims_bin),
-                    timeout=30,
-                    success_msg="macOS VM resumed",
-                    error_prefix="Could not resume VM",
-                )
+            if was_paused:
+                self._resume_vm_sync(vm_name)
             res = self._exec_command(
                 argv,
                 timeout=180,
@@ -1339,15 +2029,30 @@ class MockCoronaBackend(CoronaBackend):
         self._sync_apps_bin = "corona-sync-apps"
         self._wake_launch_bin = None
         self._reims_bin = "reims-ctl"
+        self._ctl_socket_path = None
+        self._qmp_socket_resolver = None
         self._dispatcher: Dispatcher = dispatcher or _default_dispatcher
         self._runner = _default_command_runner
         self._run_sync = True
         self._scheduler = scheduler
         self._transition_ms = max(0, transition_ms)
+        self._reims_pause_caps: dict[str, tuple[bool, str]] = {}
+        self._launching_app: str | None = None
+        self._next_win_id = 102
+        self._windows: list[CtlWindow] = []
         self.config: CoronaConfig = CoronaConfig.recommended_defaults(
             setup_completed=setup_completed
         )
         if initial_state == "running":
+            self._windows = [
+                CtlWindow(
+                    id=101,
+                    app="Safari",
+                    app_id="corona.safari",
+                    title="Safari",
+                    focused=True,
+                )
+            ]
             self.status = VMStatus(
                 vm_state="running",
                 vm=DEFAULT_VM_NAME,
@@ -1355,6 +2060,10 @@ class MockCoronaBackend(CoronaBackend):
                 app="Safari",
                 speed="fast",
                 tunnel="up",
+                ctl_available=True,
+                ctl_connected=True,
+                multi_app=True,
+                windows=tuple(self._windows),
             )
         elif initial_state == "paused":
             self.status = VMStatus(
@@ -1502,9 +2211,14 @@ class MockCoronaBackend(CoronaBackend):
             VMStatus(
                 vm_state="running",
                 vm=self.status.vm or DEFAULT_VM_NAME,
-                mode="none",
+                mode="app" if self._windows else "none",
+                app=self._windows[-1].app if self._windows else None,
                 speed=self.status.speed or "fast",
                 tunnel="up",
+                ctl_available=bool(self._windows),
+                ctl_connected=bool(self._windows),
+                multi_app=bool(self._windows),
+                windows=tuple(self._windows),
             )
         )
         if on_done is not None:
@@ -1512,6 +2226,8 @@ class MockCoronaBackend(CoronaBackend):
 
     def stop_vm(self, on_done: Callable[[ActionResult], None] | None = None) -> None:
         self.action_log.append("stop_vm")
+        self._windows.clear()
+        self._launching_app = None
         self._emit_status(VMStatus(vm_state="stopped"))
         if on_done is not None:
             self._dispatcher(lambda: on_done(ActionResult(True, "macOS VM stopped (demo)")))
@@ -1524,14 +2240,39 @@ class MockCoronaBackend(CoronaBackend):
         was_paused = self.status.vm_state == "paused"
         if was_paused:
             self.action_log.append("auto_resume")
-        self.action_log.append(f"launch_app:{app.app_arg}")
+        use_add = should_use_warm_add(self.status)
+        self.action_log.append(
+            f"launch_app:{app.app_arg}:add" if use_add else f"launch_app:{app.app_arg}"
+        )
         needs_boot = self.status.vm_state != "running"
+        self._launching_app = app.name
         if needs_boot:
             self._emit_status(
-                VMStatus(vm_state="starting", vm=DEFAULT_VM_NAME, mode="app", app=app.name)
+                VMStatus(
+                    vm_state="starting",
+                    vm=DEFAULT_VM_NAME,
+                    mode="app",
+                    app=app.name,
+                    launching_app=app.name,
+                )
             )
+        else:
+            self._emit_status(replace(self.status, launching_app=app.name))
 
         def finish() -> None:
+            self._launching_app = None
+            if not match_running_windows(app, self._windows):
+                slug = app_icon_slug(app.name, app.bundle_id)
+                self._windows.append(
+                    CtlWindow(
+                        id=self._next_win_id,
+                        app=app.name,
+                        app_id=f"corona.{slug}",
+                        title=app.name,
+                        focused=True,
+                    )
+                )
+                self._next_win_id += 1
             self._emit_status(
                 VMStatus(
                     vm_state="running",
@@ -1540,6 +2281,10 @@ class MockCoronaBackend(CoronaBackend):
                     app=app.name,
                     speed="fast",
                     tunnel="up",
+                    ctl_available=True,
+                    ctl_connected=True,
+                    multi_app=True,
+                    windows=tuple(self._windows),
                 )
             )
             msg = (
@@ -1551,6 +2296,35 @@ class MockCoronaBackend(CoronaBackend):
                 on_done(ActionResult(True, msg))
 
         self._schedule(self._transition_ms if needs_boot else 0, finish)
+
+    def close_app(
+        self,
+        app: AppEntry,
+        on_done: Callable[[ActionResult], None] | None = None,
+    ) -> None:
+        self.action_log.append(f"close_app:{app.app_arg}")
+        matched_ids = {w.id for w in match_running_windows(app, self._windows)}
+        if not matched_ids:
+            res = ActionResult(ok=False, message=f"{app.name} is not running (demo)", returncode=1)
+        else:
+            self._windows = [w for w in self._windows if w.id not in matched_ids]
+            self._emit_status(
+                VMStatus(
+                    vm_state="running",
+                    vm=self.status.vm or DEFAULT_VM_NAME,
+                    mode="app" if self._windows else "none",
+                    app=self._windows[-1].app if self._windows else None,
+                    speed=self.status.speed or "fast",
+                    tunnel="up",
+                    ctl_available=True,
+                    ctl_connected=True,
+                    multi_app=True,
+                    windows=tuple(self._windows),
+                )
+            )
+            res = ActionResult(ok=True, message=f"Closed {app.name} (demo)")
+        if on_done is not None:
+            self._dispatcher(lambda: on_done(res))
 
     def open_desktop(
         self,
