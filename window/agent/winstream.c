@@ -14,6 +14,8 @@ extern char *getenv(const char *);
 #define CORONA_FREESTANDING 1
 #include "../agent-app/handoff-proto.h"
 #include "relayout_pack.h"
+#include "app_match.h"
+#include "win_filter.h"
 #define printf(...) (printf(__VA_ARGS__), fflush(0))
 extern void *malloc(size_t); extern void free(void *); extern int atoi(const char *);
 extern void *dlopen(const char *, int); extern void *dlsym(void *, const char *);
@@ -51,7 +53,7 @@ static CFTypeRef cfstr_once(CFTypeRef *slot, const char *s) {
 	if (!__atomic_compare_exchange_n(slot, &exp, n, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { CFRelease(n); return exp; }
 	return n;
 }
-static CFTypeRef cs_X, cs_Y, cs_W, cs_H, cs_Role, cs_Subrole, cs_Windows, cs_Pos, cs_Size, cs_Frontmost, cs_Raise, cs_FullScreen, cs_Parent, cs_MenuBar, cs_Children, cs_Press, cs_CloseBtn, cs_Title, cs_Desc, cs_Utf8;
+static CFTypeRef cs_X, cs_Y, cs_W, cs_H, cs_Role, cs_Subrole, cs_Windows, cs_Pos, cs_Size, cs_Frontmost, cs_Raise, cs_FullScreen, cs_Parent, cs_MenuBar, cs_Children, cs_Press, cs_CloseBtn, cs_MinBtn, cs_ZoomBtn, cs_FsBtn, cs_Modal, cs_Title, cs_Desc, cs_Utf8;
 static CFTypeRef key(const char *name) { CFTypeRef *p = dlsym(cg, name); return p ? *p : 0; }
 static int num(CFTypeRef d, CFTypeRef k, double *out) { CFTypeRef v = CFDictionaryGetValue(d, k); return v ? CFNumberGetValue(v, 6, out) : 0; }
 static void str(CFTypeRef d, CFTypeRef k, char *out, int n) { out[0] = 0; CFTypeRef v = CFDictionaryGetValue(d, k); if (v) CFStringGetCString(v, out, n, 0x08000100); }
@@ -74,21 +76,63 @@ static int send_msg(unsigned type, const void *b, size_t n, const void *x, size_
 	int r = wr(buf, n + xn + sizeof h); if (buf != sb) free(buf); return r;
 }
 struct target { int id, pid; double x, y, w, h; char owner[96], name[160]; };
-static AXRef find_ax_window(int pid, const struct target *t, int strict); static int ax_window_kind(AXRef w, char *role, char *sub, int n); static int ax_check;   /* ax_check: accessibility is granted, so a window of an app must be a real one (standard window, dialog, panel) to be chosen */
+static AXRef find_ax_window(int pid, const struct target *t, int strict);
+static int ax_window_kind(AXRef w, char *role, char *sub, int n);
+static void ax_window_attrs(AXRef w, int *has_close, int *has_min, int *has_zoom, int *is_modal);
+static int ensure_objc_appkit(void);
+static int frontmost_app_pid(void);
+static void get_pid_meta(int pid, char *bid, size_t bcap, char *bpath, size_t bpcap, char *epath, size_t epcap, int *is_regular);
+static void snapshot_running_pids(void);
+static int pid_is_new_since_launch(int pid);
+static void resolve_and_track_spec(const char *spec);
+static int match_app_cand_for_spec(const char *want, int pid, const char *owner, int front_pid);
+static int ax_check;   /* ax_check: accessibility is granted, so a window of an app must be a real one (standard window, dialog, panel) to be chosen */
 static int find_min = 100;      /* smallest window (points) that counts for an app by name; lowered after a while, see below */
 static int find_window(const char *want, struct target *t) {
 	CFTypeRef kNum = key("kCGWindowNumber"), kOwner = key("kCGWindowOwnerName"), kName = key("kCGWindowName"), kPid = key("kCGWindowOwnerPID"), kLayer = key("kCGWindowLayer"), kBounds = key("kCGWindowBounds");
 	CFTypeRef list = CGWindowListCopyWindowInfo(1 | 16, 0); if (!list) return 0; CFIndex n = CFArrayGetCount(list);
 	CFTypeRef kx = cfstr_once(&cs_X, "X"), ky = cfstr_once(&cs_Y, "Y"), kw = cfstr_once(&cs_W, "Width"), kh = cfstr_once(&cs_H, "Height");
-	int found = 0;
-	for (CFIndex i = 0; i < n && !found; i++) {
+	int front_pid = want[0] == '#' ? 0 : frontmost_app_pid();
+	int found = 0, best_tier = 999, best_chrome = -1;
+	double best_area = -1.0;
+	struct target best_t; memset(&best_t, 0, sizeof best_t);
+	for (CFIndex i = 0; i < n; i++) {
 		CFTypeRef d = CFArrayGetValueAtIndex(list, i); double id = 0, pid = 0, layer = 0, x = 0, y = 0, w = 0, h = 0; char owner[96], name[160];
 		num(d, kNum, &id); num(d, kPid, &pid); num(d, kLayer, &layer); str(d, kOwner, owner, sizeof owner); str(d, kName, name, sizeof name);
 		CFTypeRef b = CFDictionaryGetValue(d, kBounds); if (b) { num(b, kx, &x); num(b, ky, &y); num(b, kw, &w); num(b, kh, &h); }
-		int ok = want[0] == '#' ? (int)id == atoi(want + 1) : (layer == 0 && !strcmp(owner, want) && w > find_min && h > find_min);
-		if (ok && ax_check && want[0] != '#') { struct target tt = { (int)id, (int)pid, x, y, w, h }; char r1[64], r2[64]; AXRef aw = find_ax_window((int)pid, &tt, 1); if (!ax_window_kind(aw, r1, r2, sizeof r1)) ok = 0; if (aw) CFRelease(aw); }      /* not a tab preview, a suggestion list or a tooltip left over from before */
-		if (ok) { t->id = (int)id; t->pid = (int)pid; t->x = x; t->y = y; t->w = w; t->h = h; memcpy(t->owner, owner, sizeof owner); memcpy(t->name, name, sizeof name); found = 1; }
+		if (want[0] == '#') {
+			if ((int)id == atoi(want + 1)) {
+				t->id = (int)id; t->pid = (int)pid; t->x = x; t->y = y; t->w = w; t->h = h;
+				memcpy(t->owner, owner, sizeof owner); memcpy(t->name, name, sizeof name);
+				found = 1; break;
+			}
+			continue;
+		}
+		if (layer != 0 || w <= find_min || h <= find_min) continue;
+		int mk = match_app_cand_for_spec(want, (int)pid, owner, front_pid);
+		if (mk == CORONA_MATCH_NONE) continue;
+		int chrome = 0;
+		if (ax_check) {
+			struct target tt = { (int)id, (int)pid, x, y, w, h }; char r1[64], r2[64];
+			AXRef aw = find_ax_window((int)pid, &tt, 1);
+			int ok = ax_window_kind(aw, r1, r2, sizeof r1);
+			if (ok) {
+				int hc = 0, hm = 0, hz = 0, im = 0;
+				ax_window_attrs(aw, &hc, &hm, &hz, &im);
+				chrome = (hc || hm || hz) ? 1 : 0;
+			}
+			if (aw) CFRelease(aw);
+			if (!ok) continue;
+		}
+		int tier = (mk <= CORONA_MATCH_EXACT_BUNDLE) ? 0 : (mk <= CORONA_MATCH_BRAND_COMPANION ? 1 : 2);
+		double area = w * h;
+		if (!found || tier < best_tier || (tier == best_tier && (chrome > best_chrome || (chrome == best_chrome && area > best_area)))) {
+			best_t.id = (int)id; best_t.pid = (int)pid; best_t.x = x; best_t.y = y; best_t.w = w; best_t.h = h;
+			memcpy(best_t.owner, owner, sizeof owner); memcpy(best_t.name, name, sizeof name);
+			best_tier = tier; best_chrome = chrome; best_area = area; found = 1;
+		}
 	}
+	if (found && want[0] != '#') *t = best_t;
 	CFRelease(list); return found;
 }
 
@@ -101,6 +145,25 @@ static int ax_window_kind(AXRef w, char *role, char *sub, int n) {
 	v = 0;
 	if (AXUIElementCopyAttributeValue(w, ks, &v) == 0 && v) { CFStringGetCString(v, sub, n, 0x08000100); CFRelease(v); }
 	return !strcmp(sub, "AXStandardWindow") || !strcmp(sub, "AXDialog") || !strcmp(sub, "AXSystemDialog") || !strcmp(sub, "AXFloatingWindow");
+}
+static void ax_window_attrs(AXRef w, int *has_close, int *has_min, int *has_zoom, int *is_modal) {
+	*has_close = *has_min = *has_zoom = *is_modal = 0;
+	if (!w) return;
+	CFTypeRef v = 0;
+	if (AXUIElementCopyAttributeValue(w, cfstr_once(&cs_CloseBtn, "AXCloseButton"), &v) == 0 && v) { *has_close = 1; CFRelease(v); }
+	v = 0;
+	if (AXUIElementCopyAttributeValue(w, cfstr_once(&cs_MinBtn, "AXMinimizeButton"), &v) == 0 && v) { *has_min = 1; CFRelease(v); }
+	v = 0;
+	if (AXUIElementCopyAttributeValue(w, cfstr_once(&cs_FsBtn, "AXFullScreenButton"), &v) == 0 && v) { *has_zoom = 1; CFRelease(v); }
+	else {
+		v = 0;
+		if (AXUIElementCopyAttributeValue(w, cfstr_once(&cs_ZoomBtn, "AXZoomButton"), &v) == 0 && v) { *has_zoom = 1; CFRelease(v); }
+	}
+	v = 0;
+	if (AXUIElementCopyAttributeValue(w, cfstr_once(&cs_Modal, "AXModal"), &v) == 0 && v) {
+		if (kTrue && v == kTrue) *is_modal = 1;
+		CFRelease(v);
+	}
 }
 static AXRef find_ax_window(int pid, const struct target *t, int strict) {
 	AXRef app = AXUIElementCreateApplication(pid); if (!app) return 0;
@@ -150,16 +213,17 @@ static struct gw gws[MAXW]; static int ngw;
 static struct CGRect nullrect = { __builtin_inf(), __builtin_inf(), 0, 0 };
 
 /* Multi-app tracking table: remembers initial app(s) plus any apps warm-launched via CW_LAUNCH_APP. */
-#define MAXAPPS 16
+#define MAXAPPS 32
 struct tracked_app {
 	int used;
 	int pid;
 	char name[96];
 	char bundle_id[128];
+	char app_path[256];
 	unsigned long long added_ns;
 };
 static struct tracked_app tracked_apps[MAXAPPS];
-static unsigned long long last_launch_ns;
+static unsigned long long last_launch_ns, launch_grace_until_ns;
 
 static int ci_eq(const char *a, const char *b) {
 	if (!a || !b) return 0;
@@ -172,8 +236,8 @@ static int ci_eq(const char *a, const char *b) {
 	return *a == 0 && *b == 0;
 }
 
-static void track_app(const char *name, const char *bundle_id, int pid) {
-	if ((!name || !name[0]) && (!bundle_id || !bundle_id[0]) && pid <= 0) return;
+static void track_app_ex(const char *name, const char *bundle_id, const char *app_path, int pid) {
+	if ((!name || !name[0]) && (!bundle_id || !bundle_id[0]) && (!app_path || !app_path[0]) && pid <= 0) return;
 	int match = -1, free_slot = -1;
 	for (int i = 0; i < MAXAPPS; i++) {
 		if (!tracked_apps[i].used) { if (free_slot < 0) free_slot = i; continue; }
@@ -187,16 +251,89 @@ static void track_app(const char *name, const char *bundle_id, int pid) {
 	ta->used = 1;
 	if (pid > 0) ta->pid = pid;
 	if (name && name[0] && (!ta->name[0] || pid > 0)) { strncpy(ta->name, name, sizeof ta->name - 1); ta->name[sizeof ta->name - 1] = 0; }
-	if (bundle_id && bundle_id[0]) { strncpy(ta->bundle_id, bundle_id, sizeof ta->bundle_id - 1); ta->bundle_id[sizeof ta->bundle_id - 1] = 0; }
+	if (bundle_id && bundle_id[0] && (!ta->bundle_id[0] || pid > 0)) { strncpy(ta->bundle_id, bundle_id, sizeof ta->bundle_id - 1); ta->bundle_id[sizeof ta->bundle_id - 1] = 0; }
+	if (app_path && app_path[0] && (!ta->app_path[0] || pid > 0)) { strncpy(ta->app_path, app_path, sizeof ta->app_path - 1); ta->app_path[sizeof ta->app_path - 1] = 0; }
 	ta->added_ns = now_ns();
 }
 
-static int is_tracked_app(int pid, const char *owner) {
+static void track_app(const char *name, const char *bundle_id, int pid) {
+	track_app_ex(name, bundle_id, 0, pid);
+}
+
+static int match_app_cand_for_spec(const char *want, int pid, const char *owner, int front_pid) {
+	if (!want || !want[0]) return CORONA_MATCH_NONE;
+	if (owner && owner[0] && ci_eq(want, owner)) return CORONA_MATCH_EXACT_NAME;
+	char bid[128] = "", bpath[256] = "", epath[256] = "";
+	int is_reg = 0;
+	get_pid_meta(pid, bid, sizeof bid, bpath, sizeof bpath, epath, sizeof epath, &is_reg);
+	unsigned long long now_t = now_ns();
+	struct corona_app_cand cand = {
+		.pid = pid,
+		.owner = owner,
+		.bundle_id = bid,
+		.bundle_path = bpath,
+		.exec_path = epath,
+		.is_regular = is_reg,
+		.is_active = (front_pid > 0 && pid == front_pid),
+		.is_new_since_launch = pid_is_new_since_launch(pid),
+		.in_launch_grace = (launch_grace_until_ns && now_t < launch_grace_until_ns)
+	};
+	struct corona_app_spec direct = { 0, want, want, want[0] == '/' ? want : 0 };
+	int best = corona_app_match(&direct, &cand);
+	if (best != CORONA_MATCH_NONE && best <= CORONA_MATCH_EXACT_BUNDLE) return best;
+	for (int i = 0; i < MAXAPPS; i++) {
+		if (!tracked_apps[i].used) continue;
+		struct corona_app_spec sp = {
+			tracked_apps[i].pid,
+			tracked_apps[i].name,
+			tracked_apps[i].bundle_id,
+			tracked_apps[i].app_path
+		};
+		int mk = corona_app_match(&sp, &cand);
+		if (mk != CORONA_MATCH_NONE && (best == CORONA_MATCH_NONE || mk < best)) best = mk;
+	}
+	return best;
+}
+
+static int is_tracked_app(int pid, const char *owner, int front_pid) {
+	/* Fast path: exact PID or exact tracked owner name (zero ObjC overhead). */
 	for (int i = 0; i < MAXAPPS; i++) {
 		if (!tracked_apps[i].used) continue;
 		if (pid > 0 && tracked_apps[i].pid == pid) return 1;
 		if (owner && owner[0] && tracked_apps[i].name[0] && ci_eq(tracked_apps[i].name, owner)) {
 			if (pid > 0 && tracked_apps[i].pid == 0) tracked_apps[i].pid = pid;
+			return 1;
+		}
+	}
+	char bid[128] = "", bpath[256] = "", epath[256] = "";
+	int is_reg = 0;
+	get_pid_meta(pid, bid, sizeof bid, bpath, sizeof bpath, epath, sizeof epath, &is_reg);
+	unsigned long long now_t = now_ns();
+	struct corona_app_cand cand = {
+		.pid = pid,
+		.owner = owner,
+		.bundle_id = bid,
+		.bundle_path = bpath,
+		.exec_path = epath,
+		.is_regular = is_reg,
+		.is_active = (front_pid > 0 && pid == front_pid),
+		.is_new_since_launch = pid_is_new_since_launch(pid),
+		.in_launch_grace = (launch_grace_until_ns && now_t < launch_grace_until_ns)
+	};
+	for (int i = 0; i < MAXAPPS; i++) {
+		if (!tracked_apps[i].used) continue;
+		struct corona_app_spec sp = {
+			tracked_apps[i].pid,
+			tracked_apps[i].name,
+			tracked_apps[i].bundle_id,
+			tracked_apps[i].app_path
+		};
+		int mk = corona_app_match(&sp, &cand);
+		if (mk != CORONA_MATCH_NONE) {
+			printf("app match: pid=%d \"%s\" (%s) matched \"%s\" (rule %d)\n",
+			       pid, owner ? owner : "", bid[0] ? bid : "-",
+			       tracked_apps[i].name[0] ? tracked_apps[i].name : tracked_apps[i].bundle_id, mk);
+			track_app_ex(owner, bid, bpath, pid);
 			return 1;
 		}
 	}
@@ -755,6 +892,7 @@ static void scan_windows(void) {
 	CFTypeRef list = CGWindowListCopyWindowInfo(1 | 16, 0); if (!list) return; CFIndex n = CFArrayGetCount(list);
 	CFTypeRef kx = cfstr_once(&cs_X, "X"), ky = cfstr_once(&cs_Y, "Y"), kw = cfstr_once(&cs_W, "Width"), kh = cfstr_once(&cs_H, "Height");
 	char seen[MAXW] = { 0 }, sheet_seen[8] = { 0 }; int nc_pid = 0, need_relayout = 0;
+	int front_pid = (launch_grace_until_ns && now_ns() < launch_grace_until_ns) ? frontmost_app_pid() : 0;
 	for (CFIndex i = 0; i < n; i++) {
 		CFTypeRef d = CFArrayGetValueAtIndex(list, i); double id = 0, pid = 0, layer = 0, x = 0, y = 0, w = 0, h = 0; char owner[96], name[160];
 		num(d, kNum, &id); num(d, kPid, &pid); num(d, kLayer, &layer); str(d, kOwner, owner, sizeof owner); str(d, kName, name, sizeof name);
@@ -783,20 +921,73 @@ static void scan_windows(void) {
 		if (known) { seen[known - gws] = 1; if (!known->is_popup && strcmp(name, known->t.name)) { strncpy(known->t.name, name, sizeof known->t.name - 1); if (known->added) { struct cw_win_title tt = { (unsigned)known->t.id, (uint16_t)strlen(name), 0 }; send_msg(CW_WIN_TITLE, &tt, sizeof tt, name, tt.titlelen); } }
 			if (known->is_popup) { known->ox = (int)x + known->ix; known->oy = (int)y + known->iy; if (!known->trimmed) { known->cw = (int)w; known->ch = (int)h; } known->px = known->ox - gws[known->parent_slot].ox; known->py = known->oy - gws[known->parent_slot].oy; } continue; }
 		int helper_pop = 0;
-		if ((layer == 0 || layer == 3) && w > 100 && h > 100) {          /* (layer 3 is the floating level of font and colour panels) another window of an app we show: a sheet (drawn inside its window) or a window of its own (a new tile) */
-			struct gw *pw = 0; for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead && gws[k].t.pid == (int)pid) pw = &gws[k];
-			if (pw && pw->added) { if (ax_is_sheet(x + w / 2, y + h / 2)) { if (nsheet < 8) { sheet_id[nsheet] = (int)id; sheet_seen[nsheet++] = 1; printf("sheet %d appeared (%dx%d): drawn inside its window\n", (int)id, (int)w, (int)h); } }
-				else {
-					struct target tt = { (int)id, (int)pid, x, y, w, h }; AXRef aw = find_ax_window((int)pid, &tt, 1); char role[64], sub[64]; int real = ax_window_kind(aw, role, sub, sizeof role);
-					if (aw) CFRelease(aw);
-					if (real) { int ok = add_toplevel((int)id, (int)pid, owner, name, x, y, w, h); if (ok) for (int k = 0; k < MAXTOP; k++) if (gws[k].t.id == (int)id) seen[k] = 1; }
-					else {
-						int inside = x >= pw->ox - 2 && y >= pw->oy - 2 && x + w <= pw->ox + pw->cw + 2 && y + h <= pw->oy + pw->ch + 2, ig = 0; for (int q = 0; q < nign; q++) if (ign_id[q] == (int)id) ig = 1;
-						int parked = layer == 0 && w > 300 && h > 300 && !aw && (x < -50 || y < -50 || x + w > disp_w + 50 || y + h > disp_h + 50);      /* a big window of the app, parked off the screen while another of its windows is full screen (a video): not a popup; it is a tile again when it comes back */
-						int fs_space = (int)w >= disp_w - 4 && (int)h >= disp_h - 4;     /* a window as big as the whole display is a full-screen space: never a popup */
-						if (!ig && nign < 64 && !parked) { ign_id[nign++] = (int)id; printf("window %d (%s \"%s\"): not a real window (role \"%s\" subrole \"%s\", layer %d, %dx%d at %d,%d%s): %s\n", (int)id, owner, name, role, sub, (int)layer, (int)w, (int)h, (int)x, (int)y, aw ? "" : ", no accessibility element", inside ? "inside its tile, only the tile's picture shows it" : fs_space ? "full-screen space, ignored" : "reaches outside the tile, shown as a popup"); }
-						if (!inside && !parked && !fs_space) helper_pop = 1; } } }
-			else if (!pw && is_tracked_app((int)pid, owner)) {
+		struct gw *pw = 0;
+		struct corona_win_rect parents[MAXTOP];
+		size_t nparents = 0;
+		for (int k = 0; k < MAXTOP; k++) {
+			if (!gws[k].dead && !gws[k].is_popup && gws[k].t.pid == (int)pid && gws[k].added) {
+				if (!pw) pw = &gws[k];
+				parents[nparents++] = (struct corona_win_rect){ gws[k].ox, gws[k].oy, gws[k].cw, gws[k].ch };
+			}
+		}
+		if (pw && (layer == 0 || layer == 3) && w >= 24 && h >= 16) {
+			if (w > 100 && h > 100 && ax_is_sheet(x + w / 2, y + h / 2)) {
+				if (nsheet < 8) { sheet_id[nsheet] = (int)id; sheet_seen[nsheet++] = 1; printf("sheet %d appeared (%dx%d): drawn inside its window\n", (int)id, (int)w, (int)h); }
+				continue;
+			}
+			struct target tt = { (int)id, (int)pid, x, y, w, h };
+			AXRef aw = find_ax_window((int)pid, &tt, 1);
+			char role[64], sub[64];
+			int has_close = 0, has_min = 0, has_zoom = 0, is_modal = 0;
+			ax_window_kind(aw, role, sub, sizeof role);
+			ax_window_attrs(aw, &has_close, &has_min, &has_zoom, &is_modal);
+			int is_menu = 0;
+			if (layer > 0) {
+				double mx, my, mw, mh;
+				is_menu = ax_menu_frame((int)pid, x, y, w, h, &mx, &my, &mw, &mh);
+			}
+			struct corona_win_cand wc = {
+				.id = (int)id, .pid = (int)pid, .layer = (int)layer,
+				.rect = { (int)x, (int)y, (int)w, (int)h },
+				.role = role, .subrole = sub, .title = name,
+				.has_ax = aw != 0,
+				.has_close_btn = has_close, .has_min_btn = has_min, .has_zoom_btn = has_zoom,
+				.is_modal = is_modal, .is_menu = is_menu
+			};
+			enum corona_win_class cls = corona_classify_child_window(&wc, parents, nparents, disp_w, disp_h);
+			if (aw) CFRelease(aw);
+			if (cls == CORONA_WIN_TOPLEVEL) {
+				int ok = add_toplevel((int)id, (int)pid, owner, name, x, y, w, h);
+				if (ok) for (int k = 0; k < MAXTOP; k++) if (gws[k].t.id == (int)id) seen[k] = 1;
+				continue;
+			}
+			int ig = 0; for (int q = 0; q < nign; q++) if (ign_id[q] == (int)id) ig = 1;
+			if (cls == CORONA_WIN_IN_PARENT_OVERLAY) {
+				if (!ig && nign < 64) {
+					ign_id[nign++] = (int)id;
+					printf("window %d (%s \"%s\"): in-window child overlay (role \"%s\" subrole \"%s\", layer %d, %dx%d at %d,%d, chrome=%d%d%d): kept inside parent crop\n",
+					       (int)id, owner, name, role, sub, (int)layer, (int)w, (int)h, (int)x, (int)y, has_close, has_min, has_zoom);
+				}
+				continue;
+			}
+			if (cls == CORONA_WIN_IGNORE) {
+				int parked = layer == 0 && w > 300 && h > 300 && !wc.has_ax && (x < -50 || y < -50 || x + w > disp_w + 50 || y + h > disp_h + 50);
+				if (!ig && nign < 64 && !parked) {
+					ign_id[nign++] = (int)id;
+					printf("window %d (%s \"%s\"): ignored (role \"%s\" subrole \"%s\", layer %d, %dx%d at %d,%d)\n",
+					       (int)id, owner, name, role, sub, (int)layer, (int)w, (int)h, (int)x, (int)y);
+				}
+				continue;
+			}
+			/* CORONA_WIN_POPUP */
+			if (!ig && nign < 64) {
+				ign_id[nign++] = (int)id;
+				printf("window %d (%s \"%s\"): helper reaches outside parent (role \"%s\" subrole \"%s\", layer %d, %dx%d at %d,%d): shown as a popup\n",
+				       (int)id, owner, name, role, sub, (int)layer, (int)w, (int)h, (int)x, (int)y);
+			}
+			helper_pop = 1;
+		} else if (!pw && (layer == 0 || layer == 3) && w > 100 && h > 100) {
+			if (is_tracked_app((int)pid, owner, front_pid)) {
 				struct target tt = { (int)id, (int)pid, x, y, w, h };
 				AXRef aw = ax_check ? find_ax_window((int)pid, &tt, 1) : 0;
 				char role[64], sub[64];
@@ -807,7 +998,8 @@ static void scan_windows(void) {
 					if (ok) for (int k = 0; k < MAXTOP; k++) if (gws[k].t.id == (int)id) seen[k] = 1;
 				}
 			}
-			if (!helper_pop) continue; }
+			continue;
+		}
 		if ((layer <= 0 && !helper_pop) || w < 24 || h < 16) continue;          /* a popup belongs to a window we stream: same process, above the normal layer */
 		struct gw *par = 0; for (int k = 0; k < MAXTOP; k++) if (!gws[k].dead && gws[k].t.pid == (int)pid) par = &gws[k];
 		if (!par || !par->added) continue;
@@ -1346,6 +1538,97 @@ static const char *nsstr_utf8(id s) {
 	return ((const char *(*)(id, SEL))objc_msgSend_p)(s, sel_registerName("UTF8String"));
 }
 
+/* Cached NSRunningApplication metadata per PID (bundle id, bundle path, executable path, activation policy). */
+#define PID_META_CAP 64
+struct pid_meta_entry {
+	int pid;
+	int is_regular;
+	char bundle_id[128];
+	char bundle_path[256];
+	char exec_path[256];
+};
+static struct pid_meta_entry pid_meta_cache[PID_META_CAP];
+static int pid_meta_rr;
+static int pre_launch_pids[256];
+static int n_pre_launch_pids;
+
+static int frontmost_app_pid(void) {
+	if (!ensure_objc_appkit()) return 0;
+	void *pool = objc_arp_push ? objc_arp_push() : 0;
+	id ws_cls = objc_getClass("NSWorkspace");
+	id ws = ws_cls ? m0(ws_cls, "sharedWorkspace") : 0;
+	id fa = ws ? m0(ws, "frontmostApplication") : 0;
+	int fpid = fa ? ((int (*)(id, SEL))objc_msgSend_p)(fa, sel_registerName("processIdentifier")) : 0;
+	if (pool) objc_arp_pop(pool);
+	return fpid;
+}
+
+static void get_pid_meta(int pid, char *bid, size_t bcap, char *bpath, size_t bpcap, char *epath, size_t epcap, int *is_regular) {
+	if (bid && bcap) bid[0] = 0;
+	if (bpath && bpcap) bpath[0] = 0;
+	if (epath && epcap) epath[0] = 0;
+	if (is_regular) *is_regular = 0;
+	if (pid <= 0) return;
+	for (int i = 0; i < PID_META_CAP; i++) {
+		if (pid_meta_cache[i].pid == pid) {
+			if (bid && bcap) { strncpy(bid, pid_meta_cache[i].bundle_id, bcap - 1); bid[bcap - 1] = 0; }
+			if (bpath && bpcap) { strncpy(bpath, pid_meta_cache[i].bundle_path, bpcap - 1); bpath[bpcap - 1] = 0; }
+			if (epath && epcap) { strncpy(epath, pid_meta_cache[i].exec_path, epcap - 1); epath[epcap - 1] = 0; }
+			if (is_regular) *is_regular = pid_meta_cache[i].is_regular;
+			return;
+		}
+	}
+	if (!ensure_objc_appkit()) return;
+	void *pool = objc_arp_push ? objc_arp_push() : 0;
+	id ra_cls = objc_getClass("NSRunningApplication");
+	id ra = ra_cls ? ((id (*)(id, SEL, int))objc_msgSend_p)(ra_cls, sel_registerName("runningApplicationWithProcessIdentifier:"), pid) : 0;
+	struct pid_meta_entry *e = &pid_meta_cache[pid_meta_rr++ % PID_META_CAP];
+	memset(e, 0, sizeof *e);
+	e->pid = pid;
+	if (ra) {
+		const char *u = nsstr_utf8(m0(ra, "bundleIdentifier"));
+		if (u) { strncpy(e->bundle_id, u, sizeof e->bundle_id - 1); e->bundle_id[sizeof e->bundle_id - 1] = 0; }
+		id bu = m0(ra, "bundleURL");
+		const char *bp = bu ? nsstr_utf8(m0(bu, "path")) : 0;
+		if (bp) { strncpy(e->bundle_path, bp, sizeof e->bundle_path - 1); e->bundle_path[sizeof e->bundle_path - 1] = 0; }
+		id eu = m0(ra, "executableURL");
+		const char *ep = eu ? nsstr_utf8(m0(eu, "path")) : 0;
+		if (ep) { strncpy(e->exec_path, ep, sizeof e->exec_path - 1); e->exec_path[sizeof e->exec_path - 1] = 0; }
+		long pol = ((long (*)(id, SEL))objc_msgSend_p)(ra, sel_registerName("activationPolicy"));
+		e->is_regular = (pol == 0);
+	}
+	if (pool) objc_arp_pop(pool);
+	if (bid && bcap) { strncpy(bid, e->bundle_id, bcap - 1); bid[bcap - 1] = 0; }
+	if (bpath && bpcap) { strncpy(bpath, e->bundle_path, bpcap - 1); bpath[bpcap - 1] = 0; }
+	if (epath && epcap) { strncpy(epath, e->exec_path, epcap - 1); epath[epcap - 1] = 0; }
+	if (is_regular) *is_regular = e->is_regular;
+}
+
+static void snapshot_running_pids(void) {
+	n_pre_launch_pids = 0;
+	if (!ensure_objc_appkit()) return;
+	void *pool = objc_arp_push ? objc_arp_push() : 0;
+	id ws_cls = objc_getClass("NSWorkspace");
+	id ws = ws_cls ? m0(ws_cls, "sharedWorkspace") : 0;
+	id apps = ws ? m0(ws, "runningApplications") : 0;
+	if (apps) {
+		unsigned long cnt = mcount(apps, "count");
+		for (unsigned long i = 0; i < cnt && n_pre_launch_pids < 256; i++) {
+			id ra = ((id (*)(id, SEL, unsigned long))objc_msgSend_p)(apps, sel_registerName("objectAtIndex:"), i);
+			int p = ra ? ((int (*)(id, SEL))objc_msgSend_p)(ra, sel_registerName("processIdentifier")) : 0;
+			if (p > 0) pre_launch_pids[n_pre_launch_pids++] = p;
+		}
+	}
+	if (pool) objc_arp_pop(pool);
+}
+
+static int pid_is_new_since_launch(int pid) {
+	if (pid <= 0 || n_pre_launch_pids == 0) return 0;
+	for (int i = 0; i < n_pre_launch_pids; i++)
+		if (pre_launch_pids[i] == pid) return 0;
+	return 1;
+}
+
 static void launch_done_cb(struct blk *b, id app, id err) {
 	(void)b;
 	launch_res_pid = 0;
@@ -1407,6 +1690,38 @@ static id resolve_app_url(id ws, id fm, const char *spec) {
 	return 0;
 }
 
+static void resolve_and_track_spec(const char *spec) {
+	if (!spec || !spec[0] || spec[0] == '#') return;
+	track_app(spec, 0, 0);
+	if (!ensure_objc_appkit()) return;
+	void *pool = objc_arp_push ? objc_arp_push() : 0;
+	id ws_cls = objc_getClass("NSWorkspace"), fm_cls = objc_getClass("NSFileManager");
+	id ws = ws_cls ? m0(ws_cls, "sharedWorkspace") : 0;
+	id fm = fm_cls ? m0(fm_cls, "defaultManager") : 0;
+	id app_url = (ws && fm) ? resolve_app_url(ws, fm, spec) : 0;
+	if (app_url) {
+		char bid[128] = "", dname[96] = "", apath[256] = "";
+		const char *ap = nsstr_utf8(m0(app_url, "path"));
+		if (ap) { strncpy(apath, ap, sizeof apath - 1); apath[sizeof apath - 1] = 0; }
+		id b_cls = objc_getClass("NSBundle");
+		id bnd = b_cls ? m1(b_cls, "bundleWithURL:", app_url) : 0;
+		if (bnd) {
+			const char *bu = nsstr_utf8(m0(bnd, "bundleIdentifier"));
+			if (bu) { strncpy(bid, bu, sizeof bid - 1); bid[sizeof bid - 1] = 0; }
+			id info = m0(bnd, "infoDictionary");
+			if (info) {
+				const char *dn = nsstr_utf8(m1(info, "objectForKey:", nsstr("CFBundleDisplayName")));
+				if (!dn || !dn[0]) dn = nsstr_utf8(m1(info, "objectForKey:", nsstr("CFBundleName")));
+				if (dn && dn[0]) { strncpy(dname, dn, sizeof dname - 1); dname[sizeof dname - 1] = 0; }
+			}
+		}
+		track_app_ex(dname[0] ? dname : spec, bid, apath, 0);
+		if (dname[0] && !ci_eq(spec, dname) && spec[0] != '/')
+			track_app_ex(spec, bid, apath, 0);
+	}
+	if (pool) objc_arp_pop(pool);
+}
+
 static void handle_launch_app(const char *buf, uint32_t len) {
 	if (len < sizeof(struct cw_launch_app)) return;
 	struct cw_launch_app la;
@@ -1448,7 +1763,9 @@ static void handle_launch_app(const char *buf, uint32_t len) {
 		return;
 	}
 
-	char bid[128] = "", dname[96] = "";
+	char bid[128] = "", dname[96] = "", apath[256] = "";
+	const char *ap = nsstr_utf8(m0(app_url, "path"));
+	if (ap) { strncpy(apath, ap, sizeof apath - 1); apath[sizeof apath - 1] = 0; }
 	id b_cls = objc_getClass("NSBundle");
 	id bnd = b_cls ? m1(b_cls, "bundleWithURL:", app_url) : 0;
 	if (bnd) {
@@ -1471,10 +1788,12 @@ static void handle_launch_app(const char *buf, uint32_t len) {
 			strncpy(dname, spec, sizeof dname - 1); dname[sizeof dname - 1] = 0;
 		}
 	}
-	track_app(dname, bid, 0);
+	snapshot_running_pids();
+	track_app_ex(dname, bid, apath, 0);
 	if (spec[0] != '/' && !ci_eq(spec, dname) && !ci_eq(spec, bid))
-		track_app(spec, bid, 0);
+		track_app_ex(spec, bid, apath, 0);
 	last_launch_ns = now_ns();
+	launch_grace_until_ns = last_launch_ns + 25000000000ull;
 
 	id cfg_cls = objc_getClass("NSWorkspaceOpenConfiguration");
 	id cfg = cfg_cls ? m0(cfg_cls, "configuration") : 0;
@@ -1532,8 +1851,9 @@ static void handle_launch_app(const char *buf, uint32_t len) {
 
 	if (got && launch_res_pid > 0 && !launch_res_err[0]) {
 		const char *owner = launch_res_locname[0] ? launch_res_locname : dname;
-		track_app(owner, bid, launch_res_pid);
+		track_app_ex(owner, bid, apath, launch_res_pid);
 		last_launch_ns = now_ns();
+		launch_grace_until_ns = last_launch_ns + 25000000000ull;
 		last_scan = 0;
 		printf("launch req=%u: started \"%s\" (bundle=%s pid=%d)\n", la.req_id, owner, bid[0] ? bid : "-", launch_res_pid);
 		send_launch_status(la.req_id, CW_STATUS_OK, launch_res_pid, owner);
@@ -1926,8 +2246,12 @@ int main(int argc, char **argv) {
 	int trusted = AXIsProcessTrusted ? AXIsProcessTrusted() : 0;
 	ax_check = trusted; printf("accessibility: %s\n", trusted ? "trusted" : "NOT granted (resize and input will not work)");
 	if (app_name && !nwant) want[nwant++] = app_name;
+	if (nwant > 0) {
+		ensure_objc_appkit();
+		for (int i = 0; i < nwant; i++)
+			if (want[i][0] != '#') resolve_and_track_spec(want[i]);
+	}
 	for (int i = 0; i < nwant; i++) {
-		if (want[i][0] != '#') track_app(want[i], 0, 0);
 		struct gw *g = &gws[ngw]; int tries = 0; while (!find_window(want[i], &g->t) && app_name && tries++ < 120) { usleep(500000); if (tries == 24 && trusted) { find_min = 20; printf("no window of \"%s\" bigger than 100 points after 12 s: accepting a small real window too (some apps start with a tiny first window)\n", want[i]); } }
 		if (!g->t.id) { printf("no window found for \"%s\"\n", want[i]); continue; }
 		g->slot = ngw; if (trusted) g->ax = find_ax_window(g->t.pid, &g->t, 0);
@@ -1937,7 +2261,7 @@ int main(int argc, char **argv) {
 		printf("window %d (slot %d): pid=%d %dx%d owner=\"%s\" title=\"%s\", accessibility element %s\n", g->t.id, g->slot, g->t.pid, (int)g->t.w, (int)g->t.h, g->t.owner, g->t.name, g->ax ? "found" : "not found");
 		probe_fixed(g); g->ox = (int)g->t.x; g->oy = (int)g->t.y; g->cw = (int)g->t.w; g->ch = (int)g->t.h; g->added_ok = 1;
 		g->focus_seq = ++g_focus_seq;
-		track_app(g->t.owner, 0, g->t.pid);
+		{ char sbid[128] = "", sbpath[256] = "", sepath[256] = ""; int sreg = 0; get_pid_meta(g->t.pid, sbid, sizeof sbid, sbpath, sizeof sbpath, sepath, sizeof sepath, &sreg); track_app_ex(g->t.owner, sbid, sbpath, g->t.pid); }
 		ngw++;
 	}
 	if (!ngw) { printf("no window to show\n"); return 1; }
@@ -1970,10 +2294,24 @@ int main(int argc, char **argv) {
 		}
 	}
 	unsigned long long t0 = now_ns(), last_perf = t0;
+	int stream_rr = 0;
 	while ((now_ns() - t0) / 1000000000ull < (unsigned long long)secs) {
 		unsigned long long ts = now_ns(); int alive = 0;
 		axbg_poll(); scan_windows(); cfg_poll(); if (sck_idle >= 2) { nc_update(); if (use_sck) sck_sync(); } else { if (use_sck) sck_sync(); nc_update(); } clip_poll(); axmenu_poll();
-		for (int i = 0; i < ngw; i++) { if (gws[i].dead) continue; if (!gws[i].is_popup) alive++; if (nocopy_on && gws[i].nc_en) continue; if (!(use_sck ? stream_sck(&gws[i]) : stream_one(&gws[i]))) goto done; }
+		for (int i = 0; i < ngw; i++) { if (!gws[i].dead && !gws[i].is_popup) alive++; }
+		/* Pass 1: give any newly-appeared unmapped window (frames == 0) first claim on the inflight slot so it maps immediately. */
+		for (int i = 0; i < ngw; i++) {
+			if (gws[i].dead || (nocopy_on && gws[i].nc_en) || gws[i].frames > 0) continue;
+			if (!(use_sck ? stream_sck(&gws[i]) : stream_one(&gws[i]))) goto done;
+		}
+		/* Pass 2: fair round-robin across remaining windows so lower slots can never starve higher slots when max_inflight == 1. */
+		for (int k = 0; k < ngw; k++) {
+			int i = (stream_rr + k) % ngw;
+			if (gws[i].dead || (nocopy_on && gws[i].nc_en)) continue;
+			unsigned long long before = gws[i].frames;
+			if (!(use_sck ? stream_sck(&gws[i]) : stream_one(&gws[i]))) goto done;
+			if (gws[i].frames != before) stream_rr = (i + 1) % ngw;
+		}
 		if (!alive && app_name) {      /* an app can close a start-up window and open the real one: wait a little before ending */
 			unsigned long long now_t = now_ns();
 			int launching = last_launch_ns && (now_t - last_launch_ns < 10000000000ull);
