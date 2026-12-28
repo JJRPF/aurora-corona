@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -35,6 +36,7 @@
 #include <wayland-client.h>
 #include "../proto.h"
 #include "../agent-app/handoff-proto.h"
+#include "win_policy.h"
 #include "viewporter-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
@@ -62,7 +64,8 @@ struct win {
 	int focused;
 	char app[128], app_id[160], title[256];
 	unsigned long long born_ns;
-	int fs;                         /* the compositor has this tile full screen (from the configure states, so a Hyprland full-screen key counts too) */
+	int fs, tiled;                  /* fs: full screen; tiled: compositor tiled state (xdg_wm_base v2+) */
+	uint64_t map_due_ns; int map_placeholder;
 	uint32_t in_s[512]; int in_k;   /* input-to-frame samples (us) of this interval, for p50/p95 */
 	/* statistics for the current interval */
 	uint64_t frames, commits, bytes, drops, lat_n, lat_sum, lat_max, in_n, in_sum, in_max;
@@ -70,7 +73,8 @@ struct win {
 };
 static struct win wins[MAXWIN];
 static struct wl_display *dpy; static struct wl_compositor *comp; static struct wl_shm *shm;
-static struct xdg_wm_base *wm; static struct wp_viewporter *vpr; static struct wl_seat *seat;
+static struct xdg_wm_base *wm; static uint32_t wm_ver; static int wm_ssd;
+static struct wp_viewporter *vpr; static struct wl_seat *seat;
 static struct wl_pointer *ptr; static struct wl_keyboard *kbd;
 static int clip_on;                                    /* CORONA_CLIPBOARD=1: text clipboard both ways, off by default; contents are never logged */
 static struct wl_data_device_manager *ddm; static struct wl_data_device *ddev; static struct wl_data_source *clip_src;
@@ -79,11 +83,48 @@ static uint32_t last_serial; static struct win *ptr_win, *kbd_win;
 #define NCONN 4
 static struct { int fd; size_t rl; uint8_t *rb; uint32_t caps, handoff_ver, handoff_caps; int64_t off, offs[8]; uint64_t rtts[8], best_rtt; int ns, have_off; } conns[NCONN]; static int cur_ci, fit_scale;
 static double guest_zoom = 1.0;        /* CORONA_GUEST_ZOOM (0.3..1.0): guest renders at guest_zoom of host tile points, host upscales via wp_viewport */
+static int32_t guest_disp_w, guest_disp_h; /* CORONA_GUEST_DISP (WxH@S): logical guest display point size for per-window 1:1 sizing */
 #define conn (conns[cur_ci].fd)       /* the connection of the window being handled; use(w) selects it */
 static volatile sig_atomic_t quitting;
 
-static int32_t to_guest_pt(int32_t host_pt) { if (guest_zoom >= 0.9999 || host_pt <= 0) return host_pt; int32_t g = (int32_t)lround((double)host_pt * guest_zoom); return g < 1 ? 1 : g; }
-static int32_t to_host_pt(int32_t guest_pt) { if (guest_zoom >= 0.9999 || guest_pt <= 0) return guest_pt; int32_t h = (int32_t)lround((double)guest_pt / guest_zoom); return h < 1 ? 1 : h; }
+static double win_zoom(struct win *w) {
+	if (guest_zoom >= 0.9999) return 1.0;
+	if (!w) return guest_zoom;
+	if (w->kind == CW_KIND_POPUP && w->parent) {
+		for (int i = 0; i < MAXWIN; i++)
+			if (wins[i].used && wins[i].id == w->parent && wins[i].ci == w->ci) { w = &wins[i]; break; }
+	}
+	int32_t gdw = guest_disp_w, gdh = guest_disp_h;
+	if ((gdw <= 0 || gdh <= 0) && w->nc_dw > 0 && w->nc_dh > 0) {
+		int q = w->sc > 0 ? w->sc : 1;
+		gdw = w->nc_dw / q;
+		gdh = w->nc_dh / q;
+	}
+	int n_top = 0;
+	int32_t sum_w = 0;
+	for (int i = 0; i < MAXWIN; i++) {
+		if (wins[i].used && wins[i].kind == CW_KIND_TOPLEVEL) {
+			n_top++;
+			sum_w += wins[i].pend_w > 0 ? wins[i].pend_w : wins[i].sent_w;
+		}
+	}
+	int32_t ww = w->pend_w > 0 ? w->pend_w : w->sent_w;
+	int32_t wh = w->pend_h > 0 ? w->pend_h : w->sent_h;
+	return corona_win_zoom(guest_zoom, gdw, gdh, ww, wh, w->tiled, n_top, sum_w);
+}
+static int32_t to_guest_pt_w(struct win *w, int32_t host_pt) {
+	double z = win_zoom(w);
+	if (z >= 0.9999 || host_pt <= 0) return host_pt;
+	int32_t g = (int32_t)lround((double)host_pt * z);
+	return g < 1 ? 1 : g;
+}
+static int32_t to_host_pt_w(struct win *w, int32_t guest_pt) {
+	double z = win_zoom(w);
+	if (z >= 0.9999 || guest_pt <= 0) return guest_pt;
+	int32_t h = (int32_t)lround((double)guest_pt / z);
+	return h < 1 ? 1 : h;
+}
+static void format_app_id(const char *app, char *out, size_t cap);
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static void use(struct win *w) { cur_ci = w->ci; }
 static struct win *find(uint32_t id) { for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].id == id && wins[i].ci == cur_ci) return &wins[i]; return NULL; }   /* ids are per guest connection */
@@ -119,7 +160,8 @@ static void host_to_guest(struct win *w, int ix, int iy, int32_t *gx, int32_t *g
 		int cw = 0, ch = 0; win_content_pts(w, &cw, &ch);
 		if (cw > 0 && ch > 0) { *gx = (int32_t)lround((double)ix * cw / w->pend_w); *gy = (int32_t)lround((double)iy * ch / w->pend_h); return; }
 	}
-	if (guest_zoom < 0.9999) { *gx = (int32_t)lround((double)ix * guest_zoom); *gy = (int32_t)lround((double)iy * guest_zoom); return; }
+	double z = win_zoom(w);
+	if (z < 0.9999) { *gx = (int32_t)lround((double)ix * z); *gy = (int32_t)lround((double)iy * z); return; }
 	*gx = ix; *gy = iy;
 }
 static void probe_arm(struct win *w) { nc_arm(w); if (probe_on && w && !w->pr_t) w->pr_t = now_ns(); }
@@ -164,7 +206,7 @@ static void cfg_tick(void) {
 		if (w->inflight && w->inflight_ns && t - w->inflight_ns > CFG_INFLIGHT_TIMEOUT_NS) { w->inflight = 0; w->inflight_ns = 0; }
 		if (!w->inflight && w->cfg_due_ns && t >= w->cfg_due_ns) {
 			w->cfg_due_ns = 0;
-			int32_t gw = to_guest_pt(w->pend_w), gh = to_guest_pt(w->pend_h);
+			int32_t gw = to_guest_pt_w(w, w->pend_w), gh = to_guest_pt_w(w, w->pend_h);
 			if (w->pend_w > 0 && w->pend_h > 0 && (gw != w->sent_w || gh != w->sent_h))
 				send_configure(w, gw, gh);
 		}
@@ -194,23 +236,24 @@ static struct buf *get_buf(struct win *w) {
 }
 static void fit(struct win *w) {
 	if (!w->vp) return;
+	double z = win_zoom(w);
 	int sc = w->sc > 0 ? w->sc : 1, lw = w->fw / sc, lh = w->fh / sc;      /* content size in guest points */
 	if (w->kind == CW_KIND_POPUP) {
-		if (guest_zoom < 0.9999 && lw > 0 && lh > 0) {
+		if (z < 0.9999 && lw > 0 && lh > 0) {
 			wp_viewport_set_source(w->vp, wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1));
-			wp_viewport_set_destination(w->vp, to_host_pt(lw), to_host_pt(lh));
+			wp_viewport_set_destination(w->vp, to_host_pt_w(w, lw), to_host_pt_w(w, lh));
 		}
 		return;
 	}
 	if (w->kind != CW_KIND_TOPLEVEL) return;
 	int tw = w->pend_w, th = w->pend_h;
-	if (tw <= 0 || th <= 0) { win_content_pts(w, &tw, &th); tw = to_host_pt(tw); th = to_host_pt(th); }
+	if (tw <= 0 || th <= 0) { win_content_pts(w, &tw, &th); tw = to_host_pt_w(w, tw); th = to_host_pt_w(w, th); }
 	if (w->nc_live) {
 		int bw = 0, bh = 0;
 		if (!nc_buf_dims(w->nc_buf, &bw, &bh)) return;
 		if (w->nc_sx < 0 || w->nc_sy < 0 || w->nc_sw <= 0 || w->nc_sh <= 0 || w->nc_sx + w->nc_sw > bw || w->nc_sy + w->nc_sh > bh) return;
-		int dw = fit_scale ? tw : (guest_zoom < 0.9999 ? (int)lround(((double)w->nc_gw / (double)sc) / guest_zoom) : (w->nc_gw / sc));
-		int dh = fit_scale ? th : (guest_zoom < 0.9999 ? (int)lround(((double)w->nc_gh / (double)sc) / guest_zoom) : (w->nc_gh / sc));
+		int dw = fit_scale ? tw : (z < 0.9999 ? (int)lround(((double)w->nc_gw / (double)sc) / z) : (w->nc_gw / sc));
+		int dh = fit_scale ? th : (z < 0.9999 ? (int)lround(((double)w->nc_gh / (double)sc) / z) : (w->nc_gh / sc));
 		if (dw < 1) dw = 1;
 		if (dh < 1) dh = 1;
 		if (!fit_scale && tw > 0 && th > 0) { if (dw > tw) dw = tw; if (dh > th) dh = th; }
@@ -221,24 +264,69 @@ static void fit(struct win *w) {
 	}
 	if (lw <= 0 || lh <= 0 || tw <= 0 || th <= 0) return;
 	if (fit_scale) { wp_viewport_set_source(w->vp, wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1)); wp_viewport_set_destination(w->vp, tw, th); return; }
-	int gtw = to_guest_pt(tw), gth = to_guest_pt(th);
-	int cw = gtw < lw ? gtw : lw, ch = gth < lh ? gth : lh;     /* 1:1 (or upscaled by 1/guest_zoom), cropped to the tile */
+	int gtw = to_guest_pt_w(w, tw), gth = to_guest_pt_w(w, th);
+	int cw = gtw < lw ? gtw : lw, ch = gth < lh ? gth : lh;     /* 1:1 (or upscaled by 1/z), cropped to the tile */
 	if (cw <= 0 || ch <= 0) return;
-	int dw = guest_zoom < 0.9999 ? (int)lround((double)cw / guest_zoom) : cw;
-	int dh = guest_zoom < 0.9999 ? (int)lround((double)ch / guest_zoom) : ch;
+	int dw = z < 0.9999 ? (int)lround((double)cw / z) : cw;
+	int dh = z < 0.9999 ? (int)lround((double)ch / z) : ch;
 	if (dw < 1) dw = 1;
 	if (dh < 1) dh = 1;
 	if (dw > tw) dw = tw;
 	if (dh > th) dh = th;
 	wp_viewport_set_source(w->vp, 0, 0, wl_fixed_from_int(cw * sc), wl_fixed_from_int(ch * sc)); wp_viewport_set_destination(w->vp, dw, dh);
 }
+#define MAP_PLACEHOLDER_NS 120000000ull
+static void map_commit_placeholder(struct win *w) {
+	if (!w->used || w->kind != CW_KIND_TOPLEVEL || !w->configured || w->nc_live || w->shadow || !w->vp || !shm) return;
+	int tw = w->pend_w > 0 ? w->pend_w : to_host_pt_w(w, w->sent_w);
+	int th = w->pend_h > 0 ? w->pend_h : to_host_pt_w(w, w->sent_h);
+	if (tw < 1) tw = 1;
+	if (th < 1) th = 1;
+	int fd = memfd_create("corona-map", MFD_CLOEXEC);
+	if (fd < 0 || ftruncate(fd, 4) < 0) { if (fd >= 0) close(fd); return; }
+	uint32_t *px = mmap(NULL, 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (px == MAP_FAILED) { close(fd); return; }
+	uint32_t r = (uint32_t)lround(theme.bg[0] * 255.0);
+	uint32_t g = (uint32_t)lround(theme.bg[1] * 255.0);
+	uint32_t b = (uint32_t)lround(theme.bg[2] * 255.0);
+	*px = 0xff000000u | ((r & 0xffu) << 16) | ((g & 0xffu) << 8) | (b & 0xffu);
+	munmap(px, 4);
+	struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, 4);
+	struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, WL_SHM_FORMAT_XRGB8888);
+	wl_shm_pool_destroy(pool); close(fd);
+	if (!buf) return;
+	wl_buffer_add_listener(buf, &bar_buf_l, NULL);
+	wp_viewport_set_source(w->vp, wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1));
+	wp_viewport_set_destination(w->vp, tw, th);
+	wl_surface_attach(w->surf, buf, 0, 0);
+	wl_surface_damage_buffer(w->surf, 0, 0, 1, 1);
+	wl_surface_commit(w->surf);
+	w->map_placeholder = 1;
+	w->map_due_ns = 0;
+	fprintf(stderr, "corona-win: id=%u committed initial map placeholder (%dx%d)\n", w->id, tw, th);
+}
+static int map_pending(void) {
+	for (int i = 0; i < MAXWIN; i++)
+		if (wins[i].used && wins[i].map_due_ns) return 1;
+	return 0;
+}
+static void map_tick(void) {
+	uint64_t t = now_ns();
+	for (int i = 0; i < MAXWIN; i++) {
+		struct win *w = &wins[i];
+		if (!w->used || !w->map_due_ns) continue;
+		if (w->nc_live || w->shadow) { w->map_due_ns = 0; continue; }
+		if (t >= w->map_due_ns) map_commit_placeholder(w);
+	}
+}
 static void present(struct win *w) {
-	if (w->nc_live) { fit(w); nc_dmg_sync(w); wl_surface_commit(w->surf); w->dirty = 0; return; }       /* the picture comes from the ring: only the tile size may have changed */
+	if (w->nc_live) { w->map_due_ns = 0; w->map_placeholder = 0; fit(w); nc_dmg_sync(w); wl_surface_commit(w->surf); w->dirty = 0; return; }       /* the picture comes from the ring: only the tile size may have changed */
 	if (!w->dirty || !w->configured || !w->shadow) return;
 	struct buf *x = get_buf(w); if (!x) { w->drops++; return; }          /* all buffers busy: stay dirty, retry on next frame */
 	if (x->ox1 > x->ox0 && x->oy1 > x->oy0)
 		for (int y = x->oy0; y < x->oy1; y++) memcpy(x->mem + ((size_t)y * w->fw + x->ox0) * 4, w->shadow + ((size_t)y * w->fw + x->ox0) * 4, (size_t)(x->ox1 - x->ox0) * 4);
 	x->ox0 = x->oy0 = 1 << 30; x->ox1 = x->oy1 = 0; x->busy = 1;
+	w->map_due_ns = 0; w->map_placeholder = 0;
 	wl_surface_attach(w->surf, x->b, 0, 0); wl_surface_damage_buffer(w->surf, 0, 0, w->fw, w->fh); fit(w); wl_surface_commit(w->surf);
 	w->dirty = 0; w->commits++; stats_on_commit(w, now_ns(), 0);
 }
@@ -255,6 +343,7 @@ static void owe(struct win *w, int x0, int y0, int x1, int y1) {
 #include "plane-client.inc"
 #include "stats.inc"
 #include "ctl.inc"
+#include "hypr.inc"
 
 /* ---- xdg ---- */
 static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t s) { (void)d; xdg_wm_base_pong(b, s); }
@@ -262,7 +351,7 @@ static const struct xdg_wm_base_listener wm_l = { wm_ping };
 static void xs_configure(void *d, struct xdg_surface *xs, uint32_t serial) {
 	struct win *w = d; xdg_surface_ack_configure(xs, serial); int first = !w->configured; w->configured = 1;
 	int imm = first || w->cfg_imm; w->cfg_imm = 0;
-	int32_t gw = to_guest_pt(w->pend_w), gh = to_guest_pt(w->pend_h);
+	int32_t gw = to_guest_pt_w(w, w->pend_w), gh = to_guest_pt_w(w, w->pend_h);
 	if (w->kind == CW_KIND_TOPLEVEL && w->pend_w > 0 && w->pend_h > 0 && (gw != w->sent_w || gh != w->sent_h)) {
 		if (imm && !w->inflight) send_configure(w, gw, gh);
 		else w->cfg_due_ns = now_ns() + (w->resizing ? CFG_RESIZE_NS : CFG_DEBOUNCE_NS);
@@ -272,24 +361,43 @@ static void xs_configure(void *d, struct xdg_surface *xs, uint32_t serial) {
 		if (w->nc_buf >= 0 && nbuf[w->nc_buf] && nc_source(w, w->nc_buf, &sx, &sy, &sw, &sh)) { w->nc_sx = sx; w->nc_sy = sy; w->nc_sw = sw; w->nc_sh = sh; }
 		fit(w); nc_dmg_sync(w); wl_surface_commit(w->surf); w->dirty = 0; return;
 	}
-	if (first && !w->shadow) wl_surface_commit(w->surf);
+	if (first && !w->shadow) {
+		wl_surface_commit(w->surf);
+		if (w->kind == CW_KIND_TOPLEVEL && !w->map_placeholder && w->vp && shm)
+			w->map_due_ns = now_ns() + MAP_PLACEHOLDER_NS;
+	} else if (w->map_placeholder && !w->shadow && w->vp && w->pend_w > 0 && w->pend_h > 0) {
+		wp_viewport_set_destination(w->vp, w->pend_w, w->pend_h);
+		wl_surface_commit(w->surf);
+	}
 	if (w->shadow) { w->dirty = 1; if (first) { w->dx0 = 0; w->dy0 = 0; w->dx1 = w->fw; w->dy1 = w->fh; } present(w); }
 }
 static const struct xdg_surface_listener xs_l = { xs_configure };
 static void tl_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *st) {
 	(void)t; struct win *x = d;
-	int fs = 0, rs = 0;
+	int fs = 0, rs = 0, tiled = hypr_active ? x->tiled : (wm_ver < 2);
 	if (st) for (uint32_t *q = st->data; (char *)q < (char *)st->data + st->size; q++) {
 		if (*q == XDG_TOPLEVEL_STATE_FULLSCREEN) fs = 1;
 		else if (*q == XDG_TOPLEVEL_STATE_RESIZING) rs = 1;
+		else if (!hypr_active &&
+		         (*q == XDG_TOPLEVEL_STATE_TILED_LEFT || *q == XDG_TOPLEVEL_STATE_TILED_RIGHT ||
+		          *q == XDG_TOPLEVEL_STATE_TILED_TOP || *q == XDG_TOPLEVEL_STATE_TILED_BOTTOM)) tiled = 1;
 	}
+	int tiled_changed = (tiled != x->tiled);
+	int fs_changed = (fs != x->fs);
 	if (w != x->pend_w || h != x->pend_h) x->cfg_change_ns = now_ns();
-	if (fs != x->fs || (x->resizing && !rs)) x->cfg_imm = 1;
-	x->pend_w = w; x->pend_h = h; x->resizing = rs;
-	if (fs != x->fs) { x->fs = fs; fprintf(stderr, "corona-win: id=%u is %s full screen by the compositor\n", x->id, fs ? "now" : "no longer");
+	if (fs_changed || tiled_changed || (x->resizing && !rs)) x->cfg_imm = 1;
+	x->pend_w = w; x->pend_h = h; x->resizing = rs; x->tiled = tiled;
+	if (fs_changed) { x->fs = fs; fprintf(stderr, "corona-win: id=%u is %s full screen by the compositor\n", x->id, fs ? "now" : "no longer");
 		/* a window that opens while another tile is full screen takes the full screen over from it (the compositor's way): when the video is over and the app's
 		 * own window comes back, it must not stay full screen */
 		if (fs && x->tl && x->born_ns && now_ns() - x->born_ns < 1500000000ull) for (int i = 0; i < MAXWIN; i++) if (wins[i].used && &wins[i] != x && wins[i].fs && wins[i].kind == CW_KIND_TOPLEVEL) { xdg_toplevel_unset_fullscreen(x->tl); fprintf(stderr, "corona-win: id=%u took the full screen over from id=%u: not kept\n", x->id, wins[i].id); break; } }
+	if (tiled_changed || fs_changed) {
+		if (bar_mode == BAR_AUTO && !corona_bar_auto_hover_allowed(bar_mode, x->tiled, x->fs, wm_ssd) && !bar_menu_open(x)) {
+			bar_hide(x);
+		} else if (bar_of(x)->vis) {
+			bar_draw(x);
+		}
+	}
 }
 static void tl_close(void *d, struct xdg_toplevel *t) { (void)t; struct win *w = d; fprintf(stderr, "corona-win: close requested by compositor id=%u\n", w->id); use(w); struct cw_close c = { w->id }; send_msg(CW_CLOSE, &c, sizeof c); }
 static void tl_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) { (void)d; (void)t; (void)w; (void)h; }
@@ -475,7 +583,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
 	(void)d;
 	if (!strcmp(iface, "wl_compositor")) comp = wl_registry_bind(r, name, &wl_compositor_interface, ver < 4 ? ver : 4);
 	else if (!strcmp(iface, "wl_shm")) shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
-	else if (!strcmp(iface, "xdg_wm_base")) { wm = wl_registry_bind(r, name, &xdg_wm_base_interface, 1); xdg_wm_base_add_listener(wm, &wm_l, NULL); }
+	else if (!strcmp(iface, "xdg_wm_base")) { wm_ver = ver < 5 ? ver : 5; wm = wl_registry_bind(r, name, &xdg_wm_base_interface, wm_ver); xdg_wm_base_add_listener(wm, &wm_l, NULL); }
 	else if (!strcmp(iface, "wl_data_device_manager")) ddm = wl_registry_bind(r, name, &wl_data_device_manager_interface, ver < 3 ? ver : 3);
 	else if (!strcmp(iface, "wl_subcompositor")) subc = wl_registry_bind(r, name, &wl_subcompositor_interface, 1);
 	else if (!strcmp(iface, "wp_viewporter")) vpr = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
@@ -525,19 +633,20 @@ static void on_add(const uint8_t *b, size_t n) {
 	if (a.kind == CW_KIND_POPUP) { par = find(a.parent); if (!par || !par->configured) { fprintf(stderr, "corona-win: popup id=%u has no usable parent %u\n", a.id, a.parent); return; } }
 	struct win *w = NULL; for (int i = 0; i < MAXWIN; i++) if (!wins[i].used) { w = &wins[i]; break; }
 	if (!w) return;
-	memset(w, 0, sizeof *w); w->used = 1; w->nc_buf = -1; w->born_ns = now_ns(); w->ci = cur_ci; w->id = a.id; w->kind = a.kind; w->parent = a.parent; w->px = a.px; w->py = a.py; w->sent_w = a.w; w->sent_h = a.h;
+	memset(w, 0, sizeof *w); w->used = 1; w->tiled = 1; w->nc_buf = -1; w->born_ns = now_ns(); w->ci = cur_ci; w->id = a.id; w->kind = a.kind; w->parent = a.parent; w->px = a.px; w->py = a.py; w->sent_w = a.w; w->sent_h = a.h;
 	w->minw = a.minw; w->minh = a.minh;
 	snprintf(w->app, sizeof w->app, "%s", app);
 	format_app_id(app, w->app_id, sizeof w->app_id);
 	snprintf(w->title, sizeof w->title, "%s", title);
+	double z = (a.kind == CW_KIND_POPUP && par) ? win_zoom(par) : win_zoom(w);
 	w->surf = wl_compositor_create_surface(comp);
-	w->vp = (vpr && (a.kind == CW_KIND_TOPLEVEL || guest_zoom < 0.9999)) ? wp_viewporter_get_viewport(vpr, w->surf) : NULL;
+	w->vp = (vpr && (a.kind == CW_KIND_TOPLEVEL || z < 0.9999)) ? wp_viewporter_get_viewport(vpr, w->surf) : NULL;
 	w->xs = xdg_wm_base_get_xdg_surface(wm, w->surf); xdg_surface_add_listener(w->xs, &xs_l, w);
 	if (a.kind == CW_KIND_POPUP) {
 		struct xdg_positioner *pos = xdg_wm_base_create_positioner(wm);
-		int32_t pw = to_host_pt(a.w), ph = to_host_pt(a.h);
-		int32_t px = guest_zoom < 0.9999 ? (int32_t)lround((double)a.px / guest_zoom) : a.px;
-		int32_t py = guest_zoom < 0.9999 ? (int32_t)lround((double)a.py / guest_zoom) : a.py;
+		int32_t pw = to_host_pt_w(par, a.w), ph = to_host_pt_w(par, a.h);
+		int32_t px = z < 0.9999 ? (int32_t)lround((double)a.px / z) : a.px;
+		int32_t py = z < 0.9999 ? (int32_t)lround((double)a.py / z) : a.py;
 		xdg_positioner_set_size(pos, pw, ph); xdg_positioner_set_anchor_rect(pos, px, py, 1, 1);
 		xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT); xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
 		xdg_positioner_set_constraint_adjustment(pos, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_NONE);   /* the guest already placed it */
@@ -546,8 +655,8 @@ static void on_add(const uint8_t *b, size_t n) {
 	} else {
 		w->tl = xdg_surface_get_toplevel(w->xs); xdg_toplevel_add_listener(w->tl, &tl_l, w);
 		xdg_toplevel_set_title(w->tl, title); xdg_toplevel_set_app_id(w->tl, w->app_id);
-		if (a.minw > 0 || a.minh > 0) xdg_toplevel_set_min_size(w->tl, to_host_pt(a.minw), to_host_pt(a.minh));
-		if (a.maxw > 0 || a.maxh > 0) xdg_toplevel_set_max_size(w->tl, to_host_pt(a.maxw), to_host_pt(a.maxh));
+		if (a.minw > 0 || a.minh > 0) xdg_toplevel_set_min_size(w->tl, to_host_pt_w(w, a.minw), to_host_pt_w(w, a.minh));
+		if (a.maxw > 0 || a.maxh > 0) xdg_toplevel_set_max_size(w->tl, to_host_pt_w(w, a.maxw), to_host_pt_w(w, a.maxh));
 	}
 	w->sc = a.scale_milli >= 1000 ? (int32_t)((a.scale_milli + 500) / 1000) : 1; w->fw = a.w * w->sc; w->fh = a.h * w->sc;      /* the first frame sets the real content size */
 	if (w->sc > 1 && a.kind == CW_KIND_POPUP) wl_surface_set_buffer_scale(w->surf, w->sc);
@@ -570,7 +679,7 @@ static void on_geom(const uint8_t *b, size_t n) {
 	if (w->tl && !w->fs && !w->resizing && (g.w > w->sent_w || g.h > w->sent_h)) {
 		if (g.w > w->sent_w && g.w > w->minw) w->minw = g.w;
 		if (g.h > w->sent_h && g.h > w->minh) w->minh = g.h;
-		xdg_toplevel_set_min_size(w->tl, to_host_pt(w->minw), to_host_pt(w->minh)); wl_surface_commit(w->surf);
+		xdg_toplevel_set_min_size(w->tl, to_host_pt_w(w, w->minw), to_host_pt_w(w, w->minh)); wl_surface_commit(w->surf);
 		fprintf(stderr, "corona-win: id=%u learned min size %dx%d\n", g.id, w->minw, w->minh);
 	}
 	/* the app took LESS than we asked for (Calculator and the like): that is its maximum. With min == max the compositor floats the
@@ -583,12 +692,12 @@ static void on_geom(const uint8_t *b, size_t n) {
 		if (!hit_dw && g.w + 48 <= w->sent_w && w->maxw != g.w) { w->maxw = g.w; chg = 1; }
 		if (!hit_dh && g.h + 48 <= w->sent_h && w->maxh != g.h) { w->maxh = g.h; chg = 1; }
 		if (chg && w->maxw > 0 && w->maxh > 0 && w->maxw == g.w && w->maxh == g.h) {
-			int32_t hgw = to_host_pt(g.w), hgh = to_host_pt(g.h);
+			int32_t hgw = to_host_pt_w(w, g.w), hgh = to_host_pt_w(w, g.h);
 			xdg_toplevel_set_min_size(w->tl, hgw, hgh); xdg_toplevel_set_max_size(w->tl, hgw, hgh); wl_surface_commit(w->surf);
 			fprintf(stderr, "corona-win: id=%u is fixed size %dx%d: min = max, so the compositor can float it\n", g.id, g.w, g.h);
-		} else if (chg && (w->maxw > 0 || w->maxh > 0)) { xdg_toplevel_set_max_size(w->tl, to_host_pt(w->maxw), to_host_pt(w->maxh)); wl_surface_commit(w->surf); }
+		} else if (chg && (w->maxw > 0 || w->maxh > 0)) { xdg_toplevel_set_max_size(w->tl, to_host_pt_w(w, w->maxw), to_host_pt_w(w, w->maxh)); wl_surface_commit(w->surf); }
 	}
-	int32_t gw = to_guest_pt(w->pend_w), gh = to_guest_pt(w->pend_h);
+	int32_t gw = to_guest_pt_w(w, w->pend_w), gh = to_guest_pt_w(w, w->pend_h);
 	if (w->tl && w->pend_w > 0 && w->pend_h > 0 && (gw != w->sent_w || gh != w->sent_h) && (gw != g.w || gh != g.h)) {
 		uint64_t t = now_ns(), wait_ns = w->resizing ? CFG_RESIZE_NS : CFG_DEBOUNCE_NS;
 		if (!w->cfg_change_ns || t - w->cfg_change_ns >= wait_ns) send_configure(w, gw, gh);
@@ -728,6 +837,8 @@ int main(int argc, char **argv) {
 	if (getenv("CORONA_STATS") && !strcmp(getenv("CORONA_STATS"), "1")) stats_on = 1;
 	const char *f = getenv("CORONA_FIT"); fit_scale = f && !strcmp(f, "scale");
 	{ const char *gz = getenv("CORONA_GUEST_ZOOM"); if (gz && *gz) { double z = atof(gz); if (z >= 0.3 && z < 0.9999) { guest_zoom = z; fprintf(stderr, "corona-win: guest zoom %.4f (host upscale %.3fx)\n", guest_zoom, 1.0 / guest_zoom); } } }
+	{ const char *gd = getenv("CORONA_GUEST_DISP"); if (gd && *gd) { int dw = 0, dh = 0; if (sscanf(gd, "%dx%d", &dw, &dh) == 2 && dw > 0 && dh > 0) { guest_disp_w = dw; guest_disp_h = dh; fprintf(stderr, "corona-win: guest display %dx%d pt (1:1 sizing when window fits)\n", guest_disp_w, guest_disp_h); } } }
+	{ const char *ssd = getenv("CORONA_WM_SSD"); if (ssd && !strcmp(ssd, "1")) { wm_ssd = 1; fprintf(stderr, "corona-win: WM server-side decorations enabled (CORONA_WM_SSD=1)\n"); } }
 	signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGPIPE, SIG_IGN);
 	dpy = wl_display_connect(NULL); if (!dpy) { fprintf(stderr, "corona-win: no Wayland display\n"); return 1; }
 	struct wl_registry *reg = wl_display_get_registry(dpy); wl_registry_add_listener(reg, &reg_l, NULL); wl_display_roundtrip(dpy); wl_display_roundtrip(dpy);
@@ -737,17 +848,17 @@ int main(int argc, char **argv) {
 	else if (clip_on) { fprintf(stderr, "corona-win: clipboard asked for, but the compositor has no data device\n"); clip_on = 0; }
 	if (!comp || !shm || !wm) { fprintf(stderr, "corona-win: compositor lacks wl_compositor/wl_shm/xdg_wm_base\n"); return 1; }
 	fprintf(stderr, "corona-win: viewporter %s, fit=%s, seat %s\n", vpr ? "yes" : "NO", fit_scale ? "scale" : "clip", seat ? "yes" : "NO (no input)");
-	probe_on = getenv("CORONA_PROBE") && !strcmp(getenv("CORONA_PROBE"), "1"); nc_init(); bar_init(); ctl_init();
+	probe_on = getenv("CORONA_PROBE") && !strcmp(getenv("CORONA_PROBE"), "1"); nc_init(); bar_init(); ctl_init(); hypr_init();
 	if (stats_on) { if (!subc) { fprintf(stderr, "corona-win: stats overlay needs wl_subcompositor: off\n"); stats_on = 0; } else fprintf(stderr, "corona-win: stats overlay ON\n"); }
 	int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-	if (bind(ls, (void *)&sa, sizeof sa) < 0 || listen(ls, 1) < 0) { perror("corona-win: listen"); ctl_fini(); return 1; }
+	if (bind(ls, (void *)&sa, sizeof sa) < 0 || listen(ls, 1) < 0) { perror("corona-win: listen"); hypr_fini(); ctl_fini(); return 1; }
 	fprintf(stderr, "corona-win: listening on 127.0.0.1:%d\n", port);
 	for (int i = 0; i < NCONN; i++) conns[i].fd = -1;
 	uint64_t last_stats = now_ns(), last_ping = 0;
 	while (!quitting) {
 		wl_display_flush(dpy);
-		struct pollfd p[6 + NCONN + MAXCTL];
+		struct pollfd p[7 + NCONN + MAXCTL];
 		p[0] = (struct pollfd){ wl_display_get_fd(dpy), POLLIN, 0 };
 		p[1] = (struct pollfd){ ls, POLLIN, 0 };
 		for (int i = 0; i < NCONN; i++) p[2 + i] = (struct pollfd){ conns[i].fd, POLLIN, 0 };    /* fd -1 is ignored by poll */
@@ -755,20 +866,22 @@ int main(int argc, char **argv) {
 		p[3 + NCONN] = (struct pollfd){ theme_ifd, POLLIN, 0 };
 		p[4 + NCONN] = (struct pollfd){ nc_evfd, POLLIN, 0 };
 		p[5 + NCONN] = (struct pollfd){ ctl_ls, POLLIN, 0 };
-		for (int i = 0; i < MAXCTL; i++) p[6 + NCONN + i] = (struct pollfd){ ctl_clis[i].fd, POLLIN, 0 };
+		p[6 + NCONN] = (struct pollfd){ hypr_ev_fd, POLLIN, 0 };
+		for (int i = 0; i < MAXCTL; i++) p[7 + NCONN + i] = (struct pollfd){ ctl_clis[i].fd, POLLIN, 0 };
 		while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
 		wl_display_flush(dpy);
 		int ncp = nc_pending();
-		int tmo = ncp == 2 ? 2 : cfg_pending() ? 20 : (bar_pending() || menu_pending() || ctl_pending()) ? 25 : ncp ? 50 : stats_pending() ? 250 : 500;
-		int r = poll(p, 6 + NCONN + MAXCTL, tmo);
+		int tmo = ncp == 2 ? 2 : (cfg_pending() || map_pending()) ? 20 : (bar_pending() || menu_pending() || ctl_pending()) ? 25 : ncp ? 50 : stats_pending() ? 250 : 500;
+		int r = poll(p, 7 + NCONN + MAXCTL, tmo);
 		if (r > 0 && (p[0].revents & POLLIN)) wl_display_read_events(dpy); else wl_display_cancel_read(dpy);
 		wl_display_dispatch_pending(dpy);
 		if (nc_evfd >= 0 && r > 0 && (p[4 + NCONN].revents & POLLIN)) nc_evfd_drain();
-		flush_motion(); cfg_tick(); nc_tick(); if (nc_fd >= 0 && r > 0 && (p[2 + NCONN].revents & (POLLIN | POLLHUP))) nc_read();
+		flush_motion(); cfg_tick(); map_tick(); nc_tick(); if (nc_fd >= 0 && r > 0 && (p[2 + NCONN].revents & (POLLIN | POLLHUP))) nc_read();
 		bar_tick(); menu_tick(); stats_tick(); ctl_tick();
 		if (theme_ifd >= 0 && r > 0 && (p[3 + NCONN].revents & POLLIN)) bar_theme_event();
 		if (ctl_ls >= 0 && r > 0 && (p[5 + NCONN].revents & POLLIN)) ctl_accept();
-		for (int i = 0; i < MAXCTL; i++) if (ctl_clis[i].fd >= 0 && r > 0 && (p[6 + NCONN + i].revents & (POLLIN | POLLHUP | POLLERR))) ctl_read_cli(&ctl_clis[i]);
+		if (hypr_ev_fd >= 0 && r > 0 && (p[6 + NCONN].revents & (POLLIN | POLLHUP | POLLERR))) hypr_event();
+		for (int i = 0; i < MAXCTL; i++) if (ctl_clis[i].fd >= 0 && r > 0 && (p[7 + NCONN + i].revents & (POLLIN | POLLHUP | POLLERR))) ctl_read_cli(&ctl_clis[i]);
 		for (int i = 0; i < MAXWIN; i++) if (wins[i].used && wins[i].dirty) present(&wins[i]);   /* retry frames that found no free buffer */
 		if (r > 0 && (p[1].revents & POLLIN)) {
 			int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC), slot = -1; for (int i = 0; i < NCONN; i++) if (conns[i].fd < 0) { slot = i; break; }
@@ -784,5 +897,5 @@ int main(int argc, char **argv) {
 		if (t - last_stats >= 2000000000ull) { for (int i = 0; i < NCONN; i++) if (conns[i].fd >= 0 && conns[i].have_off) fprintf(stderr, "corona-win: clock connection %d: guest - host = %.3f s, best round trip %.2f ms\n", i, conns[i].off / 1e9, conns[i].best_rtt / 1e6);
 			print_stats((t - last_stats) / 1e9); last_stats = t; }
 	}
-	ctl_fini(); nc_stats(); drop_all(); wl_display_roundtrip(dpy); return 0;
+	hypr_fini(); ctl_fini(); nc_stats(); drop_all(); wl_display_roundtrip(dpy); return 0;
 }

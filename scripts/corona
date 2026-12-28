@@ -454,6 +454,7 @@ cmd_open() {
     local -a win_env=()
     [ "$stats" = 1 ] || win_env+=(-u CORONA_STATS)
     [ -n "${guest_zoom:-}" ] || win_env+=(-u CORONA_GUEST_ZOOM)
+    [ -n "${dispspec:-}" ] || win_env+=(-u CORONA_GUEST_DISP)
     win_env+=(
       CORONA_NOCOPY_OFFFILE="$S/nocopy.off"
       CORONA_NOCOPY_SOCK="$( [ $nocopy = 1 ] && echo "$NCSOCK" )"
@@ -463,6 +464,7 @@ cmd_open() {
     )
     [ "$stats" = 1 ] && win_env+=(CORONA_STATS=1)
     [ -n "${guest_zoom:-}" ] && win_env+=(CORONA_GUEST_ZOOM="$guest_zoom")
+    [ -n "${dispspec:-}" ] && win_env+=(CORONA_GUEST_DISP="$dispspec")
     ( close_extra_fds; exec setsid env "${win_env[@]}" "$cwin" "$PORT" ) </dev/null >"$S/win.log" 2>&1 & win_pid=$!; echo "$win_pid" > "$S/win.pid"
     for i in $(seq 30); do ss -ltn 2>/dev/null | grep -q ":$PORT " && break; pid_alive "$win_pid" || break; nap 0.1; done
     pid_alive "$win_pid" || { say "the host client did not start: $(tail -n 3 "$S/win.log")"; exit 1; }

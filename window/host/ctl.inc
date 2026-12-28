@@ -9,6 +9,7 @@
  *   LAUNCH\t<flags>\t<app>[\t<target>]  -> sends CW_LAUNCH_APP, awaits CW_LAUNCH_STATUS
  *   LAUNCH <app>                        -> shorthand with flags=CW_LAUNCH_ACTIVATE
  *   CATALOG [flags]                     -> sends CW_CATALOG_REQ, awaits CW_APP_CATALOG
+ *   CLOSE <id|app>                      -> sends CW_CLOSE to matching window(s)
  */
 
 #include <sys/stat.h>
@@ -223,9 +224,12 @@ static void ctl_handle_status(struct ctl_cli *cl) {
 		sb_json_str(&sb, w->title, strlen(w->title));
 		sb_printf(&sb,
 		          ",\"w\":%d,\"h\":%d,\"pend_w\":%d,\"pend_h\":%d,\"focused\":%s,"
+		          "\"tiled\":%s,\"fs\":%s,"
 		          "\"nc_live\":%s,\"nc_x\":%d,\"nc_y\":%d,\"nc_w\":%d,\"nc_h\":%d}",
 		          cw, ch, w->pend_w, w->pend_h,
 		          w->focused ? "true" : "false",
+		          w->tiled ? "true" : "false",
+		          w->fs ? "true" : "false",
 		          w->nc_live ? "true" : "false",
 		          w->nc_x, w->nc_y, w->nc_w, w->nc_h);
 	}
@@ -323,6 +327,76 @@ static void ctl_handle_catalog(struct ctl_cli *cl, char *line) {
 	fprintf(stderr, "corona-win: ctl catalog req seq=%u flags=0x%x -> conn %d\n", seq, flags, ci);
 }
 
+static void ctl_handle_close(struct ctl_cli *cl, char *line) {
+	const char *arg = line + 5;
+	while (*arg == ' ' || *arg == '\t') arg++;
+	size_t alen = strlen(arg);
+	while (alen > 0 && (arg[alen - 1] == ' ' || arg[alen - 1] == '\t')) alen--;
+	if (alen == 0) {
+		ctl_reply_err(cl, CW_STATUS_FAILED, "missing window id or app");
+		return;
+	}
+	char target[256];
+	if (alen >= sizeof target) alen = sizeof target - 1;
+	memcpy(target, arg, alen);
+	target[alen] = '\0';
+
+	if (ctl_find_any_conn() < 0) {
+		ctl_reply_err(cl, CW_STATUS_FAILED, "no guest connected");
+		return;
+	}
+
+	int is_num = 1;
+	for (size_t i = 0; i < alen; i++) {
+		if (target[i] < '0' || target[i] > '9') { is_num = 0; break; }
+	}
+	uint32_t want_id = 0;
+	if (is_num) {
+		unsigned long v = strtoul(target, NULL, 10);
+		if (v > 0 && v <= 0xfffffffful) want_id = (uint32_t)v;
+		else is_num = 0;
+	}
+	char want_app_id[160] = "";
+	if (!is_num) format_app_id(target, want_app_id, sizeof want_app_id);
+
+	uint32_t closed_ids[MAXWIN];
+	int nclosed = 0;
+	for (int i = 0; i < MAXWIN; i++) {
+		struct win *w = &wins[i];
+		if (!w->used || w->kind != CW_KIND_TOPLEVEL) continue;
+		int hit = 0;
+		if (is_num) {
+			hit = (w->id == want_id);
+		} else {
+			hit = (strcasecmp(w->app, target) == 0 ||
+			       strcasecmp(w->app_id, target) == 0 ||
+			       (want_app_id[0] && strcasecmp(w->app_id, want_app_id) == 0));
+		}
+		if (!hit) continue;
+		int save = cur_ci;
+		cur_ci = w->ci;
+		struct cw_close c = { w->id };
+		send_msg(CW_CLOSE, &c, sizeof c);
+		cur_ci = save;
+		closed_ids[nclosed++] = w->id;
+		fprintf(stderr, "corona-win: ctl close id=%u app=\"%s\" -> conn %d\n", w->id, w->app, w->ci);
+	}
+	if (nclosed == 0) {
+		ctl_reply_err(cl, CW_STATUS_NOT_FOUND, "window not found");
+		return;
+	}
+	struct sbuf sb = { 0 };
+	sb_printf(&sb, "{\"ok\":true,\"closed\":%d,\"ids\":[", nclosed);
+	for (int i = 0; i < nclosed; i++) {
+		if (i) sb_puts(&sb, ",");
+		sb_printf(&sb, "%u", closed_ids[i]);
+	}
+	sb_puts(&sb, "]}\n");
+	if (!sb.oom && sb.data) ctl_reply_and_close(cl, sb.data, sb.len);
+	else ctl_close_cli(cl);
+	free(sb.data);
+}
+
 static void ctl_dispatch_line(struct ctl_cli *cl, char *line) {
 	size_t n = strlen(line);
 	while (n > 0 && (line[n - 1] == '\r' || line[n - 1] == '\n')) line[--n] = '\0';
@@ -332,6 +406,8 @@ static void ctl_dispatch_line(struct ctl_cli *cl, char *line) {
 		ctl_handle_launch(cl, line);
 	} else if (!strncmp(line, "CATALOG", 7) && (line[7] == '\0' || line[7] == ' ' || line[7] == '\t')) {
 		ctl_handle_catalog(cl, line);
+	} else if (!strncmp(line, "CLOSE", 5) && (line[5] == '\0' || line[5] == ' ' || line[5] == '\t')) {
+		ctl_handle_close(cl, line);
 	} else {
 		ctl_reply_err(cl, CW_STATUS_UNSUPPORTED, "unknown control command");
 	}
