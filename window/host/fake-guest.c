@@ -19,9 +19,10 @@
 #include <time.h>
 #include <unistd.h>
 #include "../proto.h"
+#include "../agent-app/handoff-proto.h"
 
 struct fw { uint32_t id, kind, parent; int w, h, minw, minh; uint8_t *px; int live; int want_w, want_h; double apply_at;
-            int barx, sqx, sqy, keys; uint64_t input_ns; int resized; double born; };
+            int barx, sqx, sqy, keys; uint64_t input_ns; int resized; double born; char app[64], title[96]; };
 static int fd;
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
@@ -69,7 +70,10 @@ static struct cw_rect clip(struct fw *w, int x, int y, int bw, int bh) {
 }
 static int g_scale = 1;
 static void send_add(struct fw *w, int px, int py) {
-	const char *app = "corona.fake"; char title[64]; snprintf(title, sizeof title, w->kind == CW_KIND_POPUP ? "popup" : (w->id == 1 ? "Fake window one" : "Fake window two (min 400x300)"));
+	const char *app = w->app[0] ? w->app : "corona.fake";
+	char title[96];
+	if (w->title[0]) snprintf(title, sizeof title, "%s", w->title);
+	else snprintf(title, sizeof title, w->kind == CW_KIND_POPUP ? "popup" : (w->id == 1 ? "Fake window one" : "Fake window two (min 400x300)"));
 	struct cw_win_add a = { w->id, w->kind, w->parent, w->w, w->h, (uint32_t)(g_scale * 1000), w->minw, w->minh, 0, 0, px, py, (uint16_t)strlen(app), (uint16_t)strlen(title) };
 	char x[256]; memcpy(x, app, a.applen); memcpy(x + a.applen, title, a.titlelen); sendm(CW_WIN_ADD, &a, sizeof a, x, a.applen + a.titlelen);
 }
@@ -174,14 +178,40 @@ static void handle_fake_menu_act(const uint8_t *b, size_t n) {
 	fprintf(stderr, "fake-guest: menu act id=%u menu=%u depth=%u \"%s\" match=%d\n", act.id, act.menu_index, act.depth, tbuf, match);
 	if (match && act.menu_index == 3 && !strcmp(tbuf, "Spell Check")) spell_ticked = !spell_ticked;
 }
+static void send_fake_catalog(uint32_t seq, uint32_t flags) {
+	struct { const char *bid, *name, *path; uint32_t ef; } entries[3] = {
+		{ "com.apple.Safari", "Safari", "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app", CW_APP_ENTRY_SYSTEM },
+		{ "com.apple.TextEdit", "TextEdit", "/System/Applications/TextEdit.app", CW_APP_ENTRY_SYSTEM },
+		{ "com.apple.calculator", "Calculator", "/System/Applications/Calculator.app", CW_APP_ENTRY_SYSTEM }
+	};
+	uint8_t buf[2048];
+	size_t len = 0;
+	for (int i = 0; i < 3; i++) {
+		size_t bl = strlen(entries[i].bid), nl = strlen(entries[i].name), pl = strlen(entries[i].path);
+		struct cw_app_entry e = { entries[i].ef, (uint16_t)bl, (uint16_t)nl, (uint16_t)pl, 0 };
+		size_t wsz = cw_app_entry_wire_size(&e);
+		memset(buf + len, 0, wsz);
+		memcpy(buf + len, &e, sizeof e);
+		memcpy(buf + len + sizeof e, entries[i].bid, bl);
+		memcpy(buf + len + sizeof e + bl, entries[i].name, nl);
+		memcpy(buf + len + sizeof e + bl + nl, entries[i].path, pl);
+		len += wsz;
+	}
+	struct cw_app_catalog cat = { seq, 3, (uint32_t)len, CW_CAT_FLAG_FULL | (flags & CW_CAT_FLAG_INCLUDE_ICONS) };
+	sendm(CW_APP_CATALOG, &cat, sizeof cat, buf, len);
+	fprintf(stderr, "fake-guest: sent app catalog seq=%u count=3 bytes=%zu\n", seq, len);
+}
 int main(int argc, char **argv) {
-	int port = 7077, n = 2, fps = 60, W = 640, H = 400, menu_mode = 0; double secs = 10; int die = 0;
+	int port = 7077, n = 2, fps = 60, W = 640, H = 400, menu_mode = 0, multiapp = 0; double secs = 10; int die = 0;
 	int nc_mode = 0, nc_x = 0, nc_y = 0, disp_w = 3024, disp_h = 1964;
+	const char *init_app = NULL;
 	for (int i = 1; i < argc; i++) {
 		if (!strchr(argv[i], '=')) { if (i == 1) port = atoi(argv[i]); else if (i == 2) secs = atof(argv[i]); else if (i == 3) n = atoi(argv[i]); continue; }
 		if (!strncmp(argv[i], "port=", 5)) port = atoi(argv[i] + 5); else if (!strncmp(argv[i], "secs=", 5)) secs = atof(argv[i] + 5);
 		else if (!strncmp(argv[i], "n=", 2)) n = atoi(argv[i] + 2); else if (!strncmp(argv[i], "fps=", 4)) fps = atoi(argv[i] + 4);
 		else if (!strcmp(argv[i], "mode=die")) die = 1; else if (!strcmp(argv[i], "menus=host")) menu_mode = 1; else if (!strcmp(argv[i], "menus=old")) menu_mode = 2;
+		else if (!strcmp(argv[i], "multiapp=1")) multiapp = 1;
+		else if (!strncmp(argv[i], "app=", 4)) init_app = argv[i] + 4;
 		else if (!strncmp(argv[i], "clockoff=", 9)) clock_off = (int64_t)(atof(argv[i] + 9) * 1e9); else if (!strncmp(argv[i], "size=", 5)) sscanf(argv[i] + 5, "%dx%d", &W, &H);
 		else if (!strncmp(argv[i], "scale=", 6)) { g_scale = atoi(argv[i] + 6); if (g_scale < 1) g_scale = 1; }
 		else if (!strncmp(argv[i], "ncrect=", 7)) { if (sscanf(argv[i] + 7, "%d,%d", &nc_x, &nc_y) == 2) nc_mode = 1; }
@@ -194,9 +224,16 @@ int main(int argc, char **argv) {
 	if (connect(fd, (void *)&sa, sizeof sa) < 0) { perror("fake-guest: connect"); return 1; }
 	struct cw_hello hello = { CW_VERSION, "fake" }; sendm(CW_HELLO, &hello, sizeof hello, NULL, 0);
 	if (menu_mode == 1) { struct cw_caps caps = { CW_CAP_MENU_TREE }; sendm(CW_CAPS, &caps, sizeof caps, NULL, 0); }
-	struct fw ws[10]; memset(ws, 0, sizeof ws); int nw = n;     /* index n is the popup slot */
-	for (int i = 0; i < n; i++) {
+	if (multiapp) {
+		struct cw_handoff_caps hc = { CW_HANDOFF_PROTO_VERSION, CW_CAP_MULTI_APP | CW_CAP_APP_CATALOG | CW_CAP_NON_OVERLAP };
+		sendm(CW_HANDOFF_CAPS, &hc, sizeof hc, NULL, 0);
+	}
+	struct fw ws[16]; memset(ws, 0, sizeof ws); struct fw pop_win; memset(&pop_win, 0, sizeof pop_win);
+	int ntop = n;
+	uint32_t next_id = (uint32_t)n + 1;
+	for (int i = 0; i < ntop; i++) {
 		ws[i] = (struct fw){ .id = (uint32_t)i + 1, .w = W, .h = H, .live = 1, .sqx = -100, .sqy = -100 }; if (i == 1) { ws[i].minw = 400; ws[i].minh = 300; }
+		if (init_app) { snprintf(ws[i].app, sizeof ws[i].app, "%s", init_app); snprintf(ws[i].title, sizeof ws[i].title, "%s window %d", init_app, i + 1); }
 		background(&ws[i]); send_add(&ws[i], 0, 0);
 		struct cw_rect all = { 0, 0, ws[i].w, ws[i].h }; send_frame(&ws[i], &all, 1);
 		if (nc_mode) send_nc_rect(&ws[i], nc_x, nc_y, disp_w, disp_h);
@@ -206,7 +243,7 @@ int main(int argc, char **argv) {
 			sendm(CW_MENUS, &mm, sizeof mm, ms, mm.len);
 		}
 	}
-	struct fw *pop = &ws[n]; double t0 = now(), last = 0, last_title = 0; int removed = 0, focus_sent = 0, ticks = 0; uint8_t rb[1 << 16]; size_t rl = 0;
+	struct fw *pop = &pop_win; double t0 = now(), last = 0, last_title = 0; int removed = 0, focus_sent = 0, ticks = 0; uint8_t rb[1 << 16]; size_t rl = 0;
 	for (;;) {
 		double t = now() - t0; if (t >= secs) break;
 		struct pollfd p = { fd, POLLIN, 0 };
@@ -215,12 +252,44 @@ int main(int argc, char **argv) {
 			struct cw_hdr h; memcpy(&h, rb, sizeof h); if (rl < sizeof h + h.len) break; const uint8_t *b = rb + sizeof h;
 			if (h.type == CW_CONFIGURE && h.len >= sizeof(struct cw_configure)) {
 				struct cw_configure c; memcpy(&c, b, sizeof c);
-				for (int i = 0; i < n; i++) if (ws[i].live && ws[i].id == c.id) { ws[i].want_w = c.w; ws[i].want_h = c.h; ws[i].apply_at = now() + 0.03; fprintf(stderr, "fake-guest: configure id=%u %dx%d\n", c.id, c.w, c.h); }
+				for (int i = 0; i < ntop; i++) if (ws[i].live && ws[i].id == c.id) { ws[i].want_w = c.w; ws[i].want_h = c.h; ws[i].apply_at = now() + 0.03; fprintf(stderr, "fake-guest: configure id=%u %dx%d\n", c.id, c.w, c.h); }
 			} else if (h.type == CW_CLOSE && h.len >= sizeof(struct cw_close)) {
 				struct cw_close c; memcpy(&c, b, sizeof c);
-				for (int i = 0; i < n; i++) if (ws[i].live && ws[i].id == c.id) {
+				for (int i = 0; i < ntop; i++) if (ws[i].live && ws[i].id == c.id) {
 					ws[i].live = 0; struct cw_win_remove r = { c.id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); fprintf(stderr, "fake-guest: close requested id=%u, window closed\n", c.id);
 				}
+			} else if (h.type == CW_LAUNCH_APP && h.len >= sizeof(struct cw_launch_app) && multiapp) {
+				struct cw_launch_app la; memcpy(&la, b, sizeof la);
+				char appn[CW_HANDOFF_BUNDLE_MAX + 1] = "", tgt[256] = "";
+				if (h.len >= sizeof la + la.bundle_id_len + la.target_len && la.bundle_id_len <= CW_HANDOFF_BUNDLE_MAX) {
+					memcpy(appn, b + sizeof la, la.bundle_id_len); appn[la.bundle_id_len] = '\0';
+					size_t tl = la.target_len < sizeof tgt - 1 ? la.target_len : sizeof tgt - 1;
+					if (tl) { memcpy(tgt, b + sizeof la + la.bundle_id_len, tl); tgt[tl] = '\0'; }
+				}
+				if (!strcmp(appn, "MissingApp") || !strcmp(appn, "com.example.missing")) {
+					const char *msg = "application not found";
+					struct cw_handoff_status st = { la.req_id, CW_STATUS_NOT_FOUND, 0, (uint16_t)strlen(msg), 0 };
+					sendm(CW_LAUNCH_STATUS, &st, sizeof st, msg, st.detail_len);
+				} else if (ntop >= 16) {
+					const char *msg = "window table full";
+					struct cw_handoff_status st = { la.req_id, CW_STATUS_FAILED, 0, (uint16_t)strlen(msg), 0 };
+					sendm(CW_LAUNCH_STATUS, &st, sizeof st, msg, st.detail_len);
+				} else {
+					struct fw *nw_slot = &ws[ntop++];
+					*nw_slot = (struct fw){ .id = next_id++, .w = W, .h = H, .live = 1, .sqx = -100, .sqy = -100 };
+					snprintf(nw_slot->app, sizeof nw_slot->app, "%s", appn);
+					if (tgt[0]) snprintf(nw_slot->title, sizeof nw_slot->title, "%s - %s", appn, tgt);
+					else snprintf(nw_slot->title, sizeof nw_slot->title, "%s", appn);
+					background(nw_slot); send_add(nw_slot, 0, 0);
+					struct cw_rect all = { 0, 0, nw_slot->w, nw_slot->h }; send_frame(nw_slot, &all, 1);
+					if (nc_mode) send_nc_rect(nw_slot, nc_x, nc_y, disp_w, disp_h);
+					struct cw_handoff_status st = { la.req_id, CW_STATUS_OK, (int32_t)(1000 + nw_slot->id), (uint16_t)strlen(nw_slot->app), 0 };
+					sendm(CW_LAUNCH_STATUS, &st, sizeof st, nw_slot->app, st.detail_len);
+					fprintf(stderr, "fake-guest: launched app=\"%s\" target=\"%s\" -> id=%u pid=%d\n", appn, tgt, nw_slot->id, st.pid);
+				}
+			} else if (h.type == CW_CATALOG_REQ && h.len >= sizeof(struct cw_catalog_req) && multiapp) {
+				struct cw_catalog_req cr; memcpy(&cr, b, sizeof cr);
+				send_fake_catalog(cr.seq, cr.flags);
 			} else if (h.type == CW_PING && h.len >= sizeof(struct cw_ping)) {
 				struct cw_ping pg; memcpy(&pg, b, sizeof pg); pg.guest_ns = now_ns() + (uint64_t)clock_off; sendm(CW_PONG, &pg, sizeof pg, NULL, 0);
 			} else if (h.type == CW_FOCUS && h.len >= sizeof(struct cw_focus)) {
@@ -228,7 +297,7 @@ int main(int argc, char **argv) {
 			} else if (h.type == CW_POPUP_DONE) { if (pop->live) { pop->live = 0; fprintf(stderr, "fake-guest: popup dismissed by compositor\n"); }
 			} else if (h.type == CW_POINTER && h.len >= sizeof(struct cw_pointer)) {
 				struct cw_pointer m; memcpy(&m, b, sizeof m);
-				for (int i = 0; i < n; i++) if (ws[i].live && ws[i].id == m.id) {
+				for (int i = 0; i < ntop; i++) if (ws[i].live && ws[i].id == m.id) {
 					struct fw *w = &ws[i];
 					if (m.type == CW_PTR_MOTION || m.type == CW_PTR_ENTER) {
 						struct cw_rect old = clip(w, w->sqx, w->sqy, 16, 16); restore(w, w->sqx, w->sqy, 16, 16); w->sqx = m.x - 8; w->sqy = m.y - 8;
@@ -237,8 +306,8 @@ int main(int argc, char **argv) {
 					} else if (m.type == CW_PTR_BUTTON && m.state == 1) {
 						fprintf(stderr, "fake-guest: click id=%u at %d,%d button %u\n", m.id, w->sqx + 8, w->sqy + 8, m.button);
 						if (w->id == 1 && !pop->live && menu_mode == 0) {
-							*pop = (struct fw){ .id = 10, .kind = CW_KIND_POPUP, .parent = 1, .w = 160, .h = 120, .live = 1, .born = t }; background(pop);
-							send_add(pop, w->sqx + 8, w->sqy + 8); struct cw_rect all = { 0, 0, 160, 120 }; send_frame(pop, &all, 1); nw = n + 1;
+							*pop = (struct fw){ .id = 100, .kind = CW_KIND_POPUP, .parent = 1, .w = 160, .h = 120, .live = 1, .born = t }; background(pop);
+							send_add(pop, w->sqx + 8, w->sqy + 8); struct cw_rect all = { 0, 0, 160, 120 }; send_frame(pop, &all, 1);
 						}
 					} else if (m.type == CW_PTR_AXIS) fprintf(stderr, "fake-guest: scroll id=%u %d,%d\n", m.id, m.dx256, m.dy256);
 				}
@@ -251,20 +320,20 @@ int main(int argc, char **argv) {
 				struct cw_menu mm; memcpy(&mm, b, sizeof mm);
 				fprintf(stderr, "fake-guest: fallback CW_MENU id=%u index=%u\n", mm.id, mm.index);
 				if (!pop->live) {
-					*pop = (struct fw){ .id = 10, .kind = CW_KIND_POPUP, .parent = mm.id, .w = 180, .h = 120, .live = 1, .born = t }; background(pop);
-					send_add(pop, 20, 30); struct cw_rect all = { 0, 0, 180, 120 }; send_frame(pop, &all, 1); nw = n + 1;
+					*pop = (struct fw){ .id = 100, .kind = CW_KIND_POPUP, .parent = mm.id, .w = 180, .h = 120, .live = 1, .born = t }; background(pop);
+					send_add(pop, 20, 30); struct cw_rect all = { 0, 0, 180, 120 }; send_frame(pop, &all, 1);
 				}
 			} else if (h.type == CW_KEY && h.len >= sizeof(struct cw_key)) {
 				struct cw_key k; memcpy(&k, b, sizeof k); fprintf(stderr, "fake-guest: key id=%u code=%u %s mods=%u\n", k.id, k.code, k.state ? "down" : "up", k.mods);
 				if (k.code == 1 && k.state && pop->live) { pop->live = 0; struct cw_win_remove r = { pop->id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); fprintf(stderr, "fake-guest: popup closed on Esc\n"); }
-				for (int i = 0; i < n; i++) if (ws[i].live && ws[i].id == k.id && k.state) {
+				for (int i = 0; i < ntop; i++) if (ws[i].live && ws[i].id == k.id && k.state) {
 					struct fw *w = &ws[i]; box(w, 20 + 18 * (w->keys++ % 20), 20, 16, 16, (uint8_t)(k.code * 7), (uint8_t)(k.code * 13), 255);
 					struct cw_rect r = clip(w, 20 + 18 * ((w->keys - 1) % 20), 20, 16, 16); w->input_ns = k.ts_ns; send_frame(w, &r, 1);
 				}
 			}
 			memmove(rb, rb + sizeof h + h.len, rl - sizeof h - h.len); rl -= sizeof h + h.len;
 		}
-		for (int i = 0; i < n; i++) if (ws[i].live && ws[i].want_w && now() >= ws[i].apply_at) {   /* the app "redraws" a little later */
+		for (int i = 0; i < ntop; i++) if (ws[i].live && ws[i].want_w && now() >= ws[i].apply_at) {   /* the app "redraws" a little later */
 			struct fw *w = &ws[i]; int nw2 = w->want_w < w->minw ? w->minw : w->want_w, nh = w->want_h < w->minh ? w->minh : w->want_h;
 			w->w = nw2; w->h = nh; w->want_w = w->want_h = 0; background(w); w->barx = 0; w->sqx = w->sqy = -100;
 			struct cw_win_geom g = { w->id, nw2, nh, (uint32_t)(g_scale * 1000) }; sendm(CW_WIN_GEOM, &g, sizeof g, NULL, 0);
@@ -274,14 +343,14 @@ int main(int argc, char **argv) {
 		}
 		if (!nc_mode && t - last >= 1.0 / fps) {
 			last = t;
-			for (int i = 0; i < n; i++) if (ws[i].live) {
+			for (int i = 0; i < ntop; i++) if (ws[i].live) {
 				struct fw *w = &ws[i]; int by = w->h / 2 - 10; struct cw_rect old = clip(w, w->barx, by, 40, 20); restore(w, w->barx, by, 40, 20);
 				w->barx = (int)((sin(t * 2) * 0.5 + 0.5) * (w->w > 44 ? w->w - 44 : 0)); box(w, w->barx, by, 40, 20, 0, 0, 0);
 				struct cw_rect rs[2] = { old, clip(w, w->barx, by, 40, 20) }; send_frame(w, rs, 2);
 			}
 		}
 		if (pop->live && t - pop->born > 6.0) { pop->live = 0; struct cw_win_remove r = { pop->id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); fprintf(stderr, "fake-guest: popup closed by the guest\n"); }
-		if (t - last_title >= 1.0) { last_title = t; ticks++; char s[64]; for (int i = 0; i < n; i++) if (ws[i].live) { snprintf(s, sizeof s, "Fake window %u - tick %d", ws[i].id, ticks); send_title(&ws[i], s); } }
+		if (!multiapp && t - last_title >= 1.0) { last_title = t; ticks++; char s[64]; for (int i = 0; i < ntop; i++) if (ws[i].live) { snprintf(s, sizeof s, "Fake window %u - tick %d", ws[i].id, ticks); send_title(&ws[i], s); } }
 		if (!focus_sent && t > 1.5 && n > 1 && ws[1].live) { focus_sent = 1; struct cw_win_focus f = { 2, 1 }; sendm(CW_WIN_FOCUS, &f, sizeof f, NULL, 0); }
 		if (die && t > secs / 2) {       /* the guest dies in the middle of a frame: header says a lot, only a little arrives */
 			struct fw *w = &ws[0]; struct cw_hdr h = { (uint32_t)(sizeof(struct cw_win_frame) + sizeof(struct cw_rect) + (size_t)w->w * w->h * 4), CW_WIN_FRAME };
@@ -289,8 +358,8 @@ int main(int argc, char **argv) {
 			writeall(&h, sizeof h); writeall(&f, sizeof f); writeall(&all, sizeof all); writeall(w->px, (size_t)w->w * w->h * 2);
 			fprintf(stderr, "fake-guest: dying mid-frame now\n"); _exit(0);
 		}
-		if (!removed && menu_mode == 0 && n > 1 && t > secs / 2 && ws[n - 1].live) { removed = 1; ws[n - 1].live = 0; struct cw_win_remove r = { ws[n - 1].id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); fprintf(stderr, "fake-guest: removed id=%u\n", r.id); }
+		if (!removed && menu_mode == 0 && !multiapp && n > 1 && t > secs / 2 && ws[n - 1].live) { removed = 1; ws[n - 1].live = 0; struct cw_win_remove r = { ws[n - 1].id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); fprintf(stderr, "fake-guest: removed id=%u\n", r.id); }
 	}
-	(void)nw; for (int i = 0; i < n; i++) if (ws[i].live) { struct cw_win_remove r = { ws[i].id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); }
+	for (int i = 0; i < ntop; i++) if (ws[i].live) { struct cw_win_remove r = { ws[i].id }; sendm(CW_WIN_REMOVE, &r, sizeof r, NULL, 0); }
 	return 0;
 }

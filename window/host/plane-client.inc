@@ -192,9 +192,9 @@ static int nc_source(struct win *w, int buf, int *sx, int *sy, int *sw, int *sh)
 	if (rx + aw > w->nc_dw) aw = w->nc_dw - rx;
 	if (ry + ah > w->nc_dh) ah = w->nc_dh - ry;
 	if (aw <= 0 || ah <= 0) return 0;
-	int tw = w->pend_w > 0 ? w->pend_w : to_host_pt((aw + q - 1) / q);
-	int th = w->pend_h > 0 ? w->pend_h : to_host_pt((ah + q - 1) / q);
-	int gtw = to_guest_pt(tw), gth = to_guest_pt(th);
+	int tw = w->pend_w > 0 ? w->pend_w : to_host_pt_w(w, (aw + q - 1) / q);
+	int th = w->pend_h > 0 ? w->pend_h : to_host_pt_w(w, (ah + q - 1) / q);
+	int gtw = to_guest_pt_w(w, tw), gth = to_guest_pt_w(w, th);
 	int cw = fit_scale ? aw : (gtw * q < aw ? gtw * q : aw);
 	int ch = fit_scale ? ah : (gth * q < ah ? gth * q : ah);
 	if (!fit_scale) { if (cw >= q) cw = (cw / q) * q; if (ch >= q) ch = (ch / q) * q; }
@@ -213,7 +213,7 @@ static int nc_source(struct win *w, int buf, int *sx, int *sy, int *sw, int *sh)
 static int nc_attach(struct win *w, int buf, uint64_t acq, uint64_t *pt) {
 	int sx, sy, sw, sh; if (!w->configured || !w->vp || !nbuf[buf] || !nc_source(w, buf, &sx, &sy, &sw, &sh)) return 0;
 	if (!w->nc_ss) w->nc_ss = wp_linux_drm_syncobj_manager_v1_get_surface(smgr, w->surf);
-	int idx = (int)(w - wins); *pt = ++wnext[idx]; w->nc_buf = buf; w->nc_pt = *pt; w->nc_wait_ns = 0; w->nc_live = 1; w->nc_sx = sx; w->nc_sy = sy; w->nc_sw = sw; w->nc_sh = sh; fit(w);
+	int idx = (int)(w - wins); *pt = ++wnext[idx]; w->nc_buf = buf; w->nc_pt = *pt; w->nc_wait_ns = 0; w->map_due_ns = 0; w->map_placeholder = 0; w->nc_live = 1; w->nc_sx = sx; w->nc_sy = sy; w->nc_sw = sw; w->nc_sh = sh; fit(w);
 	wl_surface_attach(w->surf, nbuf[buf], 0, 0); wl_surface_damage_buffer(w->surf, sx, sy, sw, sh);
 	wp_linux_drm_syncobj_surface_v1_set_acquire_point(w->nc_ss, acq_tl, acq >> 32, (uint32_t)acq);
 	wp_linux_drm_syncobj_surface_v1_set_release_point(w->nc_ss, rel_tl[idx], *pt >> 32, (uint32_t)*pt);
